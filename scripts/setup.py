@@ -59,17 +59,22 @@ def demo_card(allowed, protected, implement=None):
     return {
         "id": DEMO_ID,
         "name": "Hello Aurora",
-        "description": "接入演示卡：写一个文件，让它真的走完一次航次。跑通后可删。",
+        "description": "接入演示卡：写一个文件，跑完实现、验收和独立评审。跑通后可删。",
         "acceptance": ["worktree 内出现 aurora-demo.txt，且内容是 done"],
         "allowed_paths": allowed,
         "protected_paths": protected,
-        "goal": "一次完整航次结束在 ready_to_commit，并且你能在 receipt 里读到四条证据。",
+        "goal": "任务结束在 ready_to_commit，并且 receipt 留下可核验的证据。",
         "goal_check": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('aurora-demo.txt').read_text().strip()=='done' else 1)\"",
         "implement_command": implement or (
             "python3 -c \"from pathlib import Path; Path('aurora-demo.txt').write_text('done\\n')\""),
         "build_command": "python3 -c \"print('build ok')\"",
         "test_command": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('aurora-demo.txt').exists() else 1)\"",
-        "review_commands": ["python3 -c \"print('review ok')\""],
+        "approval_policy": "majority",
+        "reviewer_ids": ["reviewer-a", "reviewer-b"],
+        "review_commands": [
+            "python3 -c \"import json; print(json.dumps({'reviewer_id':'reviewer-a','verdict':'pass'}))\"",
+            "python3 -c \"import json; print(json.dumps({'reviewer_id':'reviewer-b','verdict':'pass'}))\"",
+        ],
         "max_attempts": 3,
         "timeout_seconds": 120,
         "cost_ceiling": 1.0,
@@ -98,39 +103,34 @@ def stub_gaps(card):
 
 def card_from_roles(allowed, protected, sailor, captain, sailor_fix=None, mate=None,
                     second=None, goal_check=None, goal=None, task_id="first-sail", note_commands=None):
-    """把「水手／船长／大副／二副」翻译成卡字段（2026-11-23 加）。
-
-    硬边界：**只有船长进 `review_commands`（有通过权）**；大副二副只进 `panel_commands`
-    （分歧闸触发时才开、只检测不裁决）。三席全塞进 review 会让每张卡都要求三方全过——
-    更慢更贵，且不等于更可靠。
-    水手必须给「首轮实现」；`sailor_fix` 可空，空则 max_attempts 实际只跑一次。
-    """
+    """把旧问答参数转换为 2/3 方多数评审卡。"""
     if not sailor:
-        raise ValueError("水手（implement_command）必填")
-    if not captain:
-        raise ValueError("船长（review_commands[0]）必填：没他就 reviews_pass 恒 False")
-    panel = [item for item in (mate, second) if item]
-    if len(panel) > 2:
-        raise ValueError("大副二副最多各一席（panel_commands 最多 3 席含扩展位）")
+        raise ValueError("implement_command 必填")
+    reviewers = [item for item in (captain, mate, second) if item]
+    if len(reviewers) < 2:
+        raise ValueError("多数评审至少需要两条独立评审命令")
+    if len(set(reviewers)) != len(reviewers):
+        raise ValueError("评审命令必须不同")
+    reviewer_ids = [f"reviewer-{label}" for label in ("a", "b", "c")[:len(reviewers)]]
     card = {
         "id": task_id,
-        "name": "First sail",
-        "description": "首航卡：由首航问话生成，字段名即角色。保存前把 build/test 换成真命令。",
+        "name": "First run",
+        "description": "首次接入草卡。保存前把 build/test 换成能验证 acceptance 的命令。",
         "acceptance": ["TODO：写成可观察结果，不要写「命令 exit 0」"],
         "allowed_paths": allowed,
         "protected_paths": protected,
         "implement_command": sailor,
         "build_command": "TODO：编译或静态检查命令",
         "test_command": "TODO：能覆盖 acceptance 的测试命令",
-        "review_commands": [captain],
+        "approval_policy": "majority",
+        "reviewer_ids": reviewer_ids,
+        "review_commands": reviewers,
         "max_attempts": 3,
         "timeout_seconds": 1800,
         "cost_ceiling": 5.0,
     }
     if sailor_fix:
         card["fix_command"] = sailor_fix
-    if panel:
-        card["panel_commands"] = panel
     if goal:
         card["goal"] = goal
     if goal_check:
@@ -179,7 +179,7 @@ def first_run_doc(repo, cards, jobs):
         "",
         "1. `python3 scripts/selftest.py` —— 离线 50 例，不联网、不改你的仓库。",
         "2. `python3 scripts/aurora.py --repo <repo> dry-run` —— 只读，列出卡与状态。",
-        "3. `.aurora/tasks/<id>/loop.log` —— 每次航次一行，卡住时从这里看最后一句。",
+        "3. `.aurora/tasks/<id>/loop.log` —— 每次执行一行，卡住时从这里看最后一句。",
         "",
         "⛔ 本向导不写凭据、不跑你的实现命令；`implement_command` 由你自己填。",
         "",
@@ -192,7 +192,8 @@ def main():
     p.add_argument("--repo", default=".", help="仓库根（默认当前目录）")
     p.add_argument("--from", dest="source", default=None, help="从已有 tasks.json 导入卡片")
     p.add_argument("--no-tasks", action="store_true", help="只建目录与说明，不写卡")
-    p.add_argument("--implement", default=None, help="演示卡的实现命令（默认写一个文件）")
+    p.add_argument("--demo-implement", dest="demo_implement", default=None,
+                   help="演示卡的实现命令（默认写一个文件）；⛔ 别与 --implement（首轮实现命令）混用")
     p.add_argument("--allow", default=None, help="allowed_paths，逗号分隔（默认 aurora-demo.txt）")
     p.add_argument("--protect", default="", help="protected_paths，逗号分隔")
     p.add_argument("--jobs", type=int, default=2, help="并行说明里建议的并发数（默认 2）")
@@ -202,15 +203,22 @@ def main():
     p.add_argument("--no-selftest", action="store_true", help="跳过自检")
     p.add_argument("--force", action="store_true", help="已接入时仍重跑（保留你自己加的卡）")
     p.add_argument("--interview", action="store_true",
-                   help="跑「首航问话」：按角色问水手/船长/大副/二副，生成 .aurora/first-sail.json 草卡")
-    p.add_argument("--sailor", default=None, help="水手：首轮实现命令（implement_command）")
-    p.add_argument("--sailor-fix", default=None, help="水手：修自己上一轮的命令（fix_command，可空）")
-    p.add_argument("--captain", default=None, help="船长：主评审命令（review_commands[0]，有通过权）")
-    p.add_argument("--mate", default=None, help="大副：次评审命令（panel_commands[0]，无通过权）")
+                   help="运行首次接入问答，生成 .aurora/first-sail.json 草卡")
+    p.add_argument("--sailor", "--implement", dest="sailor", default=None,
+                   help="首轮实现命令（旧参数名 --sailor 仍兼容）")
+    p.add_argument("--sailor-fix", "--fix", dest="sailor_fix", default=None,
+                   help="修复命令（可选；旧参数名 --sailor-fix 仍兼容）")
+    p.add_argument("--captain", "--reviewer-a", dest="captain", default=None,
+                   help="第一名独立评审命令（旧参数名 --captain 仍兼容）")
+    p.add_argument("--mate", "--reviewer-b", dest="mate", default=None,
+                   help="第二名独立评审命令（旧参数名 --mate 仍兼容）")
     p.add_argument("--second-mate", dest="second_mate", default=None,
-                   help="二副：第三席命令（panel_commands[1]，无通过权）")
-    p.add_argument("--goal-check", dest="goal_check", default=None, help="靠岸验货：goal_check 命令（需同时给 --goal）")
-    p.add_argument("--goal", default=None, help="靠岸验货的人类可读终局描述（与 --goal-check 成对）")
+                   help="第三名独立评审命令（旧参数名 --second-mate 仍兼容）")
+    p.add_argument("--reviewer-c", dest="second_mate", default=None,
+                   help="第三名独立评审命令")
+    p.add_argument("--goal-check", dest="goal_check", default=None,
+                   help="终局检查命令（需同时给 --goal）")
+    p.add_argument("--goal", default=None, help="终局目标描述（与 --goal-check 成对）")
     args = p.parse_args()
 
     assume_yes = args.yes
@@ -312,22 +320,22 @@ def main():
                 dim("python3 scripts/selftest.py")
 
     # ── 3.5 首航问话（可选）── 把角色翻成卡字段，产出草卡，⛔ 不直接塞进 tasks.json
-    hdr("3.5 首航问话")
+    hdr("3.5 首次接入问答")
     role_card = None
     if args.interview or any([args.sailor, args.captain, args.mate, args.second_mate, args.sailor_fix, args.goal_check]):
-        dim("问之前先说四件事：")
-        dim("  ① 角色是一条命令，不是模型名（model_group 只是原样交给网关的标签）")
-        dim("  ② 只有船长有通过权（进 review_commands）；大副二副只进分歧席，只在分歧闸开、不裁决")
-        dim("  ③ 水手要给两条：首次实现 + 修自己上一轮（只给一条，max_attempts 等于白设）")
-        dim("  ④ 每问都能跳过；缺船长这张卡永远到不了 ready")
-        missing = [flag for flag, val in (("--sailor", args.sailor), ("--captain", args.captain)) if not val]
+        dim("实现、构建/测试、验收评审和代码评审分开记录。")
+        dim("两或三名独立评审按多数票放行；机器测试失败、路径越界或证据缺失仍然阻断。")
+        dim("评审命令须输出一行 JSON：{\"reviewer_id\":\"...\",\"verdict\":\"pass|fail|abstain\"}。")
+        missing = [flag for flag, val in (("--sailor（--implement）", args.sailor),
+                                          ("--captain（--reviewer-a）", args.captain),
+                                          ("--mate（--reviewer-b）", args.mate)) if not val]
         if assume_yes and missing:
             # 非交互时必填题没有默认可给：以前这里落到 ValueError 上一句「没填全」，
             # 用户既不知道缺哪项也不知道怎么补。现在直接说清，且不产半张卡。（1.8.1）
             no(f"非交互环境（--yes 或非 TTY）答不了必填题，缺：{', '.join(missing)}")
             dim("要生成草卡，用命名参数一次给全：")
-            dim(f"  python3 scripts/setup.py --repo {repo} --interview --sailor \"<首次实现命令>\" "
-                "--captain \"<评审命令>\" [--sailor-fix ...] [--mate ...] [--second-mate ...]")
+            dim(f"  python3 scripts/setup.py --repo {repo} --interview --sailor \"<实现命令>\" "
+                "--reviewer-a \"<评审 A>\" --reviewer-b \"<评审 B>\" [--reviewer-c ...] [--fix ...]")
             role_card = None
         else:
             def _ask(question, default=None, allow_empty=True):
@@ -345,21 +353,21 @@ def main():
                     return _ask(question, default, allow_empty)
                 return answer
 
-            sailor = args.sailor or _ask("Q1 水手：首轮实现命令？", allow_empty=False)
-            sailor_fix = args.sailor_fix if args.sailor_fix is not None else _ask("Q1b 水手：它自己上一轮没过时怎么修？")
-            captain = args.captain or _ask("Q2 船长：主评审命令？（只看退出码）", allow_empty=False)
-            mate = args.mate if args.mate is not None else _ask("Q3 大副：分歧时第二眼？")
-            second_mate = args.second_mate if args.second_mate is not None else _ask("Q4 二副：第三席？")
+            sailor = args.sailor or _ask("Q1 首轮实现命令？", allow_empty=False)
+            sailor_fix = args.sailor_fix if args.sailor_fix is not None else _ask("Q1b 失败后修复命令？")
+            captain = args.captain or _ask("Q2 第一名独立评审命令？", allow_empty=False)
+            mate = args.mate or _ask("Q3 第二名独立评审命令？", allow_empty=False)
+            second_mate = args.second_mate if args.second_mate is not None else _ask("Q4 可选的第三名评审命令？")
             goal = args.goal
             goal_check = args.goal_check
             if not goal and not goal_check and not assume_yes:
-                goal = _ask("Q5 靠岸验货：这条改动在真实用户路径上怎么算生效（人读描述）？")
+                goal = _ask("Q5 这条改动在真实用户路径上怎么算生效？")
                 if goal:
-                    goal_check = _ask("Q5b 验货命令？")
+                    goal_check = _ask("Q5b 终局检查命令？")
             try:
                 role_card = card_from_roles(allowed, protected, sailor, captain, sailor_fix,
                                             mate, second_mate, goal_check, goal)
-                ok("角色已翻成卡字段：水手→implement/fix，船长→review_commands（唯一通过权），大副二副→panel_commands")
+                ok("已生成多数评审卡：实现、验收评审和代码评审分开留证")
             except ValueError as exc:
                 no(f"角色没填全：{exc}")
                 role_card = None
@@ -399,7 +407,7 @@ def main():
             no("导入文件里没有 tasks 列表")
             return 2
     else:
-        new_cards = [demo_card(allowed, protected, args.implement)]
+        new_cards = [demo_card(allowed, protected, args.demo_implement)]
 
     merged, replaced, skipped = [], [], []
     for card in new_cards:

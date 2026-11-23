@@ -2,9 +2,11 @@
 """天明渡 · opt-in 计量器（2026-11-23）。
 
 只做一件事：把**网关侧**的用量日志读进来，算出本卡的可观测成本，写进 `evidence/meter.json`，
-并在 `receipt.json` 上追加 `cost_observed` / `cost_source`。
+并在 `receipt.json` 上追加 `cost_observed`（观测来源写在 `meter.json.cost_source` 里）。
 
-⛔ 硬边：不改 `state`、不改 `ready`、不改 `cost`。观测成本永远只是旁证——
+⛔ 硬边：不改 `state`、不改 `ready`、不改 `cost`，也不改 `receipt.cost_source`——
+    `receipt.cost_source` 说的是「裁决用成本从哪来」（caller / unknown），
+    不该被一次旁证观测改写；观测来源另存，两者不混。观测成本永远只是旁证——
     一旦让它改判，裁决权就从「固定代码路径」跑到了一个外部服务的数字上。
 """
 import argparse
@@ -124,6 +126,7 @@ def main():
         "skipped": skipped,
         "unpriced": unpriced,
         "by_stage": by_stage,
+        "cost_source": "gateway-log",
         "ceiling": ceiling,
         "over_ceiling": over,
         "note": ADVISORY,
@@ -148,10 +151,9 @@ def main():
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         state_before = receipt.get("state")
         cost_before = receipt.get("cost")
-        snapshot = {k: v for k, v in receipt.items() if k not in ("cost_observed", "cost_source")}
+        snapshot = {k: v for k, v in receipt.items() if k != "cost_observed"}
         receipt["cost_observed"] = total
-        receipt["cost_source"] = "gateway-log"
-        after = {k: v for k, v in receipt.items() if k not in ("cost_observed", "cost_source")}
+        after = {k: v for k, v in receipt.items() if k != "cost_observed"}
         if snapshot != after:
             raise SystemExit("refusing: meter mutated receipt fields it must not touch")
         receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

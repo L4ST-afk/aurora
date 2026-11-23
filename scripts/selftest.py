@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,14 @@ def run(repo, *args, env=None):
 def test(name, condition):
     print(("PASS" if condition else "FAIL") + " " + name)
     return condition
+
+
+def vote_command(reviewer_id, verdict, reported_id=None):
+    """一条能过 shell 的投票命令：外层双引号里只许出现单引号（⛔ 别把 JSON 的双引号塞进去，
+    那会在第一个 `"` 处截断命令行，评审命令直接 SyntaxError，票全变 unknown）。"""
+    rid = reviewer_id if reported_id is None else reported_id
+    return ("python3 -c \"import json;print(json.dumps("
+            f"{{'reviewer_id': '{rid}', 'verdict': '{verdict}'}}))\"")
 
 
 def main():
@@ -96,6 +105,26 @@ def main():
         clean = run(repo, "clean", "--task", "edge")
         total += 1; passed += test("worktree cleanup succeeds", clean.returncode == 0)
 
+        dirty_card = {
+            "id": "dirty-clean", "description": "保留未提交内容",
+            "acceptance": ["文件存在"], "allowed_paths": ["src/"], "protected_paths": [],
+            "implement_command": "python3 -c \"from pathlib import Path;Path('src/dirty.txt').write_text('keep')\"",
+            "build_command": "python3 -c \"pass\"",
+            "test_command": "python3 -c \"pass\"",
+            "review_commands": ["python3 -c \"pass\""],
+            "max_attempts": 1, "timeout_seconds": 5, "cost_ceiling": 1.0,
+        }
+        write(repo / "tasks.json", json.dumps({"tasks": [dirty_card]}))
+        run(repo, "init", "--file", "tasks.json")
+        dirty_run = run(repo, "run", "--task", "dirty-clean")
+        dirty_record = json.loads((repo / ".aurora" / "tasks" / "dirty-clean" / "task.json").read_text())
+        dirty_clean = run(repo, "clean", "--task", "dirty-clean")
+        total += 1; passed += test(
+            "clean preserves a worktree with uncommitted changes",
+            dirty_run.returncode == 0 and dirty_clean.returncode != 0
+            and Path(dirty_record["worktree"]).exists()
+        )
+
         missing_adapter = repo / "tasks.json"
         data = json.loads(missing_adapter.read_text())
         data["tasks"][0]["id"] = "missing"
@@ -134,6 +163,34 @@ def main():
         run(repo, "init", "--file", "tasks.json")
         timeout = run(repo, "run", "--task", "timeout")
         total += 1; passed += test("timeout becomes stuck", timeout.returncode != 0)
+
+        sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+        import aurora
+        marker = repo / "orphan-marker.txt"
+        child_code = f"import time,pathlib;time.sleep(1.5);pathlib.Path({str(marker)!r}).write_text('alive')"
+        parent_code = f"import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',{child_code!r}]);time.sleep(5)"
+        # sys.executable 本身可能带空格（应用包内的 python），不 quote 会被 /bin/sh 截断成 exit 127
+        timed = aurora.run_command(f"{shlex.quote(sys.executable)} -c {shlex.quote(parent_code)}", repo, 0.5)
+        time.sleep(1.7)
+        total += 1; passed += test(
+            "timeout terminates descendants in the command process group",
+            timed.get("timeout") is True and not marker.exists()
+        )
+
+        bounded = dict(negative, id="total-timeout", max_attempts=1,
+                       total_timeout_seconds=1,
+                       implement_command="python3 -c \"import time;time.sleep(.65)\"",
+                       build_command="python3 -c \"import time;time.sleep(.65)\"",
+                       test_command="python3 -c \"print('test')\"")
+        write(repo / "tasks.json", json.dumps({"tasks": [bounded]}))
+        run(repo, "init", "--file", "tasks.json")
+        bounded_run = run(repo, "run", "--task", "total-timeout")
+        bounded_ledger = repo / ".aurora" / "tasks" / "total-timeout" / "evidence" / "ledger.jsonl"
+        bounded_rows = [json.loads(line) for line in bounded_ledger.read_text().splitlines()]
+        total += 1; passed += test(
+            "total runtime deadline bounds successive commands",
+            bounded_run.returncode != 0 and any(row["timeout"] for row in bounded_rows)
+        )
 
         # 目标层（2026-11-23 加）：声明 goal 就必须给 goal_check，且只认退出码
         base = {
@@ -184,13 +241,17 @@ def main():
         write(repo / "tasks.json", json.dumps({"tasks": [goal_missing_task]}))
         run(repo, "init", "--file", "tasks.json")
         goal_missing = run(repo, "run", "--task", "goalmissing")
-        total += 1; passed += test("goal without goal_check is not fake success", goal_missing.returncode != 0)
-        receipt = json.loads((repo / ".aurora" / "tasks" / "goalmissing" / "evidence" / "receipt.json").read_text())
-        # 甲批后：这种卡在前置预检就被拒，不再先付实现与测试的钱（旧断言「跑到 missing_check」作废）
+        # 放宽（2026-11-23 晚）：goal 缺 goal_check 不再阻断整卡——goal 本来就不进裁决，
+        # 缺验证手段只记 ignored_no_check 留痕，按「没声明」处理，⛔ 不补判通过。
         total += 1; passed += test(
-            "goal without goal_check is refused at preflight instead of after implementation",
-            receipt.get("reason") == "preflight_refused"
-            and "goal_without_check" in [item["code"] for item in receipt["refusals"]]
+            "goal without goal_check degrades to ignored_no_check instead of killing the card",
+            goal_missing.returncode == 0
+        )
+        receipt = json.loads((repo / ".aurora" / "tasks" / "goalmissing" / "evidence" / "receipt.json").read_text())
+        total += 1; passed += test(
+            "goal without goal_check is recorded as ignored_no_check, not as pass",
+            receipt.get("goal", {}).get("status") == "ignored_no_check"
+            and receipt.get("goal", {}).get("check") is None
         )
 
         # 反馈层（2026-11-23 加）
@@ -291,6 +352,94 @@ def main():
             second.returncode != 0 and "run_locked" in second.stderr and first.returncode == 0,
         )
 
+        # 乙批（2026-11-23）：停因分级、预检附 fix、答复续跑
+        preflight_card = {
+            "id": "preflight-fix", "description": "预检拒但要给修法",
+            "acceptance": ["不跑"], "allowed_paths": ["src/"], "protected_paths": [],
+            "implement_command": "python3 -c \"pass\"",
+            "build_command": "python3 -c \"pass\"",
+            "test_command": "python3 -c \"pass\"",
+            "review_commands": [],
+            "max_attempts": 1, "timeout_seconds": 5, "cost_ceiling": 1.0,
+        }
+        write(repo / "tasks.json", json.dumps({"tasks": [preflight_card]}))
+        run(repo, "init", "--file", "tasks.json")
+        refused = run(repo, "run", "--task", "preflight-fix")
+        refused_receipt = json.loads(
+            (repo / ".aurora" / "tasks" / "preflight-fix" / "evidence" / "receipt.json").read_text()
+        )
+        refused_md = (repo / ".aurora" / "tasks" / "preflight-fix" / "evidence" / "result.md").read_text()
+        total += 1; passed += test(
+            "preflight refusal carries an actionable fix",
+            bool(refused.returncode != 0
+            and all(item.get("fix") for item in refused_receipt["refusals"])
+            and "fix：" in refused_md
+            and refused_receipt.get("resume_kind") == "fix_card"
+            and refused_receipt.get("waiting_on")),
+        )
+
+        exhausted_card = {
+            "id": "exhausted", "description": "重试用尽要分成人接手",
+            "acceptance": ["不会通过"], "allowed_paths": ["src/"], "protected_paths": [],
+            "implement_command": "python3 -c \"pass\"",
+            "build_command": "python3 -c \"pass\"",
+            "test_command": "python3 -c \"raise SystemExit(1)\"",
+            "review_commands": [vote_command("r1", "pass")],
+            "max_attempts": 1, "timeout_seconds": 5, "cost_ceiling": 1.0,
+        }
+        write(repo / "tasks.json", json.dumps({"tasks": [exhausted_card]}))
+        run(repo, "init", "--file", "tasks.json")
+        exhausted = run(repo, "run", "--task", "exhausted")
+        exhausted_receipt = json.loads(
+            (repo / ".aurora" / "tasks" / "exhausted" / "evidence" / "receipt.json").read_text()
+        )
+        total += 1; passed += test(
+            "attempts_exhausted is classified as rework with a waiting_on",
+            bool(exhausted.returncode != 0
+            and exhausted_receipt["reason"] == "attempts_exhausted"
+            and exhausted_receipt.get("resume_kind") == "rework"
+            and "人接手" in exhausted_receipt.get("waiting_on", "")),
+        )
+
+        reply_card = dict(
+            exhausted_card, id="reply-resume", description="答复后续跑",
+            implement_command=(
+                "python3 -c \"from pathlib import Path;import os;"
+                "Path('src').mkdir(exist_ok=True);"
+                "Path('src/env.txt').write_text(os.environ.get('AURORA_REPLY','missing'))\""
+            ),
+            test_command=(
+                "python3 -c \"from pathlib import Path;"
+                "assert Path('src/env.txt').read_text()=='approved'\""
+            ),
+        )
+        write(repo / "tasks.json", json.dumps({"tasks": [reply_card]}))
+        run(repo, "init", "--file", "tasks.json")
+        first_pass = run(repo, "run", "--task", "reply-resume")
+        reply_cli = run(repo, "reply", "--task", "reply-resume", "--text", "approved")
+        resumed = run(repo, "run", "--task", "reply-resume", "--resume")
+        resumed_record = json.loads((repo / ".aurora" / "tasks" / "reply-resume" / "task.json").read_text())
+        resumed_receipt = json.loads(
+            (repo / ".aurora" / "tasks" / "reply-resume" / "evidence" / "receipt.json").read_text()
+        )
+        # 答复只落 reply.json，⛔ 不回写卡集（卡集仍是裁决正本）——按字段判，别按字面找 "reply"
+        card_set_tasks = json.loads((repo / ".aurora" / "tasks.json").read_text())["tasks"]
+        reply_kept_out_of_card_set = all("reply" not in card for card in card_set_tasks)
+        total += 1; passed += test(
+            "a human reply is stored beside the task and injected on resume",
+            bool(first_pass.returncode != 0
+            and reply_cli.returncode == 0
+            and resumed.returncode == 0
+            and resumed_record["state"] == "ready_to_commit"
+            and resumed_receipt.get("reply", {}).get("text") == "approved"
+            and reply_kept_out_of_card_set),
+        )
+        resumed_log = (repo / ".aurora" / "tasks" / "reply-resume" / "loop.log").read_text()
+        total += 1; passed += test(
+            "resume logs where the reply came from",
+            "reply from human" in resumed_log,
+        )
+
 
         # 首次接入向导（2026-11-23 加，骨架照文林箧 setup.sh）：干跑不落盘 / 落地写卡 / 重跑不覆盖用户卡
         setup = SKILL_ROOT / "scripts" / "setup.py"
@@ -378,7 +527,8 @@ def main():
             meter.returncode == 0
             and receipt.get("cost_observed") == 0.5
             and receipt.get("state") == "ready_to_commit"
-            and receipt.get("cost") == 0.0
+            and receipt.get("cost") is None
+            and receipt.get("cost_source") == "unknown"
             and (meter_repo / ".aurora" / "tasks" / "metered" / "evidence" / "meter.json").exists()
         )
 
@@ -413,6 +563,61 @@ def main():
         total += 1; passed += test(
             "resume reuses the stuck worktree instead of failing on worktree already exists",
             resumed.returncode != 0 and "worktree already exists" not in resumed.stdout + resumed.stderr
+        )
+
+        # 放宽（2026-11-23 晚）：评审进循环。以前 build/test 一过就跳出循环，评审一挂直接 stuck，
+        # max_attempts 一次没用上——夜间无人值守等于「稍有不顺就报废」。
+        review_heal = dict(base, id="reviewheal", max_attempts=3,
+                           implement_command="python3 -c \"from pathlib import Path;Path('src/main.txt').write_text('changed\\n')\"",
+                           fix_command="python3 -c \"from pathlib import Path;Path('src/reviewed.txt').write_text('yes')\"",
+                           review_commands=["python3 -c \"import sys,pathlib;sys.exit(0 if pathlib.Path('src/reviewed.txt').exists() else 1)\""])
+        write(repo / "tasks.json", json.dumps({"tasks": [review_heal]}))
+        run(repo, "init", "--file", "tasks.json")
+        review_heal_run = run(repo, "run", "--task", "reviewheal")
+        review_heal_receipt = json.loads((repo / ".aurora" / "tasks" / "reviewheal" / "evidence" / "receipt.json").read_text())
+        total += 1; passed += test(
+            "a failing review heals in-card instead of killing the night",
+            review_heal_run.returncode == 0
+            and review_heal_receipt["state"] == "ready_to_commit"
+            and len(review_heal_receipt["attempts"]) == 2
+            and review_heal_receipt["attempts"][0]["review"] == "fail"
+            and review_heal_receipt["attempts"][1]["review"] == "pass"
+        )
+
+        # 放宽：approval_policy=none 是显式豁免，退化为单模型连续尝试（⛔ 不是偷偷跳过评审）
+        waived = dict(base, id="waived", max_attempts=1, approval_policy="none", review_commands=[])
+        write(repo / "tasks.json", json.dumps({"tasks": [waived]}))
+        run(repo, "init", "--file", "tasks.json")
+        waived_run = run(repo, "run", "--task", "waived")
+        waived_receipt = json.loads((repo / ".aurora" / "tasks" / "waived" / "evidence" / "receipt.json").read_text())
+        total += 1; passed += test(
+            "approval_policy=none degrades to single-model retries and records the waiver",
+            waived_run.returncode == 0
+            and waived_receipt["state"] == "ready_to_commit"
+            and waived_receipt["review_waived"] is True
+        )
+
+        # 放宽：resume 时验收标准改过 ⇒ 不许裸续跑（拿旧代码验新标准），要 --rework 明确重来
+        drift = dict(base, id="drift", max_attempts=1,
+                     implement_command="python3 -c \"from pathlib import Path;Path('src/main.txt').write_text('changed\\n')\"",
+                     test_command="python3 -c \"import sys;sys.exit(1)\"")
+        write(repo / "tasks.json", json.dumps({"tasks": [drift]}))
+        run(repo, "init", "--file", "tasks.json")
+        run(repo, "run", "--task", "drift")
+        # 改验收标准要直接改卡集（.aurora/tasks.json）：`init` 会把状态重置成 pending，
+        # 走不到 resume 分支——这正是「init 是换卡集、不是重跑」那条规矩的现场。
+        drifted = dict(drift, acceptance=["换了一套完全不同的验收标准"])
+        write(repo / ".aurora" / "tasks.json", json.dumps({"tasks": [drifted]}))
+        drift_resume = run(repo, "run", "--task", "drift", "--resume")
+        total += 1; passed += test(
+            "resume refuses to reuse old code when acceptance changed",
+            drift_resume.returncode != 0 and "acceptance_changed" in drift_resume.stderr
+        )
+        drift_rework = run(repo, "run", "--task", "drift", "--resume", "--rework")
+        total += 1; passed += test(
+            "--rework discards the stale worktree and starts over under the new acceptance",
+            "acceptance_changed" not in drift_rework.stderr
+            and "丢弃旧 worktree" in drift_rework.stdout + drift_rework.stderr
         )
 
         panel = dict(base, id="panelsplit", max_attempts=1,
@@ -461,11 +666,10 @@ def main():
         pre_run = run(repo, "run", "--task", "pregoal")
         pre_receipt = json.loads((repo / ".aurora" / "tasks" / "pregoal" / "evidence" / "receipt.json").read_text())
         total += 1; passed += test(
-            "preflight refuses a goal card without goal_check before paying for implementation",
-            pre_run.returncode != 0
-            and pre_receipt["reason"] == "preflight_refused"
-            and "goal_without_check" in [item["code"] for item in pre_receipt["refusals"]]
-            and not (repo / ".aurora" / "tasks" / "pregoal" / "task.json").read_text().count('"worktree"')
+            "preflight warns about a goal card without goal_check instead of refusing it",
+            pre_run.returncode == 0
+            and pre_receipt.get("goal", {}).get("status") == "ignored_no_check"
+            and "goal_without_check" in [item["code"] for item in pre_receipt.get("warnings", [])]
         )
 
         noreview = dict(base, id="noreview", max_attempts=1, review_commands=[])
@@ -550,8 +754,62 @@ def main():
             led_receipt["fingerprint"].startswith("sha256:") and len(led_receipt["fingerprint"]) == 39
         )
 
-        # 首航问话：角色 → 卡字段（2026-11-23 加）
-        sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+        majority = dict(
+            base, id="majority", max_attempts=1, approval_policy="majority",
+            reviewer_ids=["reviewer-a", "reviewer-b", "reviewer-c"],
+            review_commands=[
+                vote_command("reviewer-a", "pass"),
+                vote_command("reviewer-b", "pass"),
+                vote_command("reviewer-c", "fail"),
+            ],
+            implement_command="python3 -c \"from pathlib import Path;Path('src/main.txt').write_text('changed\\\\n')\"",
+        )
+        write(repo / "tasks.json", json.dumps({"tasks": [majority]}))
+        run(repo, "init", "--file", "tasks.json")
+        majority_run = run(repo, "run", "--task", "majority")
+        majority_receipt = json.loads((repo / ".aurora" / "tasks" / "majority" / "evidence" / "receipt.json").read_text())
+        total += 1; passed += test(
+            "two of three independent votes release both review stages",
+            majority_run.returncode == 0
+            and majority_receipt["acceptance_reviews"]["pass_count"] == 2
+            and majority_receipt["reviews"]["pass_count"] == 2
+            and majority_receipt["state"] == "ready_to_commit"
+        )
+
+        no_quorum = dict(
+            majority, id="no-quorum", reviewer_ids=["reviewer-a", "reviewer-b"],
+            review_commands=[vote_command("reviewer-a", "pass"), vote_command("reviewer-b", "fail")],
+        )
+        write(repo / "tasks.json", json.dumps({"tasks": [no_quorum]}))
+        run(repo, "init", "--file", "tasks.json")
+        no_quorum_run = run(repo, "run", "--task", "no-quorum")
+        no_quorum_receipt = json.loads((repo / ".aurora" / "tasks" / "no-quorum" / "evidence" / "receipt.json").read_text())
+        total += 1; passed += test(
+            "two-reviewer tie does not release the task",
+            no_quorum_run.returncode != 0
+            and no_quorum_receipt["reviews"]["pass_count"] == 1
+            and no_quorum_receipt["state"] == "stuck"
+        )
+
+        mismatched = dict(
+            majority, id="mismatched", reviewer_ids=["reviewer-a", "reviewer-b"],
+            review_commands=[
+                vote_command("reviewer-a", "pass", reported_id="someone-else"),
+                vote_command("reviewer-b", "pass"),
+            ],
+        )
+        write(repo / "tasks.json", json.dumps({"tasks": [mismatched]}))
+        run(repo, "init", "--file", "tasks.json")
+        mismatched_run = run(repo, "run", "--task", "mismatched")
+        mismatched_receipt = json.loads((repo / ".aurora" / "tasks" / "mismatched" / "evidence" / "receipt.json").read_text())
+        total += 1; passed += test(
+            "vote with a mismatched reviewer id is not counted",
+            mismatched_run.returncode != 0
+            and mismatched_receipt["reviews"]["votes"][0]["verdict"] == "unknown"
+            and mismatched_receipt["reviews"]["pass_count"] == 1
+        )
+
+        # 首次接入问答：输入角色 → 多数评审卡
         import importlib
         setup_mod = importlib.import_module("setup")
         roles = setup_mod.card_from_roles(
@@ -560,11 +818,12 @@ def main():
             goal="用户能看到新数据", goal_check="python3 check_goal.py",
         )
         total += 1; passed += test(
-            "first-sail roles map to the right card fields (only the captain holds a passing vote)",
+            "setup maps two or three distinct reviewers into the majority gate",
             roles["implement_command"] == "python3 impl.py"
             and roles["fix_command"] == "python3 fix.py"
-            and roles["review_commands"] == ["python3 captain.py"]
-            and roles["panel_commands"] == ["python3 mate.py", "python3 second.py"]
+            and roles["approval_policy"] == "majority"
+            and roles["reviewer_ids"] == ["reviewer-a", "reviewer-b", "reviewer-c"]
+            and roles["review_commands"] == ["python3 captain.py", "python3 mate.py", "python3 second.py"]
             and roles["goal_check"] == "python3 check_goal.py"
         )
 
@@ -574,7 +833,7 @@ def main():
         except ValueError:
             refused_roles = True
         total += 1; passed += test(
-            "first-sail refuses to build a card without a captain",
+            "setup refuses to build a majority card without two reviewers",
             refused_roles
         )
 
@@ -588,13 +847,14 @@ def main():
         stub_card = json.loads(stub_path.read_text())["tasks"][0] if stub_path.exists() else {}
         total += 1; passed += test(
             "interview writes a first-sail stub card instead of polluting tasks.json",
-            stub_card.get("review_commands") == ["python3 captain.py"]
-            and stub_card.get("panel_commands") == ["python3 mate.py"]
+            stub_card.get("approval_policy") == "majority"
+            and stub_card.get("reviewer_ids") == ["reviewer-a", "reviewer-b"]
+            and stub_card.get("review_commands") == ["python3 captain.py", "python3 mate.py"]
         )
 
         gaps = setup_mod.stub_gaps(roles)
         total += 1; passed += test(
-            "first-sail names the gaps a stub card still has (build/test/acceptance TODO)",
+            "first-run names the gaps a stub card still has (build/test/acceptance TODO)",
             len(gaps) >= 3 and any("build_command" in g for g in gaps)
             and any("test_command" in g for g in gaps)
         )

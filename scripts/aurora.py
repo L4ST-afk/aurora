@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,26 @@ def validate_task(task):
         raise ValueError("acceptance must be a non-empty list")
     if task["max_attempts"] < 1 or task["timeout_seconds"] < 1 or task["cost_ceiling"] < 0:
         raise ValueError("invalid limit value")
+    if "total_timeout_seconds" in task:
+        if (isinstance(task["total_timeout_seconds"], bool)
+                or not isinstance(task["total_timeout_seconds"], (int, float))
+                or task["total_timeout_seconds"] < 1):
+            raise ValueError("total_timeout_seconds must be a positive number")
+    if task.get("approval_policy", "legacy_all") not in {"legacy_all", "majority", "none"}:
+        raise ValueError("approval_policy must be legacy_all, majority or none")
+    if task.get("approval_policy") == "majority":
+        commands = task.get("review_commands")
+        reviewer_ids = task.get("reviewer_ids")
+        if not isinstance(commands, list) or not 2 <= len(commands) <= 3:
+            raise ValueError("majority approval requires 2 or 3 review_commands")
+        if not isinstance(reviewer_ids, list) or len(reviewer_ids) != len(commands):
+            raise ValueError("reviewer_ids must match review_commands")
+        if (any(not isinstance(item, str) or not item.strip() for item in reviewer_ids)
+                or len(set(reviewer_ids)) != len(reviewer_ids)):
+            raise ValueError("reviewer_ids must be non-empty and unique")
+        if (any(not isinstance(item, str) or not item.strip() for item in commands)
+                or len(set(commands)) != len(commands)):
+            raise ValueError("majority review commands must be non-empty and unique")
     # 可选终局层（2026-11-23 加，向后兼容：旧卡无这两字段照常加载）
     if "goal" in task and (not isinstance(task["goal"], str) or not task["goal"].strip()):
         raise ValueError("goal must be a non-empty string")
@@ -132,7 +153,9 @@ def save_task(repo, task, state, evidence=None, worktree=None, branch=None):
     record["state"] = state
     record["updated_at"] = utc_now()
     if evidence is not None:
-        record["evidence"] = evidence
+        record["evidence"] = (
+            enrich_stuck(dict(evidence), state=state) if isinstance(evidence, dict) else evidence
+        )
     if worktree is not None:
         record["worktree"] = worktree
     if branch is not None:
@@ -252,22 +275,126 @@ def preflight_refusals(task):
     `review_commands` 为空要到 `reviews_pass` 计算时），等于先付一整轮模型钱再告诉人「这卡不行」。
     这里只拒**确定性**缺项，⛔ 不猜实现难不难、⛔ 不预判 build/test 会不会失败。
     返回 (blocking, warnings)。
+
+    放宽（2026-11-23 晚）：`goal` 缺 `goal_check` 从阻断降为警告——goal 本来就不进裁决，
+    缺验证手段不该让整张卡在夜间报废；`approval_policy=none` 是显式豁免，不再要求 review_commands。
     """
     blocking, warnings = [], []
     if not task.get("implement_command"):
-        blocking.append({"code": "adapter_missing", "detail": "没有 implement_command"})
+        blocking.append({"code": "adapter_missing", "detail": "没有 implement_command",
+                         "fix": '补 implement_command，例如 --implement "你的实现器命令"'})
     if not task.get("build_command") or not task.get("test_command"):
-        blocking.append({"code": "acceptance_commands_missing", "detail": "缺 build_command 或 test_command"})
-    if not (task.get("review_commands") or []):
+        blocking.append({"code": "acceptance_commands_missing", "detail": "缺 build_command 或 test_command",
+                         "fix": '补两条可运行命令：--build "npm run build" --test "npm test"'})
+    review_commands = task.get("review_commands") or []
+    if task.get("approval_policy") == "none":
+        # 显式豁免：卡上声明「这活不需要独立评审」，退化为单模型连续尝试。
+        # ⛔ 不是偷偷跳过——回执记 review_waived，commit 仍要人工签字。
+        if review_commands:
+            warnings.append({"code": "reviews_ignored",
+                             "detail": "approval_policy=none，卡上的 review_commands 不会被执行"})
+    elif task.get("approval_policy") == "majority":
+        reviewer_ids = task.get("reviewer_ids") or []
+        if (not 2 <= len(review_commands) <= 3
+                or len(reviewer_ids) != len(review_commands)
+                or len(set(reviewer_ids)) != len(reviewer_ids)
+                or len(set(review_commands)) != len(review_commands)):
+            blocking.append({"code": "review_quorum_invalid",
+                             "detail": "majority approval requires 2–3 distinct review commands and matching unique reviewer_ids",
+                             "fix": "给 2–3 条不同的 review_commands，并让 reviewer_ids 与之一一对应且不重复"})
+    elif not review_commands:
         blocking.append({"code": "reviews_never_pass",
-                          "detail": "review_commands 为空 ⇒ reviews_pass 恒为 False ⇒ ready 合取永不成立"})
+                         "detail": "review_commands 为空 ⇒ reviews_pass 恒为 False ⇒ ready 合取永不成立",
+                         "fix": '至少给一条评审命令，末行输出 {"reviewer_id": "...", "verdict": "pass|fail|abstain"}；'
+                                '确实不需要评审就写 approval_policy: "none"'})
     if task.get("goal") and not task.get("goal_check"):
-        blocking.append({"code": "goal_without_check",
-                          "detail": "声明了 goal 却没给 goal_check ⇒ 必然停在 missing_check"})
+        warnings.append({"code": "goal_without_check",
+                         "detail": "声明了 goal 但没给 goal_check ⇒ 按 ignored_no_check 处理（goal 不进裁决，不阻断）",
+                         "fix": '想让它真起作用就补 goal_check；否则删掉 goal 更诚实'})
     if int(task.get("max_attempts", 1)) > 1 and not task.get("fix_command"):
         warnings.append({"code": "attempts_without_fix",
                          "detail": "max_attempts>1 但没有 fix_command ⇒ 实际只跑 1 次（不浪费钱，只是别指望自愈）"})
     return blocking, warnings
+
+
+# 停因分级（2026-11-23 加，乙批）：停在 `stuck` 不等于「这活失败了」。
+# 有些停因是在等外部条件（人答复、额度、合议定夺），有些是真做不下去（重试用尽、越界）。
+# 分级的用处只有一个：回执要能一眼看出「在等谁做什么」，以及续跑算不算合理。
+# ⛔ 分级不改裁决：ready 的合取条件一律不动，这里只多写两个字段。
+STUCK_META = {
+    "preflight_refused": ("fix_card", "改卡：按 refusals[].fix 补齐后再 run（这张卡还没花过钱）"),
+    "adapter_missing": ("fix_card", "改卡：补 implement_command"),
+    "acceptance_commands_missing": ("fix_card", "改卡：补 build_command 与 test_command"),
+    "cost_ceiling": ("awaiting_budget", "等额度：提高 cost_ceiling 或另立预算后 run --resume"),
+    "attempts_exhausted": ("rework", "人接手：看 evidence/attempts 与 result.md，改实现、补 fix_command，或写答复后 run --resume"),
+    "violations": ("rework", "人接手：改动越过 allowed_paths／protected_paths，先决定这些路径该不该动"),
+    "tests_fail": ("rework", "人接手：build/test 没过，看 ledger 定位哪一步红"),
+    "acceptance_vote": ("awaiting_panel", "等合议：看 evidence/escalation.json 定夺"),
+    "reviews_vote": ("awaiting_panel", "等合议：看 evidence/escalation.json 定夺"),
+    "goal": ("rework", "人接手：goal_check 未过或缺证据，缺证据不补判"),
+    "unknown": ("unknown", "未分类停因：先看 evidence/ 与 result.md 再定"),
+}
+
+
+def stuck_meta(reason):
+    """把停因映射成 (resume_kind, waiting_on)；未知停因不猜，落 unknown。"""
+    kind, hint = STUCK_META.get(reason or "unknown", STUCK_META["unknown"])
+    return {"resume_kind": kind, "waiting_on": hint}
+
+
+def enrich_stuck(payload, reason=None, state=None):
+    """给任何要落盘的 stuck 材料补 resume_kind／waiting_on（已有值不覆盖）。
+
+    `state` 参数给 save_task 用：那张卡的 evidence 只是一段摘要，自己不带 state，
+    要靠调用方把这张卡的状态递进来，否则永远判不成 stuck。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    if (payload.get("state") or state) != "stuck":
+        return payload
+    reason = reason or payload.get("reason") or "unknown"
+    for key, value in stuck_meta(reason).items():
+        payload.setdefault(key, value)
+    return payload
+
+
+def write_receipt(path, receipt, reason=None):
+    """统一出口：回执落盘前一律过一遍 enrich_stuck（⛔ 别绕过它直接 write_json）。"""
+    write_json(path, enrich_stuck(receipt, reason))
+
+
+REPLY_FIELDS = ("from", "text", "at")
+
+
+def write_reply(repo, task_id, text, sender="human"):
+    """人给这张卡留一句答复（2026-11-23 加，乙批）。
+
+    park 之后要能续跑，光「人接手」不够——答复得有个一等位置放下来，
+    否则 `run --resume` 只能拿同一份旧卡再跑一遍。答复落
+    `.aurora/tasks/<id>/reply.json`，⛔ 不写 tasks.json（卡集仍是裁决正本）。
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("reply text required")
+    directory = task_dir(repo, task_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = {"from": str(sender), "text": text.strip(), "at": utc_now()}
+    write_json(directory / "reply.json", payload)
+    return directory / "reply.json", payload
+
+
+def read_reply(directory):
+    """读答复；没有就返回 None。坏文件按缺失处理，⛔ 不因此中止航次。"""
+    path = directory / "reply.json"
+    if not path.exists():
+        return None
+    try:
+        data = read_json(path)
+    except (json.JSONDecodeError, ValueError, OSError):
+        log(directory, "reply.json 无法解析，按缺失处理")
+        return None
+    if not isinstance(data, dict) or not str(data.get("text") or "").strip():
+        return None
+    return data
 
 
 def ledger_append(directory, entry):
@@ -328,10 +455,27 @@ def worktree_fingerprint(path):
     return "sha256:" + digest.hexdigest()[:32]
 
 
-def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready):
+def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
+                      deadline=None, extra_env=None, reviewer_id=None):
     """跑一条外部命令并记一条账本（丙批）。"""
-    result = run_command(command, cwd, task["timeout_seconds"], env=stage_env(task, stage))
-    ledger_append(directory, {
+    result = None
+    timeout = float(task["timeout_seconds"])
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result = {
+                "ok": False, "exit": None, "timeout": True,
+                "output": "total_timeout_exceeded",
+                "elapsed_seconds": 0.0,
+            }
+        else:
+            timeout = min(timeout, remaining)
+    if result is None:
+        env = stage_env(task, stage)
+        if extra_env:
+            env.update(extra_env)
+        result = run_command(command, cwd, timeout, env=env)
+    entry = {
         "at": utc_now(),
         "stage": stage,
         "command": command,
@@ -341,8 +485,52 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready)
         "elapsed_seconds": result.get("elapsed_seconds"),
         "source": "live",
         "counts_toward_ready": bool(counts_toward_ready),
-    })
+    }
+    if reviewer_id is not None:
+        entry["reviewer_id"] = reviewer_id
+    ledger_append(directory, entry)
     return result
+
+
+def run_review_votes(directory, task, stage, cwd, deadline=None):
+    """Run isolated reviewer commands and count only identity-matched JSON votes."""
+    reviewers = task["reviewer_ids"]
+    votes = []
+    for reviewer_id, command in zip(reviewers, task["review_commands"]):
+        result = run_stage_command(
+            directory, task, stage, command, cwd, counts_toward_ready=True,
+            deadline=deadline,
+            extra_env={"AURORA_REVIEWER_ID": reviewer_id},
+            reviewer_id=reviewer_id,
+        )
+        verdict = "unknown"
+        if result["ok"]:
+            for line in reversed((result.get("output") or "").splitlines()):
+                if not line.strip():
+                    continue
+                try:
+                    response = json.loads(line)
+                except json.JSONDecodeError:
+                    break
+                if isinstance(response, dict) and response.get("reviewer_id") == reviewer_id:
+                    candidate = response.get("verdict")
+                    if candidate in {"pass", "fail", "abstain"}:
+                        verdict = candidate
+                break
+        votes.append({
+            "reviewer_id": reviewer_id,
+            "command": command,
+            "verdict": verdict,
+            "result": result,
+        })
+    quorum = len(reviewers) // 2 + 1
+    pass_count = sum(vote["verdict"] == "pass" for vote in votes)
+    return {
+        "votes": votes,
+        "quorum": quorum,
+        "pass_count": pass_count,
+        "passed": pass_count >= quorum,
+    }
 
 
 def stage_env(task, stage):
@@ -360,35 +548,172 @@ def stage_env(task, stage):
 
 
 def run_command(command, cwd, timeout, env=None):
-    started = time.time()
+    started = time.monotonic()
+    proc = None
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             command,
             shell=True,
             cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=timeout,
             env=env,
+            start_new_session=True,
         )
+        output, _ = proc.communicate(timeout=timeout)
         return {
-            "ok": result.returncode == 0,
-            "exit": result.returncode,
-            "output": result.stdout[-8000:],
-            "elapsed_seconds": round(time.time() - started, 3),
+            "ok": proc.returncode == 0,
+            "exit": proc.returncode,
+            "output": output[-8000:],
+            "elapsed_seconds": round(time.monotonic() - started, 3),
         }
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                output, _ = proc.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                output, _ = proc.communicate()
         return {
             "ok": False,
-            "exit": None,
+            "exit": None if proc is None else proc.returncode,
             "timeout": True,
-            "output": _decode_timeout_output(exc),
-            "elapsed_seconds": round(time.time() - started, 3),
+            "output": (output or "")[-8000:],
+            "elapsed_seconds": round(time.monotonic() - started, 3),
         }
 
 
-def run_task(repo, task_id, cost=None, resume=False):
+def scan_violations(changes, task):
+    """按白名单与保护路径扫改动面（纯函数，便于每轮重算，⛔ 不缓存中途快照）。"""
+    violations = []
+    for path in changes:
+        if not is_within(path, task["allowed_paths"]):
+            violations.append({"type": "outside_allowlist", "path": path})
+        if is_within(path, task["protected_paths"]):
+            violations.append({"type": "protected_path", "path": path})
+    return violations
+
+
+def acceptance_fingerprint(task):
+    """卡上「判什么算过」的指纹：acceptance／goal／goal_check 三者。
+
+    resume 时拿它比对，就能回答「人是不是改了验收标准」——
+    以前无条件复用旧 worktree，改了标准再 resume 等于拿旧代码验新标准（已知缺口 #4）。
+    """
+    payload = {
+        "acceptance": task.get("acceptance"),
+        "goal": task.get("goal"),
+        "goal_check": task.get("goal_check"),
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, review_results,
+                        reviews_pass, goal_result, deadline=None):
+    """分歧闸（L1）：只在三种**可计算**情况下升级，⛔ 不接受「模型觉得难」。
+
+    抽成函数是为了让「次数用尽停卡」那条路径也能产出诊断——以前评审一挂就直接
+    attempts_exhausted 返回，人连 escalation.json 都拿不到，等于夜里报废且不知为什么。
+    评审席（panel_commands）有分歧检测权、**没有通过权**：只产出 settled/split，
+    ⛔ 永远不写 state、不进 ready 合取。
+    """
+    triggers = []
+    flips = [item["test"] for item in attempts if item.get("test") is not None]
+    threshold = int(task.get("flip_threshold", 2))
+    pass_at = [index for index, code in enumerate(flips) if code == 0]
+    fail_at = [index for index, code in enumerate(flips) if code != 0]
+    # 真 flaky = 同一份代码给出两种结果。有 fix_command 时「先失败后通过」是自愈，
+    # 不算翻转；只有「通过之后又失败」才算。没有 fix_command 时同一条命令跑两次结果不同即算。
+    if len(flips) >= threshold and pass_at and fail_at:
+        if max(fail_at) > min(pass_at) or not task.get("fix_command"):
+            triggers.append("flaky_evidence")
+    if tests_ok and review_results and not reviews_pass:
+        triggers.append("review_contradicts_tests")
+    if goal_result is not None and bool(goal_result["ok"]) != tests_ok:
+        triggers.append("goal_contradicts_tests")
+
+    escalation = {"triggers": triggers, "panel": [], "verdict": "not_triggered", "note": ""}
+    if not triggers:
+        return escalation
+    panel_commands = task.get("panel_commands") or []
+    if not panel_commands:
+        escalation["verdict"] = "no_panel"
+        escalation["note"] = "触发了分歧闸但卡上没给 panel_commands；保持原判，等人定夺"
+    else:
+        # 串行＋盲评：一次只开一席，出现互斥或两席一致就停。
+        # 盲＝后席只拿到 `AURORA_PANEL_SEAT` 与同一份证据，⛔ 不拿前席 verdict 喂它
+        # （锚定会把「席位数＝独立意见来源」做成假的）。
+        seats = []
+        budget = int(task.get("panel_budget") or 0)
+        started = time.monotonic()  # ⛔ 别用 time.time()：和 monotonic 相减会得出巨大的负数剩余时间，预算永远用不完
+        stop_reason = "seats_exhausted"
+        for index, command in enumerate(panel_commands, start=1):
+            elapsed = time.monotonic() - started
+            remaining = float(task["timeout_seconds"])
+            if budget:
+                remaining = min(remaining, budget - elapsed)
+            if deadline is not None:
+                remaining = min(remaining, deadline - time.monotonic())
+            if remaining <= 0:
+                stop_reason = "budget_exhausted"
+                break
+            env = stage_env(task, "panel")
+            env["AURORA_PANEL_SEAT"] = str(index)
+            seat = run_command(command, worktree_path, remaining, env=env)
+            ledger_append(directory, {
+                "at": utc_now(), "stage": "panel", "seat": index, "command": command,
+                "exit": seat.get("exit"), "ok": bool(seat.get("ok")),
+                "elapsed_seconds": seat.get("elapsed_seconds"),
+                "source": "live", "counts_toward_ready": False,
+            })
+            text = (seat["output"] or "").lower()
+            verdict = "unknown"
+            for word in ("split", "pass", "fail"):
+                if f"verdict: {word}" in text or f"verdict:{word}" in text:
+                    verdict = word
+                    break
+            seats.append({"seat": index, "command": command, "exit": seat["exit"],
+                          "verdict": verdict, "output": seat["output"]})
+            known = [item["verdict"] for item in seats if item["verdict"] != "unknown"]
+            if "split" in known:
+                stop_reason = "split_found"
+                break
+            if len(set(known)) > 1:
+                stop_reason = "disagreement"
+                break
+            if len(known) >= 2:
+                stop_reason = "agreement"
+                break
+        escalation["panel"] = seats
+        escalation["panel_budget"] = budget or None
+        escalation["panel_elapsed"] = round(time.monotonic() - started, 3)
+        escalation["panel_stop"] = stop_reason
+        known = [item["verdict"] for item in seats if item["verdict"] != "unknown"]
+        if "split" in known or len(set(known)) > 1:
+            escalation["verdict"] = "split"
+        elif len(known) >= 2 and len(set(known)) == 1:
+            escalation["verdict"] = known[0]
+        else:
+            # 单席（或唯一一席 unknown）不足以构成「合议」，也不足以定分歧
+            escalation["verdict"] = "panel_incomplete"
+        escalation["note"] = ("评审席只作分歧检测，⛔ 不改 state；"
+                              + ("split ⇒ 该开双路（L2 未实现），请人工定夺" if escalation["verdict"] == "split"
+                                 else "席数/预算不足，结果不完整；保持原判，请人工定夺"))
+    write_json(directory / "evidence" / "escalation.json", escalation)
+    log(directory, "escalation triggers=" + ",".join(triggers) + " verdict=" + escalation["verdict"])
+    return escalation
+
+
+def run_task(repo, task_id, cost=None, resume=False, rework=False):
     _, tasks = load_tasks(repo)
     task = next((item for item in tasks if item["id"] == task_id), None)
     if task is None:
@@ -408,13 +733,16 @@ def run_task(repo, task_id, cost=None, resume=False):
             "reason": "preflight_refused",
             "refusals": blocking,
             "warnings": warnings,
-            "cost": 0.0 if cost is None else float(cost),
+            "cost": None if cost is None else float(cost),
+            "cost_source": "caller" if cost is not None else "unknown",
             "updated_at": utc_now(),
         }
-        write_json(directory / "evidence" / "receipt.json", receipt)
+        write_receipt(directory / "evidence" / "receipt.json", receipt)
         (directory / "evidence" / "result.md").write_text(
             "# 未运行（前置预检拒）\n\n"
-            + "\n".join(f"- `{item['code']}`：{item['detail']}" for item in blocking)
+            + "\n".join(
+                f"- `{item['code']}`：{item['detail']}\n  - fix：{item.get('fix', '（未给修法，按 refusals 字段自查）')}"
+                for item in blocking)
             + "\n",
             encoding="utf-8",
         )
@@ -431,8 +759,8 @@ def run_task(repo, task_id, cost=None, resume=False):
         print(f"run_locked: {task_id} 已被另一个 run 持有", file=sys.stderr)
         return 2
 
-    cost_so_far = 0.0 if cost is None else float(cost)
-    if cost_so_far > task["cost_ceiling"]:
+    cost_so_far = None if cost is None else float(cost)
+    if cost_so_far is not None and cost_so_far > task["cost_ceiling"]:
         save_task(repo, task, "stuck", evidence={"reason": "cost_ceiling"})
         log(directory, "STOP cost_ceiling exceeded")
         return 2
@@ -442,14 +770,66 @@ def run_task(repo, task_id, cost=None, resume=False):
     # 状态门（2026-11-23 加）：只有 pending 能进 run。其余态（含 stuck／committed）一律拒，
     # 要重跑须人工 `init` 重置（⛔ 别靠改 task.json 的 state 口令绕过）。
     prior_state = old_record.get("state", "pending")
+    reply_info = None
     if prior_state == "stuck" and resume:
         # resume（2026-11-23 加）：复用原 worktree 与改动，⛔ 不重新 checkout、⛔ 不清空已实现的代码。
         # 这是「重跑」的唯一正确入口——`init` 是换卡集，用它来重跑会丢 worktree 字段（实测会报
         # worktree already exists）。
-        log(directory, f"resume from stuck（attempts 归零，worktree 保留）")
+        log(directory, "resume from stuck（attempts 归零，worktree 保留）")
+        # 验收标准对账（2026-11-23 晚，补已知缺口 #4）：以前无条件复用旧 worktree，
+        # 人改了 acceptance／goal 再 resume，等于拿旧代码去验新标准——验过了也是假的。
+        # 现在比指纹：标准变了就不许裸续跑，要么 --rework 明确重来，要么把标准改回去。
+        # 指纹从 evidence/receipt.json 读：task.json 的 evidence 只是摘要，不带这个字段。
+        previous_acceptance = None
+        prior_receipt = directory / "evidence" / "receipt.json"
+        if prior_receipt.exists():
+            try:
+                previous_acceptance = read_json(prior_receipt).get("acceptance_fingerprint")
+            except (json.JSONDecodeError, ValueError, OSError):
+                previous_acceptance = None
+        if not previous_acceptance:
+            previous_acceptance = (old_record.get("evidence") or {}).get("acceptance_fingerprint")
+        current_acceptance = acceptance_fingerprint(task)
+        if previous_acceptance and previous_acceptance != current_acceptance:
+            if not rework:
+                print(
+                    f"acceptance_changed: {task_id} 的 acceptance／goal 在 stuck 之后被改过，"
+                    "旧 worktree 里的代码是按旧标准写的。\n"
+                    "  要么把标准改回去，要么加 --rework 明确丢弃旧 worktree 重来。",
+                    file=sys.stderr,
+                )
+                return 2
+            log(directory, "acceptance changed + --rework：丢弃旧 worktree，按新标准重来")
+            old_worktree = old_record.get("worktree")
+            old_branch = old_record.get("branch")
+            if old_worktree:
+                lock = repo_lock(repo)
+                try:
+                    run_git(repo, "worktree", "remove", "--force", str(old_worktree))
+                finally:
+                    release_lock(lock)
+            if old_branch:
+                lock = repo_lock(repo)
+                try:
+                    run_git(repo, "branch", "-D", old_branch)
+                finally:
+                    release_lock(lock)
+            old_record = {}
+        # 人的答复（乙批）：有就注入所有后续阶段（$AURORA_REPLY），没有就明说在裸续跑——
+        # ⛔ 不因为缺答复就拒跑（人可能已在别处解决了问题），但回执要记下这次是等了谁／没等到。
+        reply_info = read_reply(directory)
+        if reply_info:
+            os.environ["AURORA_REPLY"] = str(reply_info["text"])
+            log(directory, f"reply from {reply_info.get('from')} at {reply_info.get('at')}（已注入 $AURORA_REPLY）")
+        else:
+            log(directory, "resume without reply（没有 reply.json：这次是裸续跑）")
     elif prior_state != "pending":
         print(f"state_gate: {task_id} 当前 {prior_state}，只有 pending 可进 run（重跑请人工 init 重置）", file=sys.stderr)
         return 2
+    deadline = (
+        time.monotonic() + float(task["total_timeout_seconds"])
+        if task.get("total_timeout_seconds") is not None else None
+    )
     worktree = old_record.get("worktree")
     branch = old_record.get("branch")
     if not worktree:
@@ -470,9 +850,10 @@ def run_task(repo, task_id, cost=None, resume=False):
             "reason": "adapter_missing",
             "implement": "not configured",
             "cost": cost_so_far,
+            "cost_source": "caller" if cost_so_far is not None else "unknown",
             "updated_at": utc_now(),
         }
-        write_json(directory / "evidence" / "receipt.json", receipt)
+        write_receipt(directory / "evidence" / "receipt.json", receipt)
         save_task(repo, task, "stuck", evidence=receipt, worktree=worktree, branch=branch)
         (directory / "evidence" / "result.md").write_text(
             "# 未运行\n\n外部实现适配器未配置；这是停止项，不代表实现完成。\n",
@@ -488,14 +869,28 @@ def run_task(repo, task_id, cost=None, resume=False):
         log(directory, "STOP build/test commands missing")
         return 2
 
-    # 尝试循环（2026-11-23 加，L0）：`max_attempts` 真接线。
-    # 第 1 次跑 implement；之后的每次跑 fix_command（卡上没给就只试一次，⛔ 不假装自愈）。
-    # 每轮都重跑 build/test，所以「失败」在卡内消耗次数，而不是一失败就把人叫醒。
+    # 尝试循环（2026-11-23 加，L0；同日放宽：评审与目标也进循环）。
+    # 以前 build/test 一过就跳出循环，评审或 goal 一挂直接 stuck——max_attempts 一次都没用上，
+    # 夜间无人值守等于「稍有不顺就报废」。现在每一轮都跑到 ready 的全部条件：
+    # 实现/修复 → build → test →（build/test 过了才跑评审与 goal，省钱）→ 判全绿。
+    # 任何一环不过且还有剩余次数，就进下一轮跑 fix_command。
     fix = task.get("fix_command")
     max_attempts = int(task.get("max_attempts", 1))
+    approval = task.get("approval_policy", "legacy_all")
+    majority = approval == "majority"
+    no_review = approval == "none"
     attempts = []
     implementation = None
     build_result = test_result = None
+    review_results = []
+    acceptance_reviews = None
+    reviews_pass = False
+    acceptance_pass = True
+    goal_result = None
+    goal_status = "not_declared"
+    goal_pass = True
+    changes = []
+    violations = []
     while True:
         attempt = len(attempts) + 1
         stage = "implement" if attempt == 1 else "fix"
@@ -503,146 +898,139 @@ def run_task(repo, task_id, cost=None, resume=False):
         if attempt > 1 and not step_command:
             break
         save_task(repo, task, "implementing" if attempt == 1 else "fixing", worktree=worktree, branch=branch)
-        step = run_stage_command(directory, task, stage, step_command, worktree_path, counts_toward_ready=False)
+        step = run_stage_command(directory, task, stage, step_command, worktree_path,
+                                 counts_toward_ready=False, deadline=deadline)
         if attempt == 1:
             implementation = step
         save_task(repo, task, "testing", worktree=worktree, branch=branch)
-        build_result = run_stage_command(directory, task, "build", build, worktree_path, counts_toward_ready=True)
-        test_result = run_stage_command(directory, task, "test", test, worktree_path, counts_toward_ready=True) if build_result["ok"] else {"ok": False, "exit": None, "skipped": True}
+        build_result = run_stage_command(directory, task, "build", build, worktree_path,
+                                         counts_toward_ready=True, deadline=deadline)
+        test_result = run_stage_command(directory, task, "test", test, worktree_path,
+                                        counts_toward_ready=True, deadline=deadline) if build_result["ok"] else {"ok": False, "exit": None, "skipped": True}
+        tests_ok = bool(build_result["ok"] and test_result["ok"])
+        # 评审与目标只在 build/test 过了才跑：测试就红的时候评审没有意义，先省钱。
+        if tests_ok:
+            save_task(repo, task, "reviewing", worktree=worktree, branch=branch)
+            if no_review:
+                # approval_policy=none（2026-11-23 放宽）：卡上显式声明「这活不需要独立评审」，
+                # 退化为单模型连续尝试。⛔ 这不是偷偷跳过评审——回执记 review_waived，
+                # 且 commit 仍要人工签字，不可逆动作的边界一点没松。
+                reviews_pass = True
+                acceptance_pass = True
+                review_results = []
+                acceptance_reviews = None
+            elif majority:
+                acceptance_reviews = run_review_votes(
+                    directory, task, "acceptance_review", worktree_path, deadline=deadline
+                )
+                review_results = run_review_votes(
+                    directory, task, "review", worktree_path, deadline=deadline
+                )
+                reviews_pass = review_results["passed"]
+                acceptance_pass = acceptance_reviews["passed"]
+            else:
+                review_results = []
+                for command in task.get("review_commands", []):
+                    review_results.append({
+                        "command": command,
+                        "result": run_stage_command(directory, task, "review", command, worktree_path,
+                                                    counts_toward_ready=True, deadline=deadline),
+                    })
+                reviews_pass = bool(review_results) and all(item["result"]["ok"] for item in review_results)
+                acceptance_pass = True
+            goal = task.get("goal")
+            goal_check = task.get("goal_check")
+            goal_result = None
+            if goal_check:
+                goal_result = run_stage_command(directory, task, "goal", goal_check, worktree_path,
+                                                counts_toward_ready=True, deadline=deadline)
+                goal_status = "pass" if goal_result["ok"] else "fail"
+            elif goal:
+                # 声明了 goal 却没给 goal_check：以前是 missing_check ⇒ 整卡 stuck。
+                # 放宽：goal 本来就不进裁决（只是人可读的终局描述），缺验证手段不该让夜间报废。
+                # 记 goal_ignored 留痕，按「没声明」处理，⛔ 不补判通过。
+                goal_status = "ignored_no_check"
+            else:
+                goal_status = "not_declared"
+            goal_pass = goal_status in {"not_declared", "ignored_no_check"} or bool(goal_result and goal_result["ok"])
+        else:
+            # 测试没过就不跑评审：本轮判红，等下一轮修完再评（省一轮评审钱）。
+            reviews_pass = False
+            acceptance_pass = False
+            goal_status = "not_declared"
+            goal_pass = False
+        changes = changed_paths(worktree_path)
+        violations = scan_violations(changes, task)
+        # 实现/修复这一步本身也必须成功：它超时或非零退出，后面 build/test 碰巧过了也不算这轮绿
+        # （旧口径如此，放宽的是「评审与目标进循环」，⛔ 不是「实现器挂了也算过」）。
+        step_ok = bool(step["ok"])
+        round_ok = step_ok and tests_ok and reviews_pass and acceptance_pass and goal_pass and not violations
         attempts.append({
             "attempt": attempt,
             "stage": stage,
             "step": step["exit"],
             "build": build_result["exit"],
             "test": test_result["exit"],
-            "ok": bool(step["ok"] and build_result["ok"] and test_result["ok"]),
+            "review": "pass" if reviews_pass else "fail",
+            "goal": goal_status,
+            "ok": round_ok,
         })
-        log(directory, f"attempt {attempt}/{max_attempts} stage={stage} step={step['exit']} build={build_result['exit']} test={test_result['exit']}")
-        if attempts[-1]["ok"] or attempt >= max_attempts:
+        log(directory, f"attempt {attempt}/{max_attempts} stage={stage} step={step['exit']} "
+                       f"build={build_result['exit']} test={test_result['exit']} "
+                       f"review={'pass' if reviews_pass else 'fail'} goal={goal_status}")
+        if round_ok or attempt >= max_attempts:
             break
 
     if not attempts[-1]["ok"]:
-        save_task(repo, task, "stuck", evidence={"attempts": attempts, "reason": "attempts_exhausted"}, worktree=worktree, branch=branch)
-        write_json(directory / "evidence" / "receipt.json", {
+        # 次数用尽（或没给 fix_command 只跑了一轮）才停。细分原因留在 blocking_stage，
+        # 让人一眼看出「是测试红、评审红还是目标没达成」——停因分级仍按 attempts_exhausted 归 rework。
+        if not tests_ok:
+            blocking_stage = "tests_fail"
+        elif violations:
+            blocking_stage = "violations"
+        elif not acceptance_pass:
+            blocking_stage = "acceptance_vote"
+        elif not reviews_pass:
+            blocking_stage = "reviews_vote"
+        elif not goal_pass:
+            blocking_stage = "goal"
+        else:
+            blocking_stage = "unknown"
+        # 停卡前也跑一次分歧闸：评审一挂就返回的话，人连「为什么挂」的诊断都拿不到。
+        # 这一步只写 escalation.json 与回执，⛔ 不改裁决、⛔ 不放行。
+        tests_ok_now = bool(build_result["ok"] and test_result["ok"])
+        escalation = evaluate_escalation(directory, task, worktree_path, attempts, tests_ok_now,
+                                         review_results, reviews_pass, goal_result, deadline=deadline)
+        save_task(repo, task, "stuck", evidence={"attempts": attempts, "reason": "attempts_exhausted",
+                                                 "blocking_stage": blocking_stage},
+                  worktree=worktree, branch=branch)
+        write_receipt(directory / "evidence" / "receipt.json", {
             "task_id": task_id,
             "state": "stuck",
             "reason": "attempts_exhausted",
+            "blocking_stage": blocking_stage,
+            "acceptance_fingerprint": acceptance_fingerprint(task),
             "attempts": attempts,
             "implementation": implementation,
+            "build": build_result,
+            "test": test_result,
+            "reviews": review_results,
+            "acceptance_reviews": acceptance_reviews,
+            "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
+            "escalation": escalation,
+            "changes": changes,
+            "violations": violations,
             "cost": cost_so_far,
+            "cost_source": "caller" if cost_so_far is not None else "unknown",
             "updated_at": utc_now(),
         })
-        log(directory, f"STOP attempts exhausted ({len(attempts)}/{max_attempts})")
+        log(directory, f"STOP attempts exhausted ({len(attempts)}/{max_attempts}) blocking={blocking_stage}")
         return 2
 
-    violations = []
-    changes = changed_paths(worktree_path)
-    for path in changes:
-        if not is_within(path, task["allowed_paths"]):
-            violations.append({"type": "outside_allowlist", "path": path})
-        if is_within(path, task["protected_paths"]):
-            violations.append({"type": "protected_path", "path": path})
-
-    review_results = []
-    for command in task.get("review_commands", []):
-        review_results.append({"command": command, "result": run_stage_command(directory, task, "review", command, worktree_path, counts_toward_ready=True)})
-
-    reviews_pass = bool(review_results) and all(item["result"]["ok"] for item in review_results)
-
-    # 目标层（2026-11-23 加，可选）：goal 只作人类可读的终局描述，裁决只认 goal_check 退出码。
-    # 真值表：声明了 goal 却没给 goal_check ＝ 缺证据 ＝ 失败（不补判通过）；两字段都无＝旧卡，照常跑。
-    goal = task.get("goal")
-    goal_check = task.get("goal_check")
-    goal_result = None
-    if goal and not goal_check:
-        goal_status = "missing_check"
-    elif goal_check:
-        goal_result = run_stage_command(directory, task, "goal", goal_check, worktree_path, counts_toward_ready=True)
-        goal_status = "pass" if goal_result["ok"] else "fail"
-    else:
-        goal_status = "not_declared"
-
-    # 分歧闸（2026-11-23 加，L1）：只在三种**可计算**情况下升级，⛔ 不接受「模型觉得难」。
-    # 评审席（panel_commands）有分歧检测权、**没有通过权**：它只能产出 settled/split，
-    # ⛔ 永远不写 state、不进 ready 合取。
-    tests_ok = build_result["ok"] and test_result["ok"]
-    triggers = []
-    flips = [item["test"] for item in attempts if item.get("test") is not None]
-    threshold = int(task.get("flip_threshold", 2))
-    pass_at = [index for index, code in enumerate(flips) if code == 0]
-    fail_at = [index for index, code in enumerate(flips) if code != 0]
-    # 真 flaky = 同一份代码给出两种结果。有 fix_command 时「先失败后通过」是自愈，
-    # 不算翻转；只有「通过之后又失败」才算。没有 fix_command 时同一条命令跑两次结果不同即算。
-    if len(flips) >= threshold and pass_at and fail_at:
-        if max(fail_at) > min(pass_at) or not task.get("fix_command"):
-            triggers.append("flaky_evidence")
-    if tests_ok and review_results and not reviews_pass:
-        triggers.append("review_contradicts_tests")
-    if goal_result is not None and bool(goal_result["ok"]) != tests_ok:
-        triggers.append("goal_contradicts_tests")
-
-    escalation = {"triggers": triggers, "panel": [], "verdict": "not_triggered", "note": ""}
-    if triggers:
-        panel_commands = task.get("panel_commands") or []
-        if not panel_commands:
-            escalation["verdict"] = "no_panel"
-            escalation["note"] = "触发了分歧闸但卡上没给 panel_commands；保持原判，等人定夺"
-        else:
-            # 串行＋盲评（乙批，2026-11-23 加）：一次只开一席，出现互斥或两席一致就停。
-            # 盲＝后席只拿到 `AURORA_PANEL_SEAT` 与同一份证据，⛔ 不拿前席 verdict 喂它
-            # （锚定会把「席位数＝独立意见来源」做成假的）。
-            seats = []
-            budget = int(task.get("panel_budget") or 0)
-            started = time.time()
-            stop_reason = "seats_exhausted"
-            for index, command in enumerate(panel_commands, start=1):
-                if budget and time.time() - started >= budget:
-                    stop_reason = "budget_exhausted"
-                    break
-                env = stage_env(task, "panel")
-                env["AURORA_PANEL_SEAT"] = str(index)
-                seat = run_command(command, worktree_path, task["timeout_seconds"], env=env)
-                ledger_append(directory, {
-                    "at": utc_now(), "stage": "panel", "seat": index, "command": command,
-                    "exit": seat.get("exit"), "ok": bool(seat.get("ok")),
-                    "elapsed_seconds": seat.get("elapsed_seconds"),
-                    "source": "live", "counts_toward_ready": False,
-                })
-                text = (seat["output"] or "").lower()
-                verdict = "unknown"
-                for word in ("split", "pass", "fail"):
-                    if f"verdict: {word}" in text or f"verdict:{word}" in text:
-                        verdict = word
-                        break
-                seats.append({"seat": index, "command": command, "exit": seat["exit"],
-                              "verdict": verdict, "output": seat["output"]})
-                known = [item["verdict"] for item in seats if item["verdict"] != "unknown"]
-                if "split" in known:
-                    stop_reason = "split_found"
-                    break
-                if len(set(known)) > 1:
-                    stop_reason = "disagreement"
-                    break
-                if len(known) >= 2:
-                    stop_reason = "agreement"
-                    break
-            escalation["panel"] = seats
-            escalation["panel_budget"] = budget or None
-            escalation["panel_elapsed"] = round(time.time() - started, 3)
-            escalation["panel_stop"] = stop_reason
-            known = [item["verdict"] for item in seats if item["verdict"] != "unknown"]
-            if "split" in known or len(set(known)) > 1:
-                escalation["verdict"] = "split"
-            elif len(known) >= 2 and len(set(known)) == 1:
-                escalation["verdict"] = known[0]
-            else:
-                # 单席（或唯一一席 unknown）不足以构成「合议」，也不足以定分歧
-                escalation["verdict"] = "panel_incomplete"
-            escalation["note"] = ("评审席只作分歧检测，⛔ 不改 state；"
-                                  + ("split ⇒ 该开双路（L2 未实现），请人工定夺" if escalation["verdict"] == "split"
-                                     else "席数/预算不足，结果不完整；保持原判，请人工定夺"))
-        write_json(directory / "evidence" / "escalation.json", escalation)
-        log(directory, "escalation triggers=" + ",".join(triggers) + " verdict=" + escalation["verdict"])
+    # 分歧闸（L1）：抽成 evaluate_escalation，停卡路径与正常路径共用同一份诊断。
+    tests_ok = bool(build_result["ok"] and test_result["ok"])
+    escalation = evaluate_escalation(directory, task, worktree_path, attempts, tests_ok,
+                                     review_results, reviews_pass, goal_result, deadline=deadline)
 
     # 反馈层（2026-11-23 加，可选）：只收建议，⛔ 退出码不计 ready、⛔ 不驱动状态。
     # 跑完做二次 diff 扫描：worktree 内任何新写入都判 feedback_side_effect——
@@ -650,7 +1038,8 @@ def run_task(repo, task_id, cost=None, resume=False):
     feedback = task.get("feedback_command")
     feedback_info = None
     if feedback:
-        feedback_result = run_stage_command(directory, task, "feedback", feedback, worktree_path, counts_toward_ready=False)
+        feedback_result = run_stage_command(directory, task, "feedback", feedback, worktree_path,
+                                            counts_toward_ready=False, deadline=deadline)
         evidence_dir = directory / "evidence"
         evidence_dir.mkdir(parents=True, exist_ok=True)
         (evidence_dir / "feedback.md").write_text(
@@ -674,30 +1063,51 @@ def run_task(repo, task_id, cost=None, resume=False):
         log(directory, f"feedback exit={feedback_result['exit']} side_effects={len(side_effects)}")
 
     tests_pass = build_result["ok"] and test_result["ok"]
-    goal_pass = goal_status != "missing_check" and (goal_result is None or goal_result["ok"])
-    ready = tests_pass and not violations and reviews_pass and goal_pass
+    ready = tests_pass and not violations and acceptance_pass and reviews_pass and goal_pass
 
+    if ready:
+        receipt_reason = None
+    elif violations:
+        receipt_reason = "violations"
+    elif not tests_pass:
+        receipt_reason = "tests_fail"
+    elif not acceptance_pass:
+        receipt_reason = "acceptance_vote"
+    elif not reviews_pass:
+        receipt_reason = "reviews_vote"
+    elif not goal_pass:
+        receipt_reason = "goal"
+    else:
+        receipt_reason = "unknown"
     receipt = {
         "task_id": task_id,
         "state": "ready_to_commit" if ready else "stuck",
+        "reason": receipt_reason,
+        "reply": reply_info,
         "fingerprint": worktree_fingerprint(worktree),
+        "acceptance_fingerprint": acceptance_fingerprint(task),
         "worktree": worktree,
         "branch": branch,
         "implementation": implementation,
         "build": build_result,
         "test": test_result,
         "reviews": review_results,
+        "acceptance_reviews": acceptance_reviews,
+        "approval_policy": task.get("approval_policy", "legacy_all"),
+        "review_waived": no_review,
+        "warnings": warnings,
         "attempts": attempts,
-        "goal": {"goal": goal, "status": goal_status, "check": goal_result},
+        "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
         "escalation": escalation,
         "feedback": feedback_info,
         "changes": changes,
         "violations": violations,
         "cost": cost_so_far,
+        "cost_source": "caller" if cost_so_far is not None else "unknown",
         "updated_at": utc_now(),
     }
     evidence_dir = directory / "evidence"
-    write_json(evidence_dir / "receipt.json", receipt)
+    write_receipt(evidence_dir / "receipt.json", receipt, reason=receipt_reason)
     if feedback_info is None:
         feedback_line = "none"
     else:
@@ -709,11 +1119,12 @@ def run_task(repo, task_id, cost=None, resume=False):
         f"- State: `{receipt['state']}`",
         f"- Build: {'PASS' if build_result['ok'] else 'FAIL'}",
         f"- Test: {'PASS' if test_result['ok'] else 'FAIL'}",
-        f"- Reviews: {'PASS' if reviews_pass else 'FAIL'}",
+        f"- Reviews: {'WAIVED（approval_policy=none）' if no_review else ('PASS' if reviews_pass else 'FAIL')}",
+        f"- Acceptance votes: {'WAIVED' if no_review else ('PASS' if acceptance_pass else 'FAIL')}",
         f"- Goal: `{goal_status}`" + ("" if goal_result is None else f"（exit {goal_result['exit']}）"),
         f"- Attempts: {len(attempts)}/{max_attempts}",
         f"- Fingerprint: `{receipt['fingerprint']}`",
-        f"- Escalation: `{escalation['verdict']}`" + (f"（{', '.join(triggers)}）" if triggers else ""),
+        f"- Escalation: `{escalation['verdict']}`" + (f"（{', '.join(escalation['triggers'])}）" if escalation["triggers"] else ""),
         f"- Feedback: {feedback_line}",
         f"- Violations: {len(violations)}",
     ]
@@ -773,7 +1184,7 @@ def clean_task(repo, task_id):
     if worktree:
         lock = repo_lock(repo)
         try:
-            result = run_git(repo, "worktree", "remove", "--force", str(worktree))
+            result = run_git(repo, "worktree", "remove", str(worktree))
         finally:
             release_lock(lock)
         if result.returncode != 0:
@@ -806,9 +1217,15 @@ def build_parser():
     status_parser.add_argument("--task", required=True)
     run_parser = sub.add_parser("run")
     run_parser.add_argument("--task", required=True)
-    run_parser.add_argument("--cost", default="0")
+    run_parser.add_argument("--cost", default=None, help="known cost spent before this run; omit when unknown")
     run_parser.add_argument("--resume", action="store_true",
                             help="从 stuck 继续，复用原 worktree（⛔ 不要用 init 重跑）")
+    run_parser.add_argument("--rework", action="store_true",
+                            help="配合 --resume：验收标准改过时，丢弃旧 worktree 按新标准重来")
+    reply_parser = sub.add_parser("reply")
+    reply_parser.add_argument("--task", required=True)
+    reply_parser.add_argument("--text", required=True, help="人对这张卡的答复（park 之后续跑时注入 $AURORA_REPLY）")
+    reply_parser.add_argument("--from", dest="sender", default="human")
     commit_parser = sub.add_parser("commit")
     commit_parser.add_argument("--task", required=True)
     commit_parser.add_argument("--yes", action="store_true")
@@ -869,8 +1286,14 @@ def main():
             return dry_run(repo)
         if args.command == "status":
             return status(repo, args.task)
+        if args.command == "reply":
+            path, payload = write_reply(repo, args.task, args.text, args.sender)
+            print(f"reply written: {path}")
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "run":
-            return run_task(repo, args.task, args.cost, resume=getattr(args, "resume", False))
+            return run_task(repo, args.task, args.cost, resume=getattr(args, "resume", False),
+                            rework=getattr(args, "rework", False))
         if args.command == "commit":
             if not args.yes:
                 print("commit requires --yes", file=sys.stderr)
