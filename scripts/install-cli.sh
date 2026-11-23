@@ -33,20 +33,38 @@ chmod +x "$SKILL_DIR/scripts/aurora"
 ln -sf "$SKILL_DIR/scripts/aurora" "$LINK"
 echo "已装：$LINK -> $SKILL_DIR/scripts/aurora"
 
+# 判「PATH 里有没有」要查**你的 shell 配置**，不能只查当前进程的 PATH。
+# 2026-11-24 修：之前只看 $PATH，而安装脚本常在不加载 .zshrc 的环境里跑（Perch、CI、cron），
+# 于是明明配好了也报「不在 PATH 里」——把人吓得去改一份本来就对的配置。
+in_path_now=0
 case ":$PATH:" in
-    *":$BIN_DIR:"*)
-        echo "PATH 里已经有 $BIN_DIR，直接敲： aurora --version"
-        ;;
-    *)
-        echo ""
-        echo "$BIN_DIR 不在 PATH 里。挑一个加进你的 shell 配置："
-        echo ""
-        echo "  # zsh（macOS 默认）"
-        echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
-        echo ""
-        echo "  # bash"
-        echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
-        echo ""
-        echo "加完敲： aurora --version"
-        ;;
+    *":$BIN_DIR:"*) in_path_now=1 ;;
 esac
+
+in_rc=0
+for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
+    [ -f "$rc" ] || continue
+    # 只认「把 $BIN_DIR 加进 PATH」的行，⛔ 不把别处提到同名的注释当成已配置
+    if grep -Eq "^[[:space:]]*export[[:space:]]+PATH=.*\\.local/bin" "$rc" 2>/dev/null; then
+        in_rc=1
+        echo "PATH 已配好（$rc 里已有 .local/bin）。新开终端直接敲： aurora --version"
+        break
+    fi
+done
+
+if [ "$in_rc" -eq 0 ]; then
+    if [ "$in_path_now" -eq 1 ]; then
+        echo "当前 PATH 里已有 $BIN_DIR，直接敲： aurora --version"
+        echo "（若新开终端找不到，再把这行加进 shell 配置）"
+    fi
+    echo ""
+    echo "还没把 $BIN_DIR 加进 shell 配置。挑一个加："
+    echo ""
+    echo "  # zsh（macOS 默认）"
+    echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+    echo ""
+    echo "  # bash"
+    echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+    echo ""
+    echo "加完敲： aurora --version"
+fi
