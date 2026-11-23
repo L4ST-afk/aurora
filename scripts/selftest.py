@@ -1177,6 +1177,68 @@ def main():
             "attempt 1/1" in human_log and not human_log.lstrip().startswith("{")
         )
 
+        # ── 文档一致性（2026-11-24 加）────────────────────────────────────
+        # 文档里的示例卡必须真能跑：读者照抄被拒是最伤人的坑。
+        # 这条守住「SKILL.md 里那张最小卡」与 validate_task 的必填列表不脱节。
+
+        skill_doc = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        # 从「最小可用的一张卡」那段 JSON 里抠出字段名
+        import re as _re
+        min_card_match = _re.search(
+            r"最小可用的一张卡.*?```json\n(.*?)```", skill_doc, _re.S
+        )
+        total += 1; passed += test(
+            "SKILL.md ships a minimal card example",
+            bool(min_card_match)
+        )
+        if min_card_match:
+            doc_card = json.loads(min_card_match.group(1))
+            # validate_task 的必填列表：文档示例必须一个不缺
+            required = ["id", "description", "acceptance", "allowed_paths",
+                        "protected_paths", "max_attempts", "timeout_seconds", "cost_ceiling"]
+            missing = [key for key in required if key not in doc_card]
+            total += 1; passed += test(
+                "minimal card in SKILL.md carries every required field",
+                not missing
+            )
+            # 而且它得真能过 validate_task（不是只有字段名对）
+            doc_repo = repo / "doccard"
+            doc_repo.mkdir(parents=True, exist_ok=True)
+            _git_init(doc_repo)
+            # ⚠️ 必须真种文件：git 不跟踪空目录，worktree 里就不会有它们，
+            # 实现器往里写会直接失败（实测踩过：step=1, blocking=tests_fail）。
+            (doc_repo / "src" / "search").mkdir(parents=True, exist_ok=True)
+            (doc_repo / "tests" / "search").mkdir(parents=True, exist_ok=True)
+            write(doc_repo / "src" / "search" / "seed.py", "x = 1\n")
+            write(doc_repo / "tests" / "search" / "seed.py", "y = 2\n")
+            git(doc_repo, "add", "-A")
+            git(doc_repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "dirs")
+            # 把 placeholder 换成能跑的命令，其余照抄文档
+            runnable = dict(doc_card,
+                            implement_command="python3 -c \"from pathlib import Path; Path('src/search/page.py').write_text('x')\"",
+                            build_command="python3 -m compileall -q src",
+                            test_command="python3 -c \"from pathlib import Path; Path('src/search/page.py').read_text()\"",
+                            review_commands=["python3 -c \"print('ok')\""])
+            write(doc_repo / "tasks.json", json.dumps({"tasks": [runnable]}))
+            doc_init = run(doc_repo, "init", "--file", "tasks.json")
+            doc_run = run(doc_repo, "run", "--task", doc_card["id"])
+            total += 1; passed += test(
+                "minimal card in SKILL.md actually runs to ready_to_commit",
+                doc_init.returncode == 0 and doc_run.returncode == 0
+            )
+
+        # 状态流转图里提到的状态名，代码里必须真的存在
+        for state_name in ["pending", "planning", "implementing", "testing",
+                           "reviewing", "ready_to_commit", "committed", "stuck"]:
+            if f'"{state_name}"' not in (SKILL_ROOT / "scripts" / "aurora.py").read_text(encoding="utf-8"):
+                total += 1; passed += test(f"state {state_name} exists in code", False)
+        total += 1; passed += test(
+            "every state named in the flow diagram exists in code",
+            all(f'"{name}"' in (SKILL_ROOT / "scripts" / "aurora.py").read_text(encoding="utf-8")
+                for name in ["pending", "planning", "implementing", "testing",
+                             "reviewing", "ready_to_commit", "committed", "stuck"])
+        )
+
     print(f"SUMMARY {passed}/{total}")
     return 0 if passed == total else 1
 
