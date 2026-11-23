@@ -2,7 +2,7 @@
 
 ## 1.8.2 — 2026-11-23
 
-首读盲判（浮沙言 `blindread.js` ⭢ 两席外部模型无上下文作答，不同家族）：
+首读盲判（`blindread.js` ⭢ 两席外部模型无上下文作答，不同家族）：
 
 - 第 1 席（MiniMax）：指到「角色称谓换喻密集」这一具体形状 ⭢ 删 `甲批`／`丙批` 内部代号，首句改成「约束来自卡上的验收命令与人工 commit 门」，说清受谁控制。
 - 第 2 席（gpt-6.1-sol）：指到「三种可计算的分歧没列举」（读不懂）与「没有它之前不要对外说」这半句（内部口径漏进 README）⭢ 三种触发逐条列名，删那半句。
@@ -73,7 +73,7 @@
 
 ## 1.2.0 — 2026-11-23
 
-丙批（九山书会挑单第 10–13 条）：
+
 
 - **单写者锁**：`run` 在 `.aurora/tasks/<id>/.lock` 上 `flock` 非阻塞独占；拿不到即退（`run_locked`），⛔ 不改状态。
 - **状态门**：只有 `pending` 能进 `run`；`stuck`／`ready_to_commit`／`committed` 一律拒（`state_gate`），重跑须人工 `init` 重置。这两条同时挡住 git hook 递归与重复调度。
@@ -89,7 +89,7 @@
 - `dry-run` 打目标层缺失/未声明的提示；任务卡六问自检模板与 `judgment_cases` 降级说明写进 SKILL（不新增子命令、不新增顶层判据字段）。
 - `alternative_route.md` 限定写任务目录、不进裁决（写进 worktree 会被 `outside_allowlist` 阻断）。
 - 自检加 5 例（goal_check 通过／失败／缺失三种走向＋receipt 留证）。
-- 改动依据：九山书会两席独立评审（spark-x2.6、mcode MiniMax-M3）指出「acceptance 从未接线」为本病根；本版只做接线，不做 P2/P3/P4/P5 概念扩充。评审档在 `diaskills/skills/九山书会Sodalitas/scripts/_rev1123-aurora/`。
+- 改动依据：两席外部独立评审指出「acceptance 从未接线」为本病根；本版只做接线，不做 P2/P3/P4/P5 概念扩充。
 
 ## 1.0.0 — 2026-11-22
 

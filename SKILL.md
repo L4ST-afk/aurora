@@ -69,10 +69,7 @@ python3 scripts/aurora.py meter --repo <repository> --task <id> --log <usage.jso
 
 它不替代：
 
-- `禅院塔Zojuta`：通用工程经验的判据正本。
-- `大观亭Duconspectia`：库级巡检、评估和批量优化编排。
-- `太玉洞Tagnodon`：skill 写作、交付和疫苗判据。
-- `灯盏糕Danzaghe`：skill 外发打包。
+通用工程经验的判据正本、库级巡检与批量优化编排、skill 写作与交付判据、外发打包——分别由各自工具承担，本件不重复实现。
 
 ## 一次航次的硬规则
 
@@ -198,7 +195,7 @@ any state -> cancelled
   "test_command": "python3 -m unittest discover tests",
   "review_commands": [],
   "fix_command": "python3 scripts/fix-placeholder.py",
-  "panel_commands": ["oc minimax/minimax-m3", "oc spark/loomy156-x2.6"],
+  "panel_commands": ["oc vendor-a/reviewer-1", "oc vendor-b/reviewer-2"],
   "flip_threshold": 2,
   "max_attempts": 5,
   "timeout_seconds": 1800,
