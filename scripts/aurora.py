@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -13,10 +12,71 @@ from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
+
+# 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import filelock  # noqa: E402  （必须在 sys.path 调整之后）
 STATE_STATES = {
     "pending", "planning", "implementing", "testing", "fixing",
     "reviewing", "stuck", "ready_to_commit", "committed", "cancelled"
 }
+
+# 退出码表（2026-11-24 加，DX 批）：以前只有 0/2/3 三个值，脚本想区分「预检拒」和「测试红」
+# 只能去 grep 中文日志。现在按停因细分，⛔ 不改任何裁决——码只是把既有结论翻译成机器可读的形式。
+#   0  成功（ready_to_commit / committed / 查询类命令正常返回）
+#   2  通用失败（旧口径保留，未细分的错误仍走这里）
+#   3  需要人工签字（commit 缺 --yes 或非交互终端）
+#   4  预检拒（卡本身不成立，还没花钱）
+#   5  重试用尽（attempts_exhausted：测试红／评审红／目标未达成）
+#   6  越界（violations：改动越过 allowed_paths／protected_paths）
+#   7  并发冲突（run_locked：同一张卡已有 run 在跑）
+#   8  状态门拒（state_gate：当前状态不允许这个动作）
+#   9  验收标准变更（acceptance_changed：resume 时标准被改过，需 --rework）
+EXIT_OK = 0
+EXIT_FAIL = 2
+EXIT_NEEDS_HUMAN = 3
+EXIT_PREFLIGHT = 4
+EXIT_ATTEMPTS = 5
+EXIT_VIOLATIONS = 6
+EXIT_LOCKED = 7
+EXIT_STATE_GATE = 8
+EXIT_ACCEPTANCE_CHANGED = 9
+
+# 停因 → 退出码。⛔ 未列出的停因落 EXIT_FAIL，不猜。
+REASON_EXIT = {
+    "preflight_refused": EXIT_PREFLIGHT,
+    "adapter_missing": EXIT_PREFLIGHT,
+    "acceptance_commands_missing": EXIT_PREFLIGHT,
+    "review_quorum_invalid": EXIT_PREFLIGHT,
+    "reviews_never_pass": EXIT_PREFLIGHT,
+    "attempts_exhausted": EXIT_ATTEMPTS,
+    "violations": EXIT_VIOLATIONS,
+    "tests_fail": EXIT_ATTEMPTS,
+    "acceptance_vote": EXIT_ATTEMPTS,
+    "reviews_vote": EXIT_ATTEMPTS,
+    "goal": EXIT_ATTEMPTS,
+    "cost_ceiling": EXIT_FAIL,
+}
+
+
+class AuroraError(Exception):
+    """带出路的错误（2026-11-24 加，DX 批）。
+
+    以前报错是光秃秃一句「task not found」——人知道错了，但不知道该敲什么。
+    现在错误自带 `fix`：⛔ 不是安慰话，是一条能直接照抄的命令或动作。
+    """
+
+    def __init__(self, message, fix=None, code=None):
+        super().__init__(message)
+        self.message = message
+        self.fix = fix
+        self.code = code
+
+    def render(self):
+        text = self.message
+        if self.fix:
+            text += f"\n  fix：{self.fix}"
+        return text
 
 
 def utc_now():
@@ -129,7 +189,11 @@ def load_tasks(repo, source=None):
     else:
         source_path = store / "tasks.json"
     if not source_path.exists():
-        raise FileNotFoundError(f"task file not found: {source_path}")
+        raise AuroraError(
+            f"task file not found: {source_path}",
+            fix=("这张卡集还没建。先跑 `init --file <你的卡集.json>`；"
+                 "想先看流程就跑 `init --file tasks.example.json`（仓库里那份能直接跑通）"),
+        )
     data = read_json(source_path)
     tasks = data.get("tasks") if isinstance(data, dict) else None
     if not isinstance(tasks, list):
@@ -142,7 +206,10 @@ def load_tasks(repo, source=None):
 def task_dir(repo, task_id):
     # CLI 传进来的 id 也过同一道校验：status／clean 曾把 --task 直接拼进路径（2026-11-23 补）
     if not isinstance(task_id, str) or not task_id or "/" in task_id or "\\" in task_id or ".." in task_id:
-        raise ValueError(f"invalid task id: {task_id!r}")
+        raise AuroraError(
+            f"invalid task id: {task_id!r}",
+            fix="id 只能是不含 / \\ 和 .. 的非空字符串，例如 `fix-login-bug`",
+        )
     return repo / DEFAULT_STORE / "tasks" / task_id
 
 
@@ -197,13 +264,87 @@ def dry_run(repo):
     return 0
 
 
-def status(repo, task_id):
+def status(repo, task_id, as_json=False):
+    """看一张卡现在什么样（2026-11-24 改，DX 批）。
+
+    以前这里就是把 `task.json` 原样 dump 出来——几十行字段，人想知道的三件事一件都没回答：
+    跑到哪了、卡在哪、下一步敲什么。现在默认输出人读摘要，`--json` 才吐原始记录。
+    """
     directory = task_dir(repo, task_id)
     path = directory / "task.json"
     if not path.exists():
-        raise FileNotFoundError(f"task not initialized: {task_id}")
+        raise FileNotFoundError(
+            f"task not initialized: {task_id}\n"
+            f"  fix：这张卡还没 init 过。先跑 `init --file <你的卡集.json>`，"
+            f"或 `status --task <id>` 前先确认 `.aurora/tasks.json` 里有这张卡。"
+        )
     record = read_json(path)
-    print(json.dumps(record, ensure_ascii=False, indent=2))
+    if as_json:
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+        return 0
+
+    state = record.get("state", "pending")
+    evidence = record.get("evidence") or {}
+    # 状态 → 一句话人话 + 下一步该敲什么。⛔ 不猜：没有对应动作的就明说「等」。
+    NEXT_STEP = {
+        "pending": ("还没开始", f"run --task {task_id}"),
+        "planning": ("正在建 worktree", "等这一轮跑完（或看 loop.log）"),
+        "implementing": ("正在跑实现器", "等这一轮跑完（或看 loop.log）"),
+        "testing": ("正在跑构建与测试", "等这一轮跑完（或看 loop.log）"),
+        "fixing": ("正在跑修复器（重试中）", "等这一轮跑完（或看 loop.log）"),
+        "reviewing": ("正在跑评审", "等这一轮跑完（或看 loop.log）"),
+        "ready_to_commit": ("跑完了，等你签字", f"commit --task {task_id} --yes（必须在交互终端）"),
+        "committed": ("已提交", "clean --task " + task_id + " 收尾"),
+        "cancelled": ("已取消", f"要重跑就 init 换卡集（⛔ 别改 task.json 的 state）"),
+        "stuck": ("停住了，等人处理", None),  # 下面按停因细分
+    }
+    label, next_cmd = NEXT_STEP.get(state, (state, None))
+
+    print(f"任务  {task_id}")
+    print(f"状态  {state}  —— {label}")
+
+    if state == "stuck":
+        reason = evidence.get("reason") or "unknown"
+        blocking = evidence.get("blocking_stage")
+        waiting = evidence.get("waiting_on")
+        kind = evidence.get("resume_kind")
+        print(f"停因  {reason}" + (f"（卡在 {blocking}）" if blocking else ""))
+        if kind:
+            print(f"分类  {kind}")
+        if waiting:
+            print(f"在等  {waiting}")
+        # 停因 → 下一步。⛔ 不写「再试一次」这种空话，每条都要能直接敲。
+        if reason == "preflight_refused":
+            next_cmd = f"按 result.md 里的 refusals[].fix 补卡，然后 run --task {task_id}"
+        elif reason == "attempts_exhausted":
+            next_cmd = (f"看 evidence/result.md 与 attempts；改完卡后 run --task {task_id} --resume"
+                        f"（标准改过它会自己重来）")
+        elif reason == "cost_ceiling":
+            next_cmd = f"提高 cost_ceiling 后 run --task {task_id} --resume"
+        elif reason in {"violations", "tests_fail", "goal"}:
+            next_cmd = f"看 evidence/result.md 定位；改完 run --task {task_id} --resume"
+        elif reason in {"acceptance_vote", "reviews_vote"}:
+            next_cmd = f"看 evidence/escalation.json 定夺；定完 run --task {task_id} --resume"
+        else:
+            next_cmd = f"看 evidence/ 与 loop.log；然后 run --task {task_id} --resume"
+
+    # 进度与证据：只打人真正会看的几行，⛔ 不 dump 整个 attempts 数组。
+    attempts = evidence.get("attempts") or []
+    if attempts:
+        last = attempts[-1]
+        print(f"尝试  {len(attempts)} 轮，最后一轮 "
+              f"build={last.get('build')} test={last.get('test')} "
+              f"review={last.get('review')} goal={last.get('goal')}")
+    goal = evidence.get("goal") or {}
+    if goal.get("status"):
+        print(f"目标  {goal['status']}")
+    fp = evidence.get("fingerprint")
+    if fp:
+        print(f"指纹  {fp}")
+
+    if next_cmd:
+        print(f"下一步  {next_cmd}")
+    print(f"详情  {directory / 'evidence' / 'result.md'}")
     return 0
 
 
@@ -256,16 +397,11 @@ def repo_lock(repo):
     """
     store = repo / DEFAULT_STORE
     store.mkdir(parents=True, exist_ok=True)
-    handle = open(store / "git.lock", "w")
-    fcntl.flock(handle, fcntl.LOCK_EX)
-    return handle
+    return filelock.open_locked(store / "git.lock", blocking=True)
 
 
 def release_lock(handle):
-    try:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-    finally:
-        handle.close()
+    filelock.release(handle)
 
 
 def preflight_refusals(task):
@@ -374,7 +510,7 @@ def write_reply(repo, task_id, text, sender="human"):
     `.aurora/tasks/<id>/reply.json`，⛔ 不写 tasks.json（卡集仍是裁决正本）。
     """
     if not isinstance(text, str) or not text.strip():
-        raise ValueError("reply text required")
+        raise AuroraError("reply text required", fix='给 `reply --text "你的答复"` 一个非空字符串')
     directory = task_dir(repo, task_id)
     directory.mkdir(parents=True, exist_ok=True)
     payload = {"from": str(sender), "text": text.strip(), "at": utc_now()}
@@ -713,11 +849,17 @@ def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, revi
     return escalation
 
 
-def run_task(repo, task_id, cost=None, resume=False, rework=False):
+def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False):
     _, tasks = load_tasks(repo)
     task = next((item for item in tasks if item["id"] == task_id), None)
     if task is None:
-        raise ValueError("task not found")
+        # 打错 id 是最常见的新手坑；⛔ 别只说「找不到」，把可选的列出来。
+        available = [item["id"] for item in tasks]
+        raise AuroraError(
+            f"task not found: {task_id!r}",
+            fix=(f"卡集里现有这些 id：{', '.join(available)}"
+                 if available else "卡集是空的，先 `init --file <你的卡集.json>` 写卡"),
+        )
     directory = task_dir(repo, task_id)
     directory.mkdir(parents=True, exist_ok=True)
     directory.joinpath("evidence").mkdir(parents=True, exist_ok=True)
@@ -748,22 +890,23 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False):
         )
         save_task(repo, task, "stuck", evidence=receipt)
         log(directory, "STOP preflight refused: " + ",".join(item["code"] for item in blocking))
-        return 2
+        if as_json:
+            print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return EXIT_PREFLIGHT
 
     # 单写者锁（2026-11-23 加）：同一 task 同时只允许一个 run。拿不到锁立即退出，
     # ⛔ 不改状态——并发下写 task.json 本身就是事故。
-    lock_handle = open(directory / ".lock", "w")
     try:
-        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+        lock_handle = filelock.open_locked(directory / ".lock", blocking=False)
+    except filelock.LockBusy:
         print(f"run_locked: {task_id} 已被另一个 run 持有", file=sys.stderr)
-        return 2
+        return EXIT_LOCKED
 
     cost_so_far = None if cost is None else float(cost)
     if cost_so_far is not None and cost_so_far > task["cost_ceiling"]:
         save_task(repo, task, "stuck", evidence={"reason": "cost_ceiling"})
         log(directory, "STOP cost_ceiling exceeded")
-        return 2
+        return REASON_EXIT["cost_ceiling"]
 
     worktree_record = directory / "task.json"
     old_record = read_json(worktree_record) if worktree_record.exists() else {}
@@ -771,7 +914,10 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False):
     # 要重跑须人工 `init` 重置（⛔ 别靠改 task.json 的 state 口令绕过）。
     prior_state = old_record.get("state", "pending")
     reply_info = None
-    if prior_state == "stuck" and resume:
+    if prior_state == "stuck" and (resume or rework):
+        # --rework 单独给也当 resume 处理：它本来就是「丢掉旧 worktree 重来」，
+        # ⛔ 不该因为少写一个 --resume 就什么都不做。
+        resume = True
         # resume（2026-11-23 加）：复用原 worktree 与改动，⛔ 不重新 checkout、⛔ 不清空已实现的代码。
         # 这是「重跑」的唯一正确入口——`init` 是换卡集，用它来重跑会丢 worktree 字段（实测会报
         # worktree already exists）。
@@ -790,16 +936,16 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False):
         if not previous_acceptance:
             previous_acceptance = (old_record.get("evidence") or {}).get("acceptance_fingerprint")
         current_acceptance = acceptance_fingerprint(task)
-        if previous_acceptance and previous_acceptance != current_acceptance:
-            if not rework:
-                print(
-                    f"acceptance_changed: {task_id} 的 acceptance／goal 在 stuck 之后被改过，"
-                    "旧 worktree 里的代码是按旧标准写的。\n"
-                    "  要么把标准改回去，要么加 --rework 明确丢弃旧 worktree 重来。",
-                    file=sys.stderr,
-                )
-                return 2
-            log(directory, "acceptance changed + --rework：丢弃旧 worktree，按新标准重来")
+        acceptance_changed = bool(previous_acceptance and previous_acceptance != current_acceptance)
+        # 自判断（2026-11-24 改，DX 批）：以前标准变了就拒跑，要人再补一个 --rework。
+        # 但「标准改了」这件事机器自己看得见，⛔ 没理由让人记住两个开关的组合。
+        # 现在 --resume 自己判断：标准变了就按新标准重来，并在日志里说清楚为什么。
+        # `--rework` 保留为「强制重来」——标准没变但人就是想丢掉旧 worktree 时用。
+        if acceptance_changed:
+            log(directory, "acceptance changed：旧 worktree 是按旧标准写的，自动按新标准重来")
+        elif rework:
+            log(directory, "rework：按你的要求丢弃旧 worktree 重来（验收标准未变）")
+        if acceptance_changed or rework:
             old_worktree = old_record.get("worktree")
             old_branch = old_record.get("branch")
             if old_worktree:
@@ -824,8 +970,17 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False):
         else:
             log(directory, "resume without reply（没有 reply.json：这次是裸续跑）")
     elif prior_state != "pending":
-        print(f"state_gate: {task_id} 当前 {prior_state}，只有 pending 可进 run（重跑请人工 init 重置）", file=sys.stderr)
-        return 2
+        print(f"state_gate: {task_id} 当前 {prior_state}，只有 pending 可进 run", file=sys.stderr)
+        if prior_state == "stuck":
+            print(f"  fix：这张卡停住了，要续跑用 `run --task {task_id} --resume`"
+                  f"（标准改过它会自己重来；想强制丢掉旧 worktree 再加 --rework）", file=sys.stderr)
+        elif prior_state == "ready_to_commit":
+            print(f"  fix：这张卡已经跑完在等你签字，用 `commit --task {task_id} --yes`", file=sys.stderr)
+        elif prior_state == "committed":
+            print(f"  fix：已经提交过了；要重跑就换一张新卡（⛔ 别改 task.json 的 state）", file=sys.stderr)
+        else:
+            print(f"  fix：`init --file <卡集.json>` 换卡集会重置成 pending（⛔ 会丢 worktree 字段）", file=sys.stderr)
+        return EXIT_STATE_GATE
     deadline = (
         time.monotonic() + float(task["total_timeout_seconds"])
         if task.get("total_timeout_seconds") is not None else None
@@ -1025,7 +1180,8 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False):
             "updated_at": utc_now(),
         })
         log(directory, f"STOP attempts exhausted ({len(attempts)}/{max_attempts}) blocking={blocking_stage}")
-        return 2
+        # 越界优先于「重试用尽」：改动越过白名单是另一类事故，脚本该分开处理。
+        return EXIT_VIOLATIONS if blocking_stage == "violations" else EXIT_ATTEMPTS
 
     # 分歧闸（L1）：抽成 evaluate_escalation，停卡路径与正常路径共用同一份诊断。
     tests_ok = bool(build_result["ok"] and test_result["ok"])
@@ -1131,7 +1287,11 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False):
     (evidence_dir / "result.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     save_task(repo, task, receipt["state"], evidence=receipt, worktree=worktree, branch=branch)
     log(directory, f"result {receipt['state']}")
-    return 0 if ready else 2
+    if as_json:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    if ready:
+        return EXIT_OK
+    return REASON_EXIT.get(receipt_reason, EXIT_FAIL)
 
 
 def commit_task(repo, task_id):
@@ -1209,19 +1369,26 @@ def clean_task(repo, task_id):
 def build_parser():
     parser = argparse.ArgumentParser(description="Aurora crossing controlled engineering loop")
     parser.add_argument("--repo", default=".", help="repository root")
+    parser.add_argument("--json", action="store_true",
+                        help="机器可读输出（给脚本/CI 用）；默认是人读摘要")
     sub = parser.add_subparsers(dest="command", required=True)
     init_parser = sub.add_parser("init")
     init_parser.add_argument("--file", required=True)
     sub.add_parser("dry-run")
     status_parser = sub.add_parser("status")
     status_parser.add_argument("--task", required=True)
+    status_parser.add_argument("--json", dest="json_sub", action="store_true",
+                               help="吐原始 task.json（给脚本/CI 用）；默认是人读摘要")
     run_parser = sub.add_parser("run")
     run_parser.add_argument("--task", required=True)
     run_parser.add_argument("--cost", default=None, help="known cost spent before this run; omit when unknown")
     run_parser.add_argument("--resume", action="store_true",
                             help="从 stuck 继续，复用原 worktree（⛔ 不要用 init 重跑）")
     run_parser.add_argument("--rework", action="store_true",
-                            help="配合 --resume：验收标准改过时，丢弃旧 worktree 按新标准重来")
+                            help="强制丢弃旧 worktree 重来（标准改过时 --resume 会自动这么做，"
+                                 "只有标准没变但你想重来时需显式加）")
+    run_parser.add_argument("--json", dest="json_sub", action="store_true",
+                            help="机器可读输出（给脚本/CI 用）；默认是人读摘要")
     reply_parser = sub.add_parser("reply")
     reply_parser.add_argument("--task", required=True)
     reply_parser.add_argument("--text", required=True, help="人对这张卡的答复（park 之后续跑时注入 $AURORA_REPLY）")
@@ -1272,6 +1439,8 @@ def main():
     if early is not None:
         return early
     args = build_parser().parse_args()
+    # 全局 --json 与子命令 --json 用不同 dest，避免 argparse 同名覆盖；这里合并成一个事实。
+    args.json = bool(getattr(args, "json", False) or getattr(args, "json_sub", False))
     repo = Path(args.repo).resolve()
     if args.command == "selftest":
         selftest = SKILL_ROOT / "scripts" / "selftest.py"
@@ -1285,7 +1454,7 @@ def main():
         if args.command == "dry-run":
             return dry_run(repo)
         if args.command == "status":
-            return status(repo, args.task)
+            return status(repo, args.task, as_json=getattr(args, "json", False))
         if args.command == "reply":
             path, payload = write_reply(repo, args.task, args.text, args.sender)
             print(f"reply written: {path}")
@@ -1293,7 +1462,8 @@ def main():
             return 0
         if args.command == "run":
             return run_task(repo, args.task, args.cost, resume=getattr(args, "resume", False),
-                            rework=getattr(args, "rework", False))
+                            rework=getattr(args, "rework", False),
+                            as_json=getattr(args, "json", False))
         if args.command == "commit":
             if not args.yes:
                 print("commit requires --yes", file=sys.stderr)
@@ -1310,9 +1480,13 @@ def main():
             return commit_task(repo, args.task)
         if args.command == "clean":
             return clean_task(repo, args.task)
+    except AuroraError as exc:
+        # 带出路的错误：先打错在哪，再打 fix；⛔ 不吞 fix。
+        print(exc.render(), file=sys.stderr)
+        return exc.code if exc.code is not None else EXIT_FAIL
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(str(exc), file=sys.stderr)
-        return 2
+        return EXIT_FAIL
     return 2
 
 

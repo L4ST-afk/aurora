@@ -1,21 +1,30 @@
 {
+  "_readme": [
+    "这是能直接跑通的演示卡，不是模板。先跑一遍看流程，再照它的形状写你自己的卡。",
+    "跑法：python3 scripts/aurora.py --repo . init --file tasks.example.json",
+    "      python3 scripts/aurora.py --repo . run --task example-task",
+    "⛔ 换成真任务时，把 implement_command 指向你自己的实现器（模型 CLI、脚本都行），",
+    "   build_command / test_command 换成你项目真实的构建与测试命令，allowed_paths 收窄到真正该改的目录。",
+    "演示卡只写一个 aurora-demo.txt，所以 allowed_paths 就一个文件——照抄时别忘了改。"
+  ],
   "tasks": [
     {
       "id": "example-task",
-      "name": "Example controlled task",
-      "description": "示例任务：实现一个可运行的真实改动。",
+      "name": "演示卡：写一个文件并验证内容",
+      "description": "最小可跑示例：实现器写 aurora-demo.txt，构建检查文件存在，测试检查内容是 done。换成真任务时整张卡都要改。",
       "acceptance": [
-        "第二页返回与第一页不同的数据，且带稳定 next_page",
-        "超出最后一页返回空列表",
+        "worktree 内出现 aurora-demo.txt",
+        "文件内容是 done",
         "构建、测试、审查命令退出码均为 0"
       ],
-      "allowed_paths": ["src/", "tests/"],
-      "protected_paths": [".env", "secrets/", "package-lock.json"],
-      "goal": "分页对使用者可见：翻到第二页拿到新数据，翻过末页得到空列表。",
-      "goal_check": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('src').exists() else 1)\"",
-      "implement_command": null,
-      "build_command": null,
-      "test_command": null,
+      "allowed_paths": ["aurora-demo.txt"],
+      "protected_paths": [".env", "secrets/", ".git/"],
+      "goal": "跑完之后 aurora-demo.txt 里有 done 这个词，人能一眼看出流程走通了。",
+      "goal_check": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('aurora-demo.txt').read_text().strip()=='done' else 1)\"",
+      "implement_command": "python3 -c \"from pathlib import Path; Path('aurora-demo.txt').write_text('done\\n')\"",
+      "fix_command": "python3 -c \"from pathlib import Path; Path('aurora-demo.txt').write_text('done\\n')\"",
+      "build_command": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('aurora-demo.txt').exists() else 1)\"",
+      "test_command": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('aurora-demo.txt').read_text().strip()=='done' else 1)\"",
       "approval_policy": "majority",
       "reviewer_ids": ["reviewer-a", "reviewer-b"],
       "review_commands": [
@@ -23,9 +32,9 @@
         "python3 -c \"import json; print(json.dumps({'reviewer_id':'reviewer-b','verdict':'pass'}))\""
       ],
       "max_attempts": 3,
-      "timeout_seconds": 1800,
-      "total_timeout_seconds": 14400,
-      "cost_ceiling": 10.0
+      "timeout_seconds": 300,
+      "total_timeout_seconds": 1800,
+      "cost_ceiling": 1.0
     }
   ]
 }

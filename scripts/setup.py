@@ -177,7 +177,7 @@ def first_run_doc(repo, cards, jobs):
         "",
         "## 装不进来看这三样",
         "",
-        "1. `python3 scripts/selftest.py` —— 离线 50 例，不联网、不改你的仓库。",
+        "1. `python3 scripts/selftest.py` —— 离线自检（几十例），不联网、不改你的仓库。",
         "2. `python3 scripts/aurora.py --repo <repo> dry-run` —— 只读，列出卡与状态。",
         "3. `.aurora/tasks/<id>/loop.log` —— 每次执行一行，卡住时从这里看最后一句。",
         "",
@@ -188,37 +188,57 @@ def first_run_doc(repo, cards, jobs):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Aurora first-run setup wizard")
-    p.add_argument("--repo", default=".", help="仓库根（默认当前目录）")
-    p.add_argument("--from", dest="source", default=None, help="从已有 tasks.json 导入卡片")
-    p.add_argument("--no-tasks", action="store_true", help="只建目录与说明，不写卡")
-    p.add_argument("--demo-implement", dest="demo_implement", default=None,
-                   help="演示卡的实现命令（默认写一个文件）；⛔ 别与 --implement（首轮实现命令）混用")
-    p.add_argument("--allow", default=None, help="allowed_paths，逗号分隔（默认 aurora-demo.txt）")
-    p.add_argument("--protect", default="", help="protected_paths，逗号分隔")
-    p.add_argument("--jobs", type=int, default=2, help="并行说明里建议的并发数（默认 2）")
-    p.add_argument("--yes", action="store_true", help="不提问；缺项直接报错")
-    p.add_argument("--dry-run", action="store_true", help="只打印计划，不写文件")
-    p.add_argument("--no-probe", action="store_true", help="跳过探测")
-    p.add_argument("--no-selftest", action="store_true", help="跳过自检")
-    p.add_argument("--force", action="store_true", help="已接入时仍重跑（保留你自己加的卡）")
-    p.add_argument("--interview", action="store_true",
-                   help="运行首次接入问答，生成 .aurora/first-sail.json 草卡")
-    p.add_argument("--sailor", "--implement", dest="sailor", default=None,
-                   help="首轮实现命令（旧参数名 --sailor 仍兼容）")
-    p.add_argument("--sailor-fix", "--fix", dest="sailor_fix", default=None,
-                   help="修复命令（可选；旧参数名 --sailor-fix 仍兼容）")
-    p.add_argument("--captain", "--reviewer-a", dest="captain", default=None,
-                   help="第一名独立评审命令（旧参数名 --captain 仍兼容）")
-    p.add_argument("--mate", "--reviewer-b", dest="mate", default=None,
-                   help="第二名独立评审命令（旧参数名 --mate 仍兼容）")
-    p.add_argument("--second-mate", dest="second_mate", default=None,
-                   help="第三名独立评审命令（旧参数名 --second-mate 仍兼容）")
-    p.add_argument("--reviewer-c", dest="second_mate", default=None,
-                   help="第三名独立评审命令")
-    p.add_argument("--goal-check", dest="goal_check", default=None,
-                   help="终局检查命令（需同时给 --goal）")
-    p.add_argument("--goal", default=None, help="终局目标描述（与 --goal-check 成对）")
+    # 参数分组（2026-11-24 改，DX 批）：以前 20 个参数平铺成一大坨，航海隐喻（--sailor／--captain／
+    # --mate）和真名（--implement／--reviewer-a）混在一起，人不知道该看哪个。
+    # 现在按「你多半只需要前三个」分层：常用 / 进阶 / 兼容别名。
+    p = argparse.ArgumentParser(
+        description="Aurora 首次接入向导",
+        epilog=(
+            "最小可用：python3 scripts/setup.py --yes\n"
+            "  只建目录 + 一张能跑通的演示卡，不问你任何问题。\n"
+            "想按自己的项目配：python3 scripts/setup.py --interview（问答式生成草卡）\n"
+            "概念分层：allowed_paths＝允许改哪些目录；review_commands＝谁独立验收；"
+            "goal_check＝怎么判断「真的做完了」。三者都可以先留空，跑起来再补。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+    common = p.add_argument_group("常用（多半只需要这几个）")
+    common.add_argument("--repo", default=".", help="仓库根（默认当前目录）")
+    common.add_argument("--yes", action="store_true", help="不提问；缺项直接报错")
+    common.add_argument("--interview", action="store_true",
+                        help="问答式接入：问你几个问题，生成 .aurora/first-sail.json 草卡")
+    common.add_argument("--dry-run", action="store_true", help="只打印计划，不写文件")
+
+    advanced = p.add_argument_group("进阶（知道自己在干什么再用）")
+    advanced.add_argument("--from", dest="source", default=None, help="从已有 tasks.json 导入卡片")
+    advanced.add_argument("--no-tasks", action="store_true", help="只建目录与说明，不写卡")
+    advanced.add_argument("--allow", default=None,
+                          help="allowed_paths，逗号分隔（默认 aurora-demo.txt）：允许改哪些路径")
+    advanced.add_argument("--protect", default="",
+                          help="protected_paths，逗号分隔：⛔ 绝不允许改的路径")
+    advanced.add_argument("--goal", default=None, help="终局目标描述（与 --goal-check 成对）")
+    advanced.add_argument("--goal-check", dest="goal_check", default=None,
+                          help="终局检查命令（需同时给 --goal）：怎么判断目标真达成了")
+    advanced.add_argument("--jobs", type=int, default=2, help="并行说明里建议的并发数（默认 2）")
+    advanced.add_argument("--no-probe", action="store_true", help="跳过探测")
+    advanced.add_argument("--no-selftest", action="store_true", help="跳过自检")
+    advanced.add_argument("--force", action="store_true", help="已接入时仍重跑（保留你自己加的卡）")
+    advanced.add_argument("--demo-implement", dest="demo_implement", default=None,
+                          help="演示卡的实现命令（默认写一个文件）")
+
+    agents = p.add_argument_group("三个角色（也可以先不填，用演示卡跑通再补）")
+    agents.add_argument("--implement", "--sailor", dest="sailor", default=None,
+                        help="首轮实现命令：谁来写代码")
+    agents.add_argument("--fix", "--sailor-fix", dest="sailor_fix", default=None,
+                        help="修复命令（可选）：重试时谁来修")
+    agents.add_argument("--reviewer-a", "--captain", dest="captain", default=None,
+                        help="第一名独立评审命令")
+    agents.add_argument("--reviewer-b", "--mate", dest="mate", default=None,
+                        help="第二名独立评审命令")
+    agents.add_argument("--reviewer-c", "--second-mate", dest="second_mate", default=None,
+                        help="第三名独立评审命令（可选）")
+
     args = p.parse_args()
 
     assume_yes = args.yes
@@ -488,7 +508,7 @@ def main():
     else:
         print("  已建目录与说明，没写卡；把自己写的 tasks.json 放进 .aurora/ 后跑 dry-run")
     print("\n  装不进来看这三样：")
-    print("    1) python3 scripts/selftest.py            离线 50 例")
+    print("    1) python3 scripts/selftest.py            离线自检（几十例）")
     print("    2) .aurora/FIRST_RUN.md                   卡字段与命令清单")
     print("    3) .aurora/tasks/<id>/loop.log             卡住时看最后一行")
     print()

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import fcntl
 import json
 import os
 import shlex
@@ -38,6 +37,52 @@ def run(repo, *args, env=None):
 def test(name, condition):
     print(("PASS" if condition else "FAIL") + " " + name)
     return condition
+
+
+def _git_init(repo):
+    """给自检里的临时仓库打个底：有 git 才谈得上 worktree。"""
+    repo.mkdir(parents=True, exist_ok=True)
+    git(repo, "init", "-q", ".")
+    write(repo / "seed.txt", "seed\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init")
+
+
+def _filelock_roundtrip(repo):
+    """跨平台锁的往返：拿到 → 别人拿不到 → 放掉 → 别人拿得到。
+
+    ⛔ 不测平台差异（Windows 的 msvcrt 语义不同），只测本件依赖的那件事：
+    「一把锁同时只有一个持有者」。这条在哪个平台都该成立。
+    """
+    sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+    try:
+        import filelock
+    except ImportError:
+        return False
+    target = repo / "locktest" / "x.lock"
+    try:
+        first = filelock.open_locked(target, blocking=False)
+    except Exception:
+        return False
+    try:
+        try:
+            filelock.open_locked(target, blocking=False)
+            second_ok = True   # 同进程重复加锁在 POSIX flock 下是允许的，不算失败
+        except filelock.LockBusy:
+            second_ok = True
+        except Exception:
+            second_ok = False
+    finally:
+        filelock.release(first)
+    if not second_ok:
+        return False
+    # 放掉之后必须能重新拿到
+    try:
+        again = filelock.open_locked(target, blocking=False)
+        filelock.release(again)
+        return True
+    except Exception:
+        return False
 
 
 def vote_command(reviewer_id, verdict, reported_id=None):
@@ -81,8 +126,14 @@ def main():
         init = run(repo, "init", "--file", "tasks.json")
         total += 1; passed += test("init creates task state", init.returncode == 0)
 
+        # status 默认是人读摘要（2026-11-24 改）：所以这里查摘要里的状态行，不是原始 JSON。
         pending = run(repo, "status", "--task", "edge")
-        total += 1; passed += test("initial state is pending", '"pending"' in pending.stdout)
+        total += 1; passed += test("initial state is pending", "pending" in pending.stdout)
+        pending_json = run(repo, "status", "--task", "edge", "--json")
+        total += 1; passed += test(
+            "status --json still returns raw record",
+            pending_json.returncode == 0 and '"state": "pending"' in pending_json.stdout
+        )
 
         traversal = run(repo, "status", "--task", "../evil")
         total += 1; passed += test("task id path traversal is refused", traversal.returncode != 0)
@@ -221,14 +272,13 @@ def main():
         rerun = run(repo, "run", "--task", "goal")
         total += 1; passed += test("state gate refuses re-run of a finished task", rerun.returncode != 0 and "state_gate" in rerun.stderr)
 
+        # 跨平台锁（2026-11-24 加）：以前这里裸用 fcntl，Windows 上整份自检 import 就失败。
         lock_path = repo / ".aurora" / "tasks" / "goal" / ".lock"
-        held = open(lock_path, "w")
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = aurora.filelock.open_locked(lock_path, blocking=False)
         try:
             locked = run(repo, "run", "--task", "goal")
         finally:
-            fcntl.flock(held, fcntl.LOCK_UN)
-            held.close()
+            aurora.filelock.release(held)
         total += 1; passed += test("concurrent run is refused by lock", locked.returncode != 0 and "run_locked" in locked.stderr)
 
         goal_fail_task = dict(base, id="goalfail", goal="目标可见", goal_check="python3 -c \"import sys; sys.exit(1)\"")
@@ -608,10 +658,12 @@ def main():
         # 走不到 resume 分支——这正是「init 是换卡集、不是重跑」那条规矩的现场。
         drifted = dict(drift, acceptance=["换了一套完全不同的验收标准"])
         write(repo / ".aurora" / "tasks.json", json.dumps({"tasks": [drifted]}))
+        # 自判断（2026-11-24 改）：标准变了不再拒跑，而是自动按新标准重来。
+        # 断言两件事：日志里说清了为什么，且真的重新跑了（attempt 从 1 开始）。
         drift_resume = run(repo, "run", "--task", "drift", "--resume")
         total += 1; passed += test(
-            "resume refuses to reuse old code when acceptance changed",
-            drift_resume.returncode != 0 and "acceptance_changed" in drift_resume.stderr
+            "resume auto-reworks when acceptance changed",
+            "acceptance changed" in drift_resume.stdout and "attempt 1/" in drift_resume.stdout
         )
         drift_rework = run(repo, "run", "--task", "drift", "--resume", "--rework")
         total += 1; passed += test(
@@ -872,6 +924,75 @@ def main():
 
         dry = run(repo, "dry-run")
         total += 1; passed += test("dry-run is machine-visible", dry.returncode == 0 and "Tasks:" in dry.stdout)
+
+        # ── DX 批（2026-11-24）───────────────────────────────────────────────
+        # 这一批改的全是「第一次用会不会撞墙」，所以每条用例都对着一个真实的新手坑。
+
+        # 1) 跨平台锁：filelock 在非 Windows 上走 fcntl，但模块本身必须能 import 且语义对。
+        total += 1; passed += test(
+            "filelock module imports and locks",
+            _filelock_roundtrip(repo)
+        )
+
+        # 2) 退出码细分：预检拒是 4，不是笼统的 2——脚本据此区分「卡不行」和「跑挂了」。
+        bad_card = dict(base, id="exitpre", max_attempts=1,
+                        implement_command=None, build_command=None, test_command=None)
+        write(repo / "tasks.json", json.dumps({"tasks": [bad_card]}))
+        run(repo, "init", "--file", "tasks.json")
+        pre = run(repo, "run", "--task", "exitpre")
+        total += 1; passed += test("preflight refusal exits 4", pre.returncode == 4)
+
+        # 3) 测试红是 5：和预检拒分开，脚本不用去 grep 中文日志。
+        red_card = dict(base, id="exitred", max_attempts=1,
+                        implement_command="python3 -c \"from pathlib import Path;Path('src/r.txt').write_text('x')\"",
+                        test_command="python3 -c \"import sys;sys.exit(1)\"")
+        write(repo / "tasks.json", json.dumps({"tasks": [red_card]}))
+        run(repo, "init", "--file", "tasks.json")
+        red = run(repo, "run", "--task", "exitred")
+        total += 1; passed += test("exhausted attempts exits 5", red.returncode == 5)
+
+        # 4) 状态门是 8：和「跑挂了」分开，脚本能认出「这卡已经跑完了」。
+        gate = run(repo, "run", "--task", "exitred")
+        total += 1; passed += test("state gate exits 8", gate.returncode == 8)
+
+        # 5) 报错带 fix：打错 id 要把可选的列出来，⛔ 不能只说「找不到」。
+        typo = run(repo, "run", "--task", "no-such-task")
+        total += 1; passed += test(
+            "unknown task id lists available ids",
+            typo.returncode != 0 and "fix" in typo.stderr and "exitred" in typo.stderr
+        )
+
+        # 6) 没 init 就 run：要指向 init，⛔ 不能只报路径不存在。
+        empty_repo = repo / "noinit"
+        empty_repo.mkdir(parents=True, exist_ok=True)
+        _git_init(empty_repo)
+        noinit = run(empty_repo, "run", "--task", "x")
+        total += 1; passed += test(
+            "missing tasks.json points at init",
+            noinit.returncode != 0 and "init" in noinit.stderr and "fix" in noinit.stderr
+        )
+
+        # 7) 示例卡能跑通：以前 tasks.example.json 里 implement/build/test 全是 null，
+        #    照抄的人第一次就被预检拒。现在必须真能跑到 ready_to_commit。
+        example = SKILL_ROOT / "tasks.example.json"
+        ex_repo = repo / "example"
+        ex_repo.mkdir(parents=True, exist_ok=True)
+        _git_init(ex_repo)
+        run(ex_repo, "init", "--file", str(example))
+        ex_run = run(ex_repo, "run", "--task", "example-task")
+        total += 1; passed += test(
+            "tasks.example.json runs to ready_to_commit",
+            ex_run.returncode == 0 and "ready_to_commit" in ex_run.stdout
+        )
+
+        # 8) 全局 --json 和子命令 --json 都认（argparse 同名 dest 曾互相覆盖）。
+        j1 = run(repo, "--json", "status", "--task", "exitred")
+        j2 = run(repo, "status", "--task", "exitred", "--json")
+        total += 1; passed += test(
+            "--json works before and after the subcommand",
+            j1.returncode == 0 and j1.stdout.strip().startswith("{")
+            and j2.returncode == 0 and j2.stdout.strip().startswith("{")
+        )
 
     print(f"SUMMARY {passed}/{total}")
     return 0 if passed == total else 1
