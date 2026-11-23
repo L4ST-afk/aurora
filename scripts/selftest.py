@@ -994,6 +994,40 @@ def main():
             and j2.returncode == 0 and j2.stdout.strip().startswith("{")
         )
 
+        # ── Mac/Linux 体验批（2026-11-24）────────────────────────────────────
+        # 这一批只解决「在 Mac/Linux 上敲起来累不累」，⛔ 不动裁决。
+
+        # 1) --version：以前没有，人没法确认自己装的是哪版。
+        ver = run(repo, "--version")
+        total += 1; passed += test(
+            "--version reports a version",
+            ver.returncode == 0 and "Aurora" in ver.stdout
+        )
+
+        # 2) status 不带 --task 列出所有卡：以前必须先 ls 再一张张查。
+        listing = run(repo, "status")
+        total += 1; passed += test(
+            "status without --task lists all cards",
+            listing.returncode == 0 and "张卡" in listing.stdout
+        )
+
+        # 3) 全局入口脚本存在且可执行（符号链接由 install-cli.sh 建，这里只查脚本本身）。
+        launcher = SKILL_ROOT / "scripts" / "aurora"
+        total += 1; passed += test(
+            "global launcher script ships and is executable",
+            launcher.exists() and os.access(launcher, os.X_OK)
+        )
+
+        # 4) 入口脚本能真的转发：直接执行它，参数与退出码都要原样过去。
+        direct = subprocess.run(
+            [str(launcher), "--repo", str(repo), "--version"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        total += 1; passed += test(
+            "launcher forwards args and exit code",
+            direct.returncode == 0 and "Aurora" in direct.stdout
+        )
+
     print(f"SUMMARY {passed}/{total}")
     return 0 if passed == total else 1
 

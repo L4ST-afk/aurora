@@ -1,0 +1,33 @@
+#!/bin/sh
+# aurora —— 天明渡Aurora 的全局入口（2026-11-24 加，Mac/Linux 体验批）。
+#
+# 为什么要有这个：以前每次都得敲
+#   python3 ~/dia-skills/skills/天明渡Aurora/scripts/aurora.py --repo . status --task x
+# 一长串路径加 python3，手打一次就想放弃。装了这个之后：
+#   aurora status
+#
+# ⛔ 这层只是转发，不改任何行为：参数原样传给 aurora.py，退出码原样返回。
+# 真源永远是 scripts/aurora.py，这里不复制任何逻辑。
+
+SKILL_DIR="${AURORA_SKILL_DIR:-$HOME/dia-skills/skills/天明渡Aurora}"
+TARGET="$SKILL_DIR/scripts/aurora.py"
+
+if [ ! -f "$TARGET" ]; then
+    echo "aurora: 找不到 $TARGET" >&2
+    echo "  fix：设 AURORA_SKILL_DIR 指向你的 天明渡Aurora 目录，例如" >&2
+    echo "       export AURORA_SKILL_DIR=/path/to/天明渡Aurora" >&2
+    exit 2
+fi
+
+# 用 python3；找不到就退到 python（有些 Linux 发行版只有 python）
+if command -v python3 >/dev/null 2>&1; then
+    PY=python3
+elif command -v python >/dev/null 2>&1; then
+    PY=python
+else
+    echo "aurora: 找不到 python3，也没找到 python" >&2
+    echo "  fix：装一个 Python 3（macOS: brew install python；Debian/Ubuntu: apt install python3）" >&2
+    exit 2
+fi
+
+exec "$PY" "$TARGET" "$@"

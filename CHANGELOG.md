@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.8.8 — 2026-11-24（Mac/Linux 体验批）
+
+上一批修「第一次用会不会撞墙」，这一批修「在 Mac/Linux 上敲起来累不累」。
+四条都是实测出来的日常摩擦，⛔ 不动裁决。
+
+**1. 每次都得敲一长串路径。** `python3 ~/dia-skills/skills/天明渡Aurora/scripts/aurora.py --repo . status`
+——手打一次就想放弃。新增 `scripts/aurora` 转发脚本 + `scripts/install-cli.sh`，
+链到 `~/.local/bin/aurora`（不需要 sudo，XDG 标准位置）。之后就是 `aurora status`。
+转发脚本只做 `exec python3 scripts/aurora.py "$@"`，⛔ 不复制逻辑，改脚本立刻生效；
+`--uninstall` 移除，`AURORA_BIN_DIR`／`AURORA_SKILL_DIR` 可覆盖。
+装完会打印该往 `.zshrc`／`.bashrc` 加哪一行，⛔ 不擅自改你的 shell 配置。
+
+**2. 没有 `--version`。** 人没法确认自己装的是哪版、是不是改过的那份。现在 `aurora --version`。
+
+**3. `status` 必须给 `--task`。** 想知道「我这儿有几张卡、各跑到哪了」得先 `ls` 目录再一张张查。
+现在不给 `--task` 就列全部，一行一张，stuck 的带上停因与卡在哪一环。
+
+**4. 入口脚本没有可执行位。** `scripts/aurora.py` 是 `-rw-r--r--`，`./aurora.py` 跑不了。
+`install-cli.sh` 会 `chmod +x`，自检里也断言了入口脚本可执行。
+
+自检 73 → 77 例，新增四条：`--version`、`status` 列表、入口脚本存在且可执行、入口脚本真能转发参数与退出码。
+正本与镜像同步。
+
+**没动的**：worktree 隔离、白名单与保护路径、`cost_ceiling`、单写者锁语义、`pending` 状态门、
+commit 必须交互终端、无 push／merge／部署入口、指纹对账。实现器非零退出仍判红。
+
 ## 1.8.7 — 2026-11-24（DX 批）
 
 修上手体验：上一批解决「能不能跑完」，这一批解决「第一次用会不会撞墙」。
