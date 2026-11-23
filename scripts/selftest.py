@@ -2,6 +2,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -174,6 +175,36 @@ def main():
             "clean preserves a worktree with uncommitted changes",
             dirty_run.returncode == 0 and dirty_clean.returncode != 0
             and Path(dirty_record["worktree"]).exists()
+        )
+
+        # ── D3 脏保护（2026-11-24 加）──────────────────────────────────────
+        # 防的事故：`git worktree remove --force` 连未提交改动一起丢，
+        # 夜间跑完早上 clean 一下，昨天的半成品就没了。
+        total += 1; passed += test(
+            "D3 clean on a dirty worktree exits with the dedicated code 10",
+            dirty_clean.returncode == 10
+        )
+
+        # 清单要真列出来，不能只说「有改动」
+        total += 1; passed += test(
+            "D3 clean names the dirty files it refuses to discard",
+            "src/dirty.txt" in (dirty_clean.stderr or "")
+        )
+
+        # 非交互 + --force 也不许删：--force 单独不够，必须交互确认
+        dirty_force = run(repo, "clean", "--task", "dirty-clean", "--force")
+        total += 1; passed += test(
+            "D3 --force alone does not delete in a non-interactive shell",
+            dirty_force.returncode == 10
+            and Path(dirty_record["worktree"]).exists()
+            and (Path(dirty_record["worktree"]) / "src" / "dirty.txt").exists()
+        )
+
+        # 干净 worktree 照常回收（别把保护做成永久堵塞）
+        clean_again = run(repo, "clean", "--task", "edge")
+        total += 1; passed += test(
+            "D3 a clean worktree is still reclaimed normally",
+            clean_again.returncode == 0
         )
 
         missing_adapter = repo / "tasks.json"
@@ -453,6 +484,9 @@ def main():
 
         reply_card = dict(
             exhausted_card, id="reply-resume", description="答复后续跑",
+            # 尝试预算现在是**跨 run 记账**的（D2）：max_attempts=1 的话第一次跑完就再也续不上，
+            # 「人给了答复再续跑」这个场景根本走不到。给 2 ⇒ 第一次用掉 1 次，答复后续跑还剩 1 次。
+            max_attempts=2,
             implement_command=(
                 "python3 -c \"from pathlib import Path;import os;"
                 "Path('src').mkdir(exist_ok=True);"
@@ -861,6 +895,129 @@ def main():
             and mismatched_receipt["reviews"]["pass_count"] == 1
         )
 
+        # ── D5 票身份机械校验（2026-11-24 加）────────────────────────────────
+        # 防的事故：`--model X` 可能被静默忽略——不报错、内容正常、实际换了档。
+        # 所以票要能回答三件事：这票是谁投的、他是不是和实现器同源、他的自报对不对。
+        # ⚠️ MODEL= 自报是**弱证据**（模型自己写的，可以撒谎），只拦「换模型」事故，
+        #    ⛔ 不是强身份证明。这条口径写在 aurora.py 文件头注释里。
+
+        def d5_card(cid, votes, sailor_model=None, reviewer_models=None,
+                    require_selfreport=False):
+            card = dict(
+                base, id=cid, max_attempts=1, approval_policy="majority",
+                reviewer_ids=[f"r{i}" for i in range(1, len(votes) + 1)],
+                review_commands=votes,
+                implement_command="python3 -c \"from pathlib import Path;Path('src/main.txt').write_text('x')\"",
+            )
+            if sailor_model:
+                card["sailor_model"] = sailor_model
+            if reviewer_models:
+                card["reviewer_models"] = reviewer_models
+            if require_selfreport:
+                card["require_model_selfreport"] = True
+            return card
+
+        def d5_run(card):
+            write(repo / "tasks.json", json.dumps({"tasks": [card]}))
+            run(repo, "init", "--file", "tasks.json")
+            r = run(repo, "run", "--task", card["id"])
+            rp = repo / ".aurora" / "tasks" / card["id"] / "evidence" / "receipt.json"
+            return r, (json.loads(rp.read_text()) if rp.exists() else {})
+
+        SAILOR = {"provider": "loomy156", "model": "spark-x2.6"}
+        OTHER = [
+            {"provider": "loomy156", "model": "qwen3.8-flash"},
+            {"provider": "minimax-app", "model": "MiniMax-M3.1-Flash"},
+            {"provider": "loomy156", "model": "GLM-5.3-Flash"},
+        ]
+
+        # ① 3-0：三席全过、身份各异 ⇒ 放行
+        r, rp = d5_run(d5_card("d5-3-0",
+            [vote_command("r1", "pass"), vote_command("r2", "pass"), vote_command("r3", "pass")],
+            SAILOR, OTHER))
+        total += 1; passed += test(
+            "D5 3-0 with distinct identities releases",
+            r.returncode == 0 and rp.get("state") == "ready_to_commit"
+            and rp["reviews"]["pass_count"] == 3
+            and rp["reviews"]["identity_check"] == "active"
+        )
+
+        # ② 2-1：两过一否、身份各异 ⇒ 放行（2/3）
+        r, rp = d5_run(d5_card("d5-2-1",
+            [vote_command("r1", "pass"), vote_command("r2", "pass"), vote_command("r3", "fail")],
+            SAILOR, OTHER))
+        total += 1; passed += test(
+            "D5 2-1 with distinct identities releases at two thirds",
+            r.returncode == 0 and rp.get("state") == "ready_to_commit"
+            and rp["reviews"]["pass_count"] == 2
+        )
+
+        # ③ 1-1-1：三席各投不同 ⇒ stuck / review_tie
+        r, rp = d5_run(d5_card("d5-1-1-1",
+            [vote_command("r1", "pass"), vote_command("r2", "fail"), vote_command("r3", "abstain")],
+            SAILOR, OTHER))
+        tie_reason = rp.get("reviews", {}).get("blocked_reason")
+        total += 1; passed += test(
+            "D5 1-1-1 is blocked as review_tie",
+            r.returncode != 0 and rp.get("state") == "stuck"
+            and tie_reason == "review_tie"
+        )
+
+        # ④ 1-0：缺票（只到两席，第三席命令失败）⇒ stuck / review_quorum_not_reached
+        r, rp = d5_run(d5_card("d5-missing",
+            [vote_command("r1", "pass"), vote_command("r2", "pass"),
+             "python3 -c \"import sys;sys.exit(1)\""],
+            SAILOR, OTHER))
+        quorum_reason = rp.get("reviews", {}).get("blocked_reason")
+        total += 1; passed += test(
+            "D5 missing vote is blocked as review_quorum_not_reached",
+            r.returncode != 0 and rp.get("state") == "stuck"
+            and quorum_reason == "review_quorum_not_reached"
+        )
+
+        # ⑤ 2-0 但两票与 sailor 同源 ⇒ stuck / review_identity_mismatch
+        r, rp = d5_run(d5_card("d5-samesrc",
+            [vote_command("r1", "pass"), vote_command("r2", "pass")],
+            SAILOR, [SAILOR, SAILOR]))
+        ident_reason = rp.get("reviews", {}).get("blocked_reason")
+        total += 1; passed += test(
+            "D5 votes from the sailor's own model are blocked as review_identity_mismatch",
+            r.returncode != 0 and rp.get("state") == "stuck"
+            and ident_reason == "review_identity_mismatch"
+        )
+
+        # ⑥ MODEL= 自报不符 ⇒ stuck / review_model_mismatch
+        #    命令首行写 MODEL= 但写的是错的值，且 verdict=pass。
+        lying = ("python3 -c \"import json;print('MODEL=someone/else');"
+                 "print(json.dumps({'reviewer_id':'r1','verdict':'pass'}))\"")
+        r, rp = d5_run(d5_card("d5-lying",
+            [lying, vote_command("r2", "pass")],
+            SAILOR, OTHER[:2], require_selfreport=True))
+        model_reason = rp.get("reviews", {}).get("blocked_reason")
+        total += 1; passed += test(
+            "D5 a wrong MODEL= self-report is blocked as review_model_mismatch",
+            r.returncode != 0 and rp.get("state") == "stuck"
+            and model_reason == "review_model_mismatch"
+        )
+
+        # ⑦ 四种 blocked_reason 必须各不相同——同一句原因盖住四种情形＝分支没写全
+        reasons = [tie_reason, quorum_reason, ident_reason, model_reason]
+        total += 1; passed += test(
+            "D5 four blocking reasons are all distinct",
+            len(set(reasons)) == 4 and all(reasons)
+        )
+
+        # ⑧ 票要落账本，不能只在内存里聚合
+        ledger_path = repo / ".aurora" / "tasks" / "d5-3-0" / "ledger.json"
+        ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else {}
+        votes_in_ledger = ledger.get("review_votes") or []
+        total += 1; passed += test(
+            "D5 votes are persisted to the ledger for audit",
+            len(votes_in_ledger) >= 3
+            and all("reviewer_id" in v and "valid" in v and "reason" in v
+                    for v in votes_in_ledger)
+        )
+
         # 首次接入问答：输入角色 → 多数评审卡
         import importlib
         setup_mod = importlib.import_module("setup")
@@ -1051,11 +1208,6 @@ def main():
                 f"Path(r'{trace}').open('a').write('impl\\n'); "
                 f"Path('src.txt').write_text('code')\""
             ),
-            "fix_command": (
-                f"python3 -c \"from pathlib import Path; "
-                f"Path(r'{trace}').open('a').write('fix\\n'); "
-                f"Path('src.txt').write_text('code')\""
-            ),
             "build_command": "python3 -c \"from pathlib import Path; Path('src.txt').read_text()\"",
             "test_command": "python3 -c \"from pathlib import Path; Path('src.txt').read_text()\"",
             # 评审看标记文件在不在：第一轮不在（挂），第二轮 touch 之后才过。
@@ -1063,7 +1215,11 @@ def main():
                 f"python3 -c \"from pathlib import Path; import sys; "
                 f"sys.exit(0 if Path(r'{marker}').exists() else 1)\""
             ],
-            "max_attempts": 1,
+            # 尝试预算现在是**跨 run 记账**的（D2）：max_attempts=1 ⇒ 第一次跑完就再也续不上，
+            # 「续跑时跳过实现器」这个场景根本走不到。给 2 ⇒ 第一次用掉 1 次，续跑还剩 1 次。
+            # ⛔ 不给 fix_command：没有它，卡内只跑一轮（第一轮实现器 + 评审红），
+            #    「实现器只跑一次」这条断言才数得清；给了它第一轮会连修一轮一起跑。
+            "max_attempts": 2,
             "timeout_seconds": 20,
             "cost_ceiling": 1.0,
         }
@@ -1171,10 +1327,165 @@ def main():
         )
 
         # loop.log 的人读格式不能被 jsonl 带跑：仍是「时间戳 中文消息」。
+        # 分母跟夹具走（skipme 现在 max_attempts=2，见上面的说明）：「attempt N/M」这个格式本身不变。
         human_log = (skip_repo / ".aurora" / "tasks" / "skipme" / "loop.log").read_text(encoding="utf-8")
         total += 1; passed += test(
             "loop.log stays human readable after adding jsonl",
-            "attempt 1/1" in human_log and not human_log.lstrip().startswith("{")
+            "attempt 1/2" in human_log and not human_log.lstrip().startswith("{")
+        )
+
+        # ── D1/D2 批（2026-11-24）：成本闸逐轮挡 + 续跑不能绕过尝试上限 ────────
+        # 这一批守两条「钱」的闸：
+        #   D1 cost_ceiling 以前只在 run 入口查一次，而且并行一律传 cost=0 ⇒ 闸等于一直开着。
+        #      现在逐轮判：每轮开始前查一次累计花费，超了**这一轮不启动**。
+        #   D2 尝试次数以前每次 resume 都归零 ⇒ max_attempts 只管第一次那一轮，续跑能无限重来。
+        #      现在记在磁盘上的账本里，跨 run 连号。
+
+        def _ledger_of(repo_path, task_id):
+            """读那张卡的预算账本（读不到就当没有）。"""
+            path = Path(repo_path) / ".aurora" / "tasks" / task_id / "ledger.json"
+            if not path.exists():
+                return {}
+            return json.loads(path.read_text(encoding="utf-8"))
+
+        # D1（串行路径）：实现器每轮自报 0.6（`cost: 0.6`），卡上限 1.0
+        # ⇒ 第 1 轮 0.6、第 2 轮累计 1.2，第 3 轮**不该启动**。
+        cost_card = dict(
+            base, id="costceil", max_attempts=3,
+            approval_policy="none", review_commands=[],
+            implement_command=(
+                "python3 -c \"print('cost: 0.6'); "
+                "from pathlib import Path; Path('src/main.txt').write_text('changed\\n')\""
+            ),
+            fix_command=(
+                "python3 -c \"print('cost: 0.6'); "
+                "from pathlib import Path; Path('src/main.txt').write_text('changed\\n')\""
+            ),
+            test_command="python3 -c \"import sys; sys.exit(1)\"",
+            cost_ceiling=1.0,
+        )
+        write(repo / "tasks.json", json.dumps({"tasks": [cost_card]}))
+        run(repo, "init", "--file", "tasks.json")
+        cost_run = run(repo, "run", "--task", "costceil")
+        cost_log = (repo / ".aurora" / "tasks" / "costceil" / "loop.log").read_text(encoding="utf-8")
+        cost_ledger = _ledger_of(repo, "costceil")
+        cost_receipt = json.loads(
+            (repo / ".aurora" / "tasks" / "costceil" / "evidence" / "receipt.json").read_text(encoding="utf-8")
+        )
+        total += 1; passed += test(
+            "cost_ceiling stops the third round before it starts",
+            cost_run.returncode != 0
+            and "attempt 1/3" in cost_log and "attempt 2/3" in cost_log
+            and "attempt 3/3" not in cost_log
+        )
+        total += 1; passed += test(
+            "cost_ceiling block is recorded as blocked_reason and skipped_reason",
+            cost_receipt.get("blocked_reason") == "cost_ceiling"
+            and cost_ledger.get("skipped_reason") == "cost_ceiling"
+            and cost_ledger.get("cost") == 1.2
+        )
+
+        # D1（并行路径）：同一张卡走并行器 ⇒ 逐轮闸照样拦，非零退出，账本记 skipped_reason。
+        par_cost_repo = repo / "parcost"
+        par_cost_repo.mkdir(parents=True, exist_ok=True)
+        _git_init(par_cost_repo)
+        (par_cost_repo / "src").mkdir(parents=True, exist_ok=True)
+        write(par_cost_repo / "src" / "main.txt", "base\n")
+        git(par_cost_repo, "add", "-A")
+        git(par_cost_repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "src")
+        write(par_cost_repo / "tasks.json", json.dumps({"tasks": [dict(cost_card, id="parcost")]}))
+        run(par_cost_repo, "init", "--file", "tasks.json")
+        par_cost = subprocess.run(
+            [sys.executable, str(SKILL_ROOT / "scripts" / "aurora_parallel.py"),
+             "--repo", str(par_cost_repo), "--jobs", "1"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        par_cost_log = (par_cost_repo / ".aurora" / "tasks" / "parcost" / "loop.log").read_text(encoding="utf-8")
+        par_cost_ledger = _ledger_of(par_cost_repo, "parcost")
+        total += 1; passed += test(
+            "parallel path enforces the same per-round cost ceiling",
+            par_cost.returncode != 0
+            and "attempt 2/3" in par_cost_log
+            and "attempt 3/3" not in par_cost_log
+            and par_cost_ledger.get("skipped_reason") == "cost_ceiling"
+        )
+
+        # D2：尝试次数跨 run 记账。max_attempts=2 ⇒ 第一次用掉 1 次、第一次 resume 用掉第 2 次，
+        # 再 resume 就是「已达上限」：⛔ 续跑不是重置按钮。
+        d2_repo = repo / "attemptcap"
+        d2_repo.mkdir(parents=True, exist_ok=True)
+        _git_init(d2_repo)
+        d2_card = dict(
+            base, id="attemptcap", max_attempts=2,
+            build_command="python3 -c \"pass\"",
+            implement_command="python3 -c \"print('impl')\"",
+            test_command="python3 -c \"import sys; sys.exit(1)\"",
+        )
+        write(d2_repo / "tasks.json", json.dumps({"tasks": [d2_card]}))
+        run(d2_repo, "init", "--file", "tasks.json")
+        d2_runs = []
+        d2_counts = []
+        d2_runs.append(run(d2_repo, "run", "--task", "attemptcap"))
+        d2_counts.append(len(_ledger_of(d2_repo, "attemptcap").get("attempts") or []))
+        for _ in range(3):
+            d2_runs.append(run(d2_repo, "run", "--task", "attemptcap", "--resume"))
+            d2_counts.append(len(_ledger_of(d2_repo, "attemptcap").get("attempts") or []))
+        d2_ledger = _ledger_of(d2_repo, "attemptcap")
+        total += 1; passed += test(
+            "resume cannot reset the attempt budget: the third resume is refused",
+            d2_runs[0].returncode != 0
+            and d2_runs[1].returncode != 0
+            and d2_runs[2].returncode != 0
+            and "已达上限" in d2_runs[2].stdout + d2_runs[2].stderr
+            and "已达上限" in d2_runs[3].stdout + d2_runs[3].stderr
+        )
+        total += 1; passed += test(
+            "ledger attempt count never exceeds max_attempts and only grows",
+            d2_counts == sorted(d2_counts)
+            and max(d2_counts) <= 2
+            and len(d2_ledger.get("attempts") or []) == 2
+            and d2_ledger.get("skipped_reason") == "max_attempts"
+        )
+
+        # 账本要扛得住「写到一半被杀」：临时文件 + os.replace ⇒ 换名要么整体生效、要么没生效。
+        # ⛔ 子进程在 /tmp/aurora-d12-<pid> 里写，父进程随机时刻 SIGKILL ⇒ 账本必须仍是合法 JSON。
+        atom_root = Path("/tmp") / f"aurora-d12-{os.getpid()}"
+        atom_root.mkdir(parents=True, exist_ok=True)
+        atom_ok = False
+        try:
+            writer = atom_root / "writer.py"
+            write(writer, (
+                "import pathlib, sys\n"
+                f"sys.path.insert(0, {str(SKILL_ROOT / 'scripts')!r})\n"
+                "import aurora\n"
+                f"target = pathlib.Path({str(atom_root)!r})\n"
+                "n = 0\n"
+                "while True:\n"
+                "    n += 1\n"
+                "    aurora.write_ledger(target, {'attempts': [{'n': n}], 'cost': float(n)})\n"
+            ))
+            child = subprocess.Popen([sys.executable, str(writer)],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            atom_file = atom_root / "ledger.json"
+            wait_until = time.time() + 10
+            while not atom_file.exists() and time.time() < wait_until:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            child.kill()   # SIGKILL：不给它收尾的机会
+            child.wait()
+            if atom_file.exists():
+                try:
+                    parsed = json.loads(atom_file.read_text(encoding="utf-8"))
+                    atom_ok = (isinstance(parsed, dict)
+                               and isinstance(parsed.get("attempts"), list)
+                               and len(parsed["attempts"]) == 1)
+                except (json.JSONDecodeError, ValueError, OSError):
+                    atom_ok = False
+        finally:
+            shutil.rmtree(atom_root, ignore_errors=True)
+        total += 1; passed += test(
+            "ledger write is atomic: a SIGKILL mid-write still leaves valid JSON",
+            atom_ok
         )
 
         # ── 文档一致性（2026-11-24 加）────────────────────────────────────

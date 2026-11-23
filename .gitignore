@@ -1,0 +1,8 @@
+# Python 字节码（2026-11-24 加：此前 .pyc 被误跟踪，每次跑自检都产生噪声 diff）
+__pycache__/
+*.pyc
+
+# 打包与宿主残留
+.perch/
+.DS_Store
+*.tar.gz

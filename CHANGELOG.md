@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.10.0 — 2026-11-24（闸门与身份批）
+
+四条真缺口，全部带判据。自检 91 → **109/109**（新增 18 条，原 91 条一条没删）。
+
+**D1 · 成本闸从「入口查一次」改成「逐轮判」。**
+此前 `cost_ceiling` 只在 `run_task` 入口查一次，且并行器一律传 `--cost 0`——等于成本闸一直开着。现在：每轮开始前查账本累计花费，超了**这一轮不启动**（`blocked_reason=cost_ceiling`，账本记 `skipped_reason`，退出码 2）；累计花费记在 `.aurora/tasks/<id>/ledger.json`，跨进程有效；并行器不再传 `--cost 0`（那等于把未知写成 0），改为按卡自身上限挡，卡没写正数上限直接拒启（`cost_ceiling_unset`，exit 4）。
+**残留缺口**：花费来自实现器自报，可以撒谎——所以它是预算闸，不是审计。
+
+**D2 · 尝试次数跨进程记账。**
+此前 `attempts = []` 是进程内变量，每次 `--resume` 从零数，`max_attempts` 只管得住第一次那一轮。现在账本记 `episodes` 与累计 attempts，`--resume` 接着数；用尽则拒（`skipped_reason=max_attempts`，exit 5）。
+**换段只有三种来由**：换卡集重开、人改了验收标准、人明确 `--rework`——每种都写进 `ledger.episodes` 并打日志；**裸 `--resume` 不换段**。累计花费不随换段清零（上限是这张卡的）。账本写入走临时文件 + `os.replace` 原子换名，SIGKILL 中途仍留合法 JSON。
+
+**D3 · `clean` 遇到脏 worktree 不删。**
+此前 `git worktree remove` 不带 `--force`，git 自己会拒删，但只抛 stderr，不给人文件清单和选项。现在：打印未提交文件清单、退出码 **10**、worktree 与分支原样保留，并给出两条出路（先 stash/commit，或 `--force` 交互确认丢弃）。`--force` 单独不够——必须在交互终端输入 `yes`；非交互（stdin 不是 tty）一律不动盘。干净 worktree 照常回收。
+
+**D5 · 评审票的身份机械校验。**
+此前「评审席与实现器是否真由不同模型执行」只靠卡片配置约定，无机械验身份。现在四件：
+1. **`MODEL=` 首行自证**（借自「九山书会Sodalitas」第 5 次事故：`--model X` 实测会被静默忽略，不报错、内容正常、实际换了档）。卡片置 `require_model_selfreport: true` 时要求评审产物首行写 `MODEL=<provider/model>`，不符或缺失该票作废。⚠️ **自报是弱证据**（模型自己写的，可以撒谎），只拦「换模型」事故，⛔ 不是强身份证明——这条口径写在代码注释里。
+2. **provider + model 二元组同源检测**：`reviewer_models` 与 `sailor_model` 完全相同的那票作废（同源自评不算独立评审）。缺字段 ⇒ 跳过校验（旧卡兼容），回执记 `identity_check: skipped_no_model_declared`。
+3. **放行判据写死 ≥2/3 有效通过票**：`valid_total` 必须等于注册席位数（缺票不算有效票），`pass_count * 3 >= valid_total * 2` 才放行。
+4. **票落账本**：每票写 `ledger.json` 的 `review_votes`，含 `reviewer_id`/`verdict`/`valid`/`reason`/`provider`/`model`/`selfreported_model`/`at`。
+
+**四个 `blocked_reason` 各不相同**（同一句原因盖住四种情形＝分支没写全）：`review_quorum_not_reached`（缺票）／`review_tie`（平票）／`review_identity_mismatch`（同源）／`review_model_mismatch`（自报不符）。selftest 有一条专门断言这四个值互不相同。
+
+**文档同步**：SKILL.md 两处「并行时 cost 一律传 0，成本闸等于开着」的旧口径已标为修正（177 行、465 行）；字段速查表补 `reviewer_models`／`sailor_model`／`require_model_selfreport`；坑清单加第 4 条（clean 脏保护）。
+
+
+## 1.9.2 — 2026-11-24（口径与交付面批）
+
+文档面批：修正本件的能力措辞、明确定位，并记录交付面脚本。⛔ 本条只记文档面；代码侧改动由同批其他工作流完成。
+
+**1. D4 文档口径修正：清掉「隔离」类措辞，加能力边界声明。**
+
+此前 SKILL.md 与 README 多处写「worktree 隔离」，暗示本件具备文件系统隔离能力——它没有：worktree 白名单只是约定层约束，只限定命令的起始工作目录，不能阻止被执行的命令访问、修改或删除 worktree 之外的文件。本轮：
+
+- 清掉所有描述本件能力的「隔离」类措辞：SKILL.md 的自检覆盖清单、「放宽档」与「DX 档」两处「没动的」清单、README 的「舱界隔离」与「隔离与确定性」、README.en 的「isolated worktrees」等，均改为「约束／约定」类中性表述；
+- SKILL.md 新增**能力边界声明**：worktree 白名单是约定层约束，不是 OS 级沙箱；本 skill 不宣称具备文件系统隔离能力；需要隔离请使用 VM / 容器 / 系统级沙箱；
+- 串行席的「盲」是诚实缺口条目：保留原意，措辞改为「本件只做到不把前席 verdict 拼进后席的 env／文件」，不再用「环境隔离」这一说法。
+
+**2. 新增「立意边界」一节。**
+
+SKILL.md 在「成本与不可逆动作」之后新增「立意边界」：天明渡Aurora 是受控工程任务的可恢复长程执行工位，不是自主编码代理；执行可无人值守，放行须有可审计的多方判据——默认不合并、默认不推送、不自行扩大权限或预算；预算、尝试数、票数三项任一越线即停在原地等人，而不是自行降级绕过。
+
+**3. 新增交付面脚本（此处记录，实现属同批代码侧工作流）。**
+
+- `scripts/pack.py`：交付打包，剔除 `.perch/`、`__pycache__/`、`*.pyc`、`.DS_Store`；
+- `scripts/check_delivery.py`：体量／交付面／引用／P7／禁用词五件闸。
+
+**4. 代码侧改动（同批，其他工作流完成）。**
+
+D1 预算硬停、D2 尝试数跨进程持久、D3 clean 脏保护、D5 多票身份校验，均由同批代码侧改动完成；本条不展开实现细节。
+
+自检用例数此处不写死（代码侧仍在改动），见 `python3 scripts/selftest.py` 的 `SUMMARY` 输出。
+
 ## 1.9.1 — 2026-11-24（文档可读性批）
 
 只改文档，⛔ 不动代码逻辑。两条都是「第一次读的人会卡在哪」。
