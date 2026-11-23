@@ -75,6 +75,9 @@ def main():
         pending = run(repo, "status", "--task", "edge")
         total += 1; passed += test("initial state is pending", '"pending"' in pending.stdout)
 
+        traversal = run(repo, "status", "--task", "../evil")
+        total += 1; passed += test("task id path traversal is refused", traversal.returncode != 0)
+
         ready = run(repo, "run", "--task", "edge")
         total += 1; passed += test("isolated worktree reaches ready_to_commit", ready.returncode == 0)
 
@@ -251,6 +254,15 @@ def main():
         total += 1; passed += test(
             "parallel is actually concurrent (executions overlap)",
             len(starts) == 2 and len(ends) == 2 and max(starts) < min(ends),
+        )
+
+        # 提交前指纹对账：ready_to_commit 之后再动 worktree，commit 必须拒（2026-11-23 补）
+        tampered = repo / ".aurora" / "worktrees" / "par1" / "src" / "main.txt"
+        tampered.write_text("changed after review\n")
+        stale_commit = run(repo, "commit", "--task", "par1", "--yes", env={"AURORA_MANUAL_COMMIT": "1"})
+        total += 1; passed += test(
+            "commit refuses content changed after review",
+            stale_commit.returncode != 0 and "content_changed_after_review" in stale_commit.stdout + stale_commit.stderr,
         )
 
         run(repo, "init", "--file", "tasks.json")  # 重置回 pending，否则无可选卡

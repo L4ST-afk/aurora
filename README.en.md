@@ -41,7 +41,7 @@ Independent tasks can run in parallel (parallel only up to `ready_to_commit`; co
 python3 scripts/aurora_parallel.py --repo <repository> --jobs 2
 ```
 
-`aurora_parallel.py` never adjudicates and never commits; it only dispatches `pending` tasks and summarizes their states. The same task can never run twice (per-task `.lock`), and `resource_group` serializes tasks that would fight over the same port or database.
+`aurora_parallel.py` never adjudicates and never commits; it only dispatches `pending` tasks and summarizes their states. The same task can never run twice (per-task `.lock`), and `resource_group` serializes tasks that would fight over the same port or database — within one dispatcher process only; two dispatchers running side by side each hold their own lock.
 
 Every command receives `AURORA_TASK_ID`, `AURORA_STAGE` (`implement`/`build`/`test`/`review`/`goal`/`feedback`) and, if the card declares it, `AURORA_MODEL_GROUP`. That is the only gateway interface: magpie (or any router) can pick a model per stage, but this skill never imports or calls it — no vendor lock-in.
 
