@@ -12,7 +12,7 @@ from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
-VERSION = "1.8.8"
+VERSION = "1.9.0"
 
 # 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -104,10 +104,32 @@ def run_git(repo, *args, timeout=30):
     )
 
 
-def log(task_dir, message):
-    line = f"{utc_now()} {message}"
+def log(task_dir, message, **fields):
+    """写一行日志（2026-11-24 加结构化）。
+
+    **双写，不是替换**：`loop.log` 保持人读（时间戳 + 中文消息，grep 友好、肉眼可读），
+    同时往 `loop.jsonl` 追加一条 JSON。⛔ 不改 loop.log 的格式——已有用例在 grep 它，
+    而且人半夜起来看日志，第一眼该看到的是中文，不是 JSON。
+
+    为什么要 jsonl：Aurora 整个卖点是「可核验、留证据」，但日志一直是全仓最不可核验的部分。
+    「这张卡在 build 上花了多久、重试几轮、每轮卡在哪」只能靠 grep 中文。有了 jsonl，
+    回执里的结论和日志里的过程能对账，也能直接喂给脚本算耗时。
+
+    `fields` 是可选的结构化补充（stage／ok／dur 之类）。⛔ 不传就只记 message，
+    所以 21 个老调用点一行都不用改。
+    """
+    stamp = utc_now()
+    line = f"{stamp} {message}"
     with open(task_dir / "loop.log", "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
+    record = {"ts": stamp, "msg": message}
+    if fields:
+        record.update(fields)
+    try:
+        with open(task_dir / "loop.jsonl", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # 日志写不进去不该让整张卡报废
     print(line)
 
 
@@ -783,6 +805,46 @@ def scan_violations(changes, task):
     return violations
 
 
+def can_skip_implement(prior_receipt, worktree_path):
+    """续跑时能不能跳过实现器（2026-11-24 加）。
+
+    **为什么只跳实现器，不跳 build/test**：实现器是模型调用，一次几毛到几块；build/test 是
+    shell 命令，几秒。所以「重跑 build/test 确认 worktree 还是好的」几乎免费，而「重跑实现器」
+    是真花钱。同类的 Temporal／Dagster 也是这个思路：从失败的节点续跑，不重跑已完成的。
+
+    四个条件全满足才跳，⛔ 少一条就老实重跑实现器：
+      1. 上一轮确实跑过实现器，且它成功了（`step == 0`）——否则代码可能是半成品。
+      2. 上一轮 build 和 test 都过了（`build == 0 and test == 0`）——证明这份代码是好的。
+      3. 上一轮卡在评审或目标，不是卡在测试——测试红说明代码有问题，得让实现器修。
+      4. worktree 指纹与上一轮一致——人可能手工改过文件，改过就不认旧结论。
+
+    返回 (能不能跳, 一句话原因)。原因要进日志，⛔ 不能悄悄跳。
+    """
+    if not prior_receipt:
+        return False, "没有上一轮回执，无从对账"
+    if not worktree_path.exists():
+        return False, "worktree 不在了"
+    attempts = prior_receipt.get("attempts") or []
+    if not attempts:
+        return False, "上一轮没有 attempt 记录"
+    last = attempts[-1]
+    if last.get("step") != 0:
+        return False, f"上一轮实现器没成功（step={last.get('step')}），代码可能是半成品"
+    if last.get("build") != 0 or last.get("test") != 0:
+        return False, (f"上一轮 build/test 没过（build={last.get('build')} "
+                       f"test={last.get('test')}），得让实现器修")
+    if last.get("review") == "pass" and last.get("goal") in {"pass", "not_declared", "ignored_no_check"}:
+        return False, "上一轮其实是全绿的，没有可跳的东西"
+    reviewed = prior_receipt.get("fingerprint")
+    if not reviewed:
+        return False, "上一轮回执没记指纹（旧版本留下的），无法确认 worktree 没被动过"
+    if worktree_fingerprint(worktree_path) != reviewed:
+        return False, "worktree 内容与上一轮不一致（可能被人改过），不认旧结论"
+    return True, (f"上一轮实现/build/test 都过了（step=0 build=0 test=0），"
+                  f"只卡在 review={last.get('review')}／goal={last.get('goal')}；"
+                  f"worktree 指纹未变，跳过实现器省钱")
+
+
 def acceptance_fingerprint(task):
     """卡上「判什么算过」的指纹：acceptance／goal／goal_check 三者。
 
@@ -895,6 +957,8 @@ def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, revi
 
 
 def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False):
+    # 按阶段续跑（2026-11-24 加）：默认 False＝老实重跑实现器。只有 resume 分支会置 True。
+    skip_implement = False
     _, tasks = load_tasks(repo)
     task = next((item for item in tasks if item["id"] == task_id), None)
     if task is None:
@@ -1008,6 +1072,22 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             old_record = {}
         # 人的答复（乙批）：有就注入所有后续阶段（$AURORA_REPLY），没有就明说在裸续跑——
         # ⛔ 不因为缺答复就拒跑（人可能已在别处解决了问题），但回执要记下这次是等了谁／没等到。
+        # 按阶段续跑（2026-11-24 加）：上一轮实现/build/test 都过了、只卡在评审或目标时，
+        # 续跑不该再烧一遍实现器。判断放在这里，结论带进下面的循环。
+        # ⛔ 只在「标准没变、worktree 没被 --rework 丢掉」时才算——重来了就没有旧结论可认。
+        if not (acceptance_changed or rework):
+            prior_receipt_for_skip = None
+            if prior_receipt.exists():
+                try:
+                    prior_receipt_for_skip = read_json(prior_receipt)
+                except (json.JSONDecodeError, ValueError, OSError):
+                    prior_receipt_for_skip = None
+            skip_implement, skip_reason = can_skip_implement(
+                prior_receipt_for_skip, Path(old_record.get("worktree") or "")
+            )
+            log(directory, ("skip implement：可以跳过实现器 —— " if skip_implement
+                            else "no skip：老实重跑实现器 —— ") + skip_reason,
+                event="resume_decision", skip_implement=skip_implement, reason=skip_reason)
         reply_info = read_reply(directory)
         if reply_info:
             os.environ["AURORA_REPLY"] = str(reply_info["text"])
@@ -1097,11 +1177,23 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         step_command = implement if attempt == 1 else fix
         if attempt > 1 and not step_command:
             break
-        save_task(repo, task, "implementing" if attempt == 1 else "fixing", worktree=worktree, branch=branch)
-        step = run_stage_command(directory, task, stage, step_command, worktree_path,
-                                 counts_toward_ready=False, deadline=deadline)
-        if attempt == 1:
+        if attempt == 1 and skip_implement:
+            # 跳过实现器（2026-11-24 加）：上一轮实现/build/test 都过了、只卡在评审或目标，
+            # 且 worktree 指纹未变。这里造一个「已通过」的合成结果，让后面的 build/test
+            # 照常跑一遍确认代码还是好的——build/test 是 shell 命令，几乎免费。
+            # ⛔ 不伪造 exit=0 之外的任何东西：回执里记 skipped=True，人一眼看得出这轮没跑实现器。
+            log(directory, "skip implement：本轮不跑实现器，直接进 build/test 复核",
+                event="skip_implement", reason="reused_prior_implementation")
+            step = {"ok": True, "exit": 0, "skipped": True,
+                    "reason": "reused_prior_implementation"}
             implementation = step
+            save_task(repo, task, "testing", worktree=worktree, branch=branch)
+        else:
+            save_task(repo, task, "implementing" if attempt == 1 else "fixing", worktree=worktree, branch=branch)
+            step = run_stage_command(directory, task, stage, step_command, worktree_path,
+                                     counts_toward_ready=False, deadline=deadline)
+            if attempt == 1:
+                implementation = step
         save_task(repo, task, "testing", worktree=worktree, branch=branch)
         build_result = run_stage_command(directory, task, "build", build, worktree_path,
                                          counts_toward_ready=True, deadline=deadline)
@@ -1177,7 +1269,15 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         })
         log(directory, f"attempt {attempt}/{max_attempts} stage={stage} step={step['exit']} "
                        f"build={build_result['exit']} test={test_result['exit']} "
-                       f"review={'pass' if reviews_pass else 'fail'} goal={goal_status}")
+                       f"review={'pass' if reviews_pass else 'fail'} goal={goal_status}",
+            event="attempt", attempt=attempt, max_attempts=max_attempts, stage=stage,
+            step_exit=step["exit"], build_exit=build_result["exit"], test_exit=test_result["exit"],
+            review="pass" if reviews_pass else "fail", goal=goal_status, ok=round_ok,
+            skipped_implement=bool(step.get("skipped")),
+            # 耗时（2026-11-24 加）：以前只能靠人肉看时间戳相减。现在直接可算。
+            elapsed={"step": step.get("elapsed_seconds"),
+                     "build": build_result.get("elapsed_seconds"),
+                     "test": test_result.get("elapsed_seconds")})
         if round_ok or attempt >= max_attempts:
             break
 
@@ -1210,6 +1310,9 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             "reason": "attempts_exhausted",
             "blocking_stage": blocking_stage,
             "acceptance_fingerprint": acceptance_fingerprint(task),
+            # 指纹（2026-11-24 加）：resume 要靠它判断「worktree 还是不是上一轮验过的那份」。
+            # 以前只有成功路径写 fingerprint，停卡路径没有，于是续跑时无从对账。
+            "fingerprint": worktree_fingerprint(worktree_path),
             "attempts": attempts,
             "implementation": implementation,
             "build": build_result,
@@ -1224,7 +1327,9 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             "cost_source": "caller" if cost_so_far is not None else "unknown",
             "updated_at": utc_now(),
         })
-        log(directory, f"STOP attempts exhausted ({len(attempts)}/{max_attempts}) blocking={blocking_stage}")
+        log(directory, f"STOP attempts exhausted ({len(attempts)}/{max_attempts}) blocking={blocking_stage}",
+            event="stop", reason="attempts_exhausted", blocking_stage=blocking_stage,
+            attempts_used=len(attempts), max_attempts=max_attempts)
         # 越界优先于「重试用尽」：改动越过白名单是另一类事故，脚本该分开处理。
         return EXIT_VIOLATIONS if blocking_stage == "violations" else EXIT_ATTEMPTS
 
@@ -1331,12 +1436,98 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
     ]
     (evidence_dir / "result.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     save_task(repo, task, receipt["state"], evidence=receipt, worktree=worktree, branch=branch)
-    log(directory, f"result {receipt['state']}")
+    log(directory, f"result {receipt['state']}",
+        event="result", state=receipt["state"], attempts_used=len(attempts),
+        fingerprint=receipt.get("fingerprint"))
     if as_json:
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
     if ready:
         return EXIT_OK
     return REASON_EXIT.get(receipt_reason, EXIT_FAIL)
+
+
+def diff_task(repo, task_id, patch=False, as_json=False):
+    """看一张卡改了什么（2026-11-24 加）。
+
+    以前 commit 前想看改动，得自己 `cd .aurora/worktrees/<id>` 再 `git diff`——而
+    `commit_task` 里明明已经算过 `changed_paths` 和 `worktree_fingerprint`，数据都在手上，
+    就是没给入口。「给我看改动」该是一等命令，不是让人自己去翻。
+
+    默认给统计摘要（每个文件增删行数）；`--patch` 给完整 diff。
+    ⛔ 只读：不动 worktree、不改任何状态。
+    """
+    directory = task_dir(repo, task_id)
+    record_path = directory / "task.json"
+    if not record_path.exists():
+        available = sorted(
+            item.name for item in (repo / DEFAULT_STORE / "tasks").iterdir()
+            if (item / "task.json").exists()
+        ) if (repo / DEFAULT_STORE / "tasks").exists() else []
+        raise AuroraError(
+            f"没有这张卡：{task_id}",
+            fix=("可选的卡：" + "、".join(available)) if available else "先跑 `init --file <卡集.json>`",
+        )
+    record = read_json(record_path)
+    worktree = record.get("worktree")
+    if not worktree or not Path(worktree).exists():
+        raise AuroraError(
+            f"{task_id} 还没有 worktree（没跑过 run）",
+            fix=f"先跑 `run --task {task_id}`",
+        )
+    worktree_path = Path(worktree)
+    changes = changed_paths(worktree_path)
+    if as_json:
+        print(json.dumps({
+            "task_id": task_id,
+            "state": record.get("state"),
+            "worktree": str(worktree_path),
+            "changed_paths": changes,
+            "fingerprint": worktree_fingerprint(worktree_path),
+        }, ensure_ascii=False, indent=2))
+        return 0
+    if not changes:
+        print(f"{task_id}：worktree 里没有改动（和 HEAD 一致）")
+        return 0
+    print(f"{task_id} 改了 {len(changes)} 个文件（{record.get('state')}）")
+    print(f"worktree  {worktree_path}")
+    print()
+    if patch:
+        # --patch：完整 diff。untracked 文件 git diff 看不到，单独列出来并提示。
+        tracked = run_git(worktree_path, "diff", "HEAD", "--", *changes)
+        if tracked.returncode == 0 and tracked.stdout.strip():
+            print(tracked.stdout.rstrip())
+        untracked = run_git(worktree_path, "ls-files", "--others", "--exclude-standard")
+        new_files = sorted(filter(None, untracked.stdout.splitlines()))
+        if new_files:
+            print()
+            print(f"# 新增文件（git diff 不显示内容，共 {len(new_files)} 个）：")
+            for name in new_files:
+                print(f"#   {name}")
+    else:
+        # 默认：每个文件一行增删统计。--numstat 对 untracked 不生效，所以分开算。
+        stats = run_git(worktree_path, "diff", "HEAD", "--numstat", "--", *changes)
+        seen = set()
+        if stats.returncode == 0:
+            for line in stats.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) != 3:
+                    continue
+                added, removed, name = parts
+                seen.add(name)
+                print(f"  +{added:<6} -{removed:<6} {name}")
+        untracked = run_git(worktree_path, "ls-files", "--others", "--exclude-standard")
+        for name in sorted(filter(None, untracked.stdout.splitlines())):
+            if name in seen:
+                continue
+            line_count = 0
+            try:
+                line_count = len((worktree_path / name).read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                pass
+            print(f"  +{line_count:<6} {'新文件':<6} {name}")
+    print()
+    print(f"看完整 diff：diff --task {task_id} --patch")
+    return 0
 
 
 def commit_task(repo, task_id):
@@ -1440,6 +1631,10 @@ def build_parser():
     reply_parser.add_argument("--task", required=True)
     reply_parser.add_argument("--text", required=True, help="人对这张卡的答复（park 之后续跑时注入 $AURORA_REPLY）")
     reply_parser.add_argument("--from", dest="sender", default="human")
+    diff_parser = sub.add_parser("diff", help="看一张卡改了什么（commit 前用）")
+    diff_parser.add_argument("--task", required=True)
+    diff_parser.add_argument("--patch", action="store_true",
+                             help="给完整 diff；默认只给每个文件的增删行数")
     commit_parser = sub.add_parser("commit")
     commit_parser.add_argument("--task", required=True)
     commit_parser.add_argument("--yes", action="store_true")
@@ -1513,6 +1708,9 @@ def main():
             return run_task(repo, args.task, args.cost, resume=getattr(args, "resume", False),
                             rework=getattr(args, "rework", False),
                             as_json=getattr(args, "json", False))
+        if args.command == "diff":
+            return diff_task(repo, args.task, patch=args.patch,
+                             as_json=getattr(args, "json", False))
         if args.command == "commit":
             if not args.yes:
                 print("commit requires --yes", file=sys.stderr)
