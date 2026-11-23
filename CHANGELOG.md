@@ -1,5 +1,10 @@
 # Changelog
 
+## 未发版 · CI（2026-11-23）
+
+- **新**：`.github/workflows/selftest.yml` —— 此前本仓没有任何 CI，50 例自检只在本机手动跑。现在 Linux 与 macOS 各配 Python 3.11／3.12 跑 `scripts/selftest.py`（Windows 不在矩阵内：`fcntl.flock` 是 Unix 专有，口径见 `安装说明.md` 的平台限制段），另跑一条命令行面算术：`--help` 必须退出 0，`status` 缺 `--task` 必须退出非 0（不许半写卡片）。
+- **加**：工作流级 `permissions: contents: read`、`concurrency` 取消同分支旧跑、单作业 15 分钟时限、第三方 action pin 到 commit SHA。
+
 ## 1.8.4 — 2026-11-23
 
 外部代码审查（GitHub Copilot CLI 只读模式，0 高／6 中／2 低），逐条抽验后修 5 条、改 2 处文档口径：
