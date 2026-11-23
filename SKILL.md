@@ -300,11 +300,43 @@ python3 scripts/aurora.py --help
 ⛔ 没动的：worktree 隔离、白名单与保护路径、`cost_ceiling`、`timeout_seconds`、单写者 `flock`、`pending` 状态门、
 commit 必须交互终端（`AURORA_MANUAL_COMMIT=1`）、无 push／merge／部署入口、指纹对账。
 
+## DX 档（2026-11-24）
+
+上一档解决「能不能跑完」，这一档解决「第一次用会不会撞墙」。七条全是对着实测出来的新手坑改的，
+⛔ 不动任何裁决逻辑。
+
+| 以前的坑 | 现在 |
+|---|---|
+| `tasks.example.json` 里 `implement_command`／`build_command`／`test_command` 全是 `null`，照抄第一次就被预检拒 | 换成能直接跑到 `ready_to_commit` 的演示卡，卡里注明「这是演示」 |
+| `aurora.py`／`selftest.py` 裸 `import fcntl`，Windows 上连 `--help` 都跑不出来 | 新增 `scripts/filelock.py`：POSIX 走 `fcntl.flock`，Windows 走 `msvcrt.locking`，零依赖 |
+| `status` 把 `task.json` 原样 dump，几十行字段 | 默认人读摘要（跑到哪／卡在哪／下一步敲什么），`--json` 才吐原始 |
+| 没有 `--json`，退出码只有 0/2/3 | 全局与子命令都认 `--json`；退出码细分见下表 |
+| `task not found` 就四个字 | `AuroraError` 自带 `fix`：打错 id 列出可选 id，没 init 指向 init |
+| 标准改过要人记着补 `--rework` | `--resume` 自己判断，标准变了自动重来；`--rework` 降级为「强制重来」 |
+| `setup.py` 20 个参数平铺，航海隐喻与真名混着 | 分三组（常用／进阶／三个角色），真名做主名、航海名做别名 |
+
+### 退出码
+
+| 码 | 含义 |
+|---|---|
+| `0` | 成功（`ready_to_commit`／`committed`／查询类命令正常返回） |
+| `2` | 通用失败（未细分的错误） |
+| `3` | 需人工签字（`commit` 缺 `--yes` 或非交互终端） |
+| `4` | 预检拒（卡本身不成立，还没花钱） |
+| `5` | 重试用尽（测试红／评审红／目标未达成） |
+| `6` | 越界（改动越过 `allowed_paths`／`protected_paths`） |
+| `7` | 并发冲突（同一张卡已有 run 在跑） |
+| `8` | 状态门拒（当前状态不允许这个动作） |
+| `9` | 验收标准变更（`--resume` 时标准被改过） |
+
+⛔ 没动的：worktree 隔离、白名单与保护路径、`cost_ceiling`、单写者锁语义、`pending` 状态门、
+commit 必须交互终端、无 push／merge／部署入口、指纹对账。实现器非零退出仍判红。
+
 ## 诚实缺口（2026-11-23）
 
 - `goal_check` 只认退出码，写成 `echo 0` 仍能过——本件不防作弊，只把作弊留痕到 `receipt.json` 供人审计。
 - 触发层（cron／git hook）**仍未接**，但前置件已齐：`flock` 单写者、`pending` 状态门、commit 交互终端门。⇒ 现在可以接「只调 `run`/`status`/`dry-run`」的触发器；⛔ 触发器不得持有 `AURORA_MANUAL_COMMIT=1`。
-- ~~`resume` 无条件复用旧 worktree，改了验收标准再 resume 会拿旧代码验新标准~~ → **已修（2026-11-23 晚）**：`resume` 现在比 `acceptance_fingerprint`（acceptance＋goal＋goal_check 的 sha256 前缀），标准变了就拒跑并提示 `--rework`。`--rework` 会丢弃旧 worktree 与分支，按新标准从头实现。
+- ~~`resume` 无条件复用旧 worktree，改了验收标准再 resume 会拿旧代码验新标准~~ → **已修（2026-11-23 晚，2026-11-24 再调）**：`resume` 比 `acceptance_fingerprint`（acceptance＋goal＋goal_check 的 sha256 前缀）。标准变了不再拒跑，而是**自动**丢弃旧 worktree 与分支、按新标准从头实现，并在日志里说明原因；`--rework` 保留为「标准没变但我想强制重来」。
 - `feedback_command` 已实现，但「只读」仍是约定：脚本只能在跑完后查出 side effect 并阻断，⛔ 无法事前阻止反馈命令改文件。
 - **并行只保证「互不写同一个 worktree」，不保证互不干扰**：抢端口、抢本地库、抢账号这些由你声明的 `resource_group` 兜，而声明是人工的——漏标就是事故。
 - `--budget` 是**上限之和预检**，不是真实计量；真实 token 成本本件测不到。`receipt.cost` 仍来自调用方 `--cost`，并行器一律传 0，等于并行时成本闸是关的（只有单卡 `cost_ceiling` 事后再挡）。
