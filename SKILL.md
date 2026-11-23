@@ -11,18 +11,26 @@ metadata:
 
 **一句话定位**：把长任务拆成可中断、可续跑、可核验的执行单元，结果和未完成项都落在任务回执里。
 
-天明渡不是更强的编程模型。它是一个可恢复的执行器：
+天明渡不是更强的编程模型。它是一个可恢复的执行器。
+
+**三句话看懂它**：
+
+1. **一张卡＝一件活。** 你写清楚「做什么、改哪些文件、怎么算做完」，它去干。
+2. **干在临时 worktree 里，不碰你的工作区。** 跑通了停在 `ready_to_commit` 等你签字，⛔ 不自动提交、不 push。
+3. **没跑通就停在 `stuck`，但代码不丢。** `--resume` 接着跑，能跳过的步骤会跳过（不重复付模型钱）。
 
 ```text
 任务卡
   -> 临时 worktree
-  -> 实现与修复
+  -> 实现与修复（L0：最多 max_attempts 轮）
   -> 构建和测试（硬门）
   -> 多方验收票决
   -> 多方代码审查票决
   -> ready_to_commit
   -> 单独的提交授权
 ```
+
+状态怎么一步步走、卡在哪一环会停在 `stuck`，见下面的[状态流转图](#状态流转一张卡怎么走完一夜)。字段怎么填见[任务卡字段速查](#任务卡字段速查)。
 
 **机器入口**：
 
@@ -178,14 +186,63 @@ python3 scripts/aurora.py meter --repo . --task <id> --log ~/.magpie/usage.jsonl
 - 没有 id 字段的日志行默认跳过；确实整份属于这张卡时才用 `--include-untagged`。
 - 日志格式不固定，本件不猜：字段对不上就 `--cost-key usage.total_cost` 之类调，或先 `--dry-run` 看命中几条。
 
-## 状态
+## 状态流转（一张卡怎么走完一夜）
 
-```text
-pending -> planning -> implementing -> testing -> fixing
-         -> reviewing -> ready_to_commit -> committed
-pending/implementing/testing/reviewing/fixing -> stuck
-any state -> cancelled
 ```
+ pending
+    │  init --file <卡集.json>
+    ▼
+ planning ──── 预检不过 ────► stuck
+    │                          reason: preflight_refused
+    │                                  adapter_missing
+    │                                  acceptance_commands_missing
+    ▼
+ ┌─ L0 卡内自迭代（最多 max_attempts 轮）─────────────────────────────┐
+ │                                                                  │
+ │   第 1 轮  implement_command                                      │
+ │   第 2 轮起 fix_command        ← 没配 fix_command 就只有 1 次机会  │
+ │        │                                                         │
+ │        ▼                                                         │
+ │   build ──► test              硬门：任一非零退出 ⇒ 本轮判红        │
+ │        │                                                         │
+ │        │ 都过了才往下（测试就红时评审没意义，先省钱）              │
+ │        ▼                                                         │
+ │   review 票决 ──► goal_check                                     │
+ │        │                                                         │
+ │        ▼                                                         │
+ │   本轮全绿？                                                     │
+ │     │                                                            │
+ │     ├─ 是 ──────────────────────────────► 跳出循环                │
+ │     │                                                            │
+ │     └─ 否 ──► 还有剩余轮次？                                      │
+ │                ├─ 是 ──► 下一轮（回到顶部）                       │
+ │                └─ 否 ──► stuck                                   │
+ │                          reason: attempts_exhausted              │
+ │                          blocking_stage: tests_fail              │
+ │                                          reviews_vote            │
+ │                                          acceptance_vote         │
+ │                                          goal                   │
+ │                                          violations             │
+ └──────────────────────────────────────────────────────────────────┘
+    │
+    ▼
+ ready_to_commit ──► committed
+    ▲                  ▲
+    │                  │ commit --task <id> --yes
+    │                  │ 必须在交互终端；非交互须 AURORA_MANUAL_COMMIT=1
+    │                  │ ⛔ 无 push / merge / 部署入口
+    │
+    └── stuck ──► run --resume（复用 worktree；能跳实现器就跳）
+                  ├─ 验收标准改过 ⇒ 自动按新标准重来
+                  ├─ 加了 --rework ⇒ 强制丢弃旧 worktree
+                  └─ 人给了答复 ⇒ 注入 $AURORA_REPLY
+```
+
+**L1 分歧闸**（旁路诊断，不进裁决）：只在三种**可计算**情况下触发——`flaky_evidence`（同一证据 N 次内翻转）、`review_contradicts_tests`（测试全过但 review 没过）、`goal_contradicts_tests`。触发后串行跑 `panel_commands`（2–3 席），结果落 `evidence/escalation.json`。**评审席有分歧检测权、没有通过权**：它不写 `state`、不进 `ready` 合取，`split` 不额外阻断（卡本来就因评审没过而 stuck），只把诊断留给人。
+
+**停 `stuck` 不等于失败。** 回执里有 `resume_kind`（`fix_card`／`awaiting_budget`／`rework`／`awaiting_panel`／`unknown`）和 `waiting_on`（在等谁做什么），回答「续跑算不算合理」。
+
+`cancelled` 可从任意状态进入。
 
 状态存于任务目录：
 
@@ -205,46 +262,73 @@ any state -> cancelled
 
 ## 任务卡格式
 
+最小可用的一张卡（跑得起来，八条必填全在）：
+
 ```json
 {
   "id": "search-pagination",
   "description": "为 GET /api/search 增加分页。",
-  "acceptance": [
-    "page=2 返回第二页且包含稳定 next_page",
-    "超出最后一页返回空列表"
-  ],
+  "acceptance": ["page=2 返回第二页且包含稳定 next_page"],
   "allowed_paths": ["src/search/", "tests/search/"],
-  "protected_paths": [".env", "secrets/", "package-lock.json"],
-  "goal": "分页上线后，列表页不再一次拉全量，第二次点击拿到第二页。",
-  "goal_check": "python3 scripts/check_goal_pagination.py",
+  "protected_paths": [".env", "secrets/"],
   "implement_command": "python3 scripts/implement-placeholder.py",
   "build_command": "python3 -m compileall src",
   "test_command": "python3 -m unittest discover tests",
-  "review_commands": [],
-  "fix_command": "python3 scripts/fix-placeholder.py",
-  "panel_commands": ["oc vendor-a/reviewer-1", "oc vendor-b/reviewer-2"],
-  "flip_threshold": 2,
-  "max_attempts": 5,
+  "review_commands": ["python3 scripts/review.py"],
+  "max_attempts": 3,
   "timeout_seconds": 1800,
   "cost_ceiling": 10.0
 }
 ```
 
-`approval_policy`（可选）：`legacy_all`（默认，全部评审命令都要过）／`majority`（2–3 席票决）／`none`（**显式豁免**：不需要独立评审，退化为单模型连续尝试；回执记 `review_waived: true`，commit 仍要人工签字）。
+`fix_command`、`goal_check`、`panel_commands`、`approval_policy` 这些是可选的，按需加。全部字段、默认值、容易踩的坑见[任务卡字段速查](#任务卡字段速查)。
 
-`model_group`（可选）只作为环境变量 `$AURORA_MODEL_GROUP` 传给命令，本件不解释它的含义——这是给 magpie 这类网关/路由层的接口位，不是本件的判据。
+### 任务卡字段速查
 
-`implement_command` 和 `test_command` 是由调用方配置的外部执行器，不由 skill 假设成某个模型或供应商。
+**必填**（缺一个 `validate_task` 直接拒）：
 
-**四个新字段（2026-11-23 加，均可选）**：`fix_command`（第 2 轮起接手的修错执行器，没给就只有 1 次机会）、`panel_commands`（分歧闸升级后跑的评审席，**最多 3 席，超了 `validate_task` 直接拒**）、`flip_threshold`（≥1，同一证据翻转多少次算 flaky，默认 2）、`panel_budget`（≥1 秒，评审席整组墙钟预算，超了记 `panel_incomplete`）。它们都是外部命令，本件不解释其语义。
+| 字段 | 作用 |
+|---|---|
+| `id` | 卡名，`run --task <id>` 用它 |
+| `description` | 这件事是什么 |
+| `acceptance` | 验收条目（**必须是列表**，字符串会被拒） |
+| `allowed_paths` | 白名单，改到外面就判 `outside_allowlist` |
+| `protected_paths` | 保护路径，碰了就判 `protected_path` |
+| `max_attempts` | 最多试几轮，L0 循环的上限 |
+| `timeout_seconds` | 单条命令的超时 |
+| `cost_ceiling` | 成本上限 |
 
-未配置外部实现器时，`run`只会做一次真实环境检查并记录 `adapter_missing`，不会输出 PASS。
+**执行命令**（外部执行器，本件只看退出码，不假设是哪个模型或供应商）：
 
-**`goal` / `goal_check`（可选，2026-11-23 加）**：`goal` 只作人可读的终局描述，⛔ 不进裁决；裁决只认 `goal_check` 这条外部命令的退出码，它在 review 之后跑、进 `ready` 合取，退出码与输出摘要写进 `receipt.json`（留证供人审计）。声明了 `goal` 却没给 `goal_check` ⇒ `ignored_no_check`（**2026-11-23 晚放宽**：不再停 `stuck`，只记警告并按「没声明」处理，⛔ 不补判通过）；两字段都没有 ⇒ 旧卡兼容路径，照常只按 build/test/review 判，`dry-run` 会打印提示。
+| 字段 | 作用 |
+|---|---|
+| `implement_command` | 第 1 轮跑。没配 ⇒ 记 `adapter_missing` 后停，⛔ 不会输出 PASS |
+| `fix_command` | 第 2 轮起接手修错。没配 ⇒ 只有 1 次机会 |
+| `build_command` | 硬门，非零退出本轮判红 |
+| `test_command` | 硬门，同上 |
+| `review_commands` | 评审命令列表，各自退出码都要过（`legacy_all` 下） |
+| `goal_check` | 目标验证，review 之后跑，进 `ready` 合取 |
 
-⚠️ `goal_check` 写成 `echo 0` 一样能过——脚本只认退出码。这条改造**不防作弊，只把作弊从「无声」变「可审计」**。要求 `goal_check` 验证用户可见结果（真实接口返回、真实文件产物），⛔ 不验实现内部步骤。
+**可选调参**：
 
-**`feedback_command`（可选，2026-11-23 加）**：在 review 之后单独跑，耗 `timeout_seconds`，产物只落 `evidence/feedback.md`；退出码**不计** `ready`、不驱动任何状态转移。跑完立刻做二次 diff 扫描，worktree 内出现任何新写入即记 `feedback_side_effect` ⇒ 阻断 `ready_to_commit`、反馈标 `adopted: false`。反馈命令本身写成会改代码的脚本＝自伤，不是被允许的用法。
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| `approval_policy` | `legacy_all` | `legacy_all` 全部评审都要过／`majority` 2–3 席票决／`none` **显式豁免**（不需要独立评审，退化为单模型连续尝试；回执记 `review_waived: true`，commit 仍要人工签字） |
+| `goal` | — | 只作人可读的终局描述，⛔ 不进裁决 |
+| `panel_commands` | — | 分歧闸升级后跑的评审席，**最多 3 席，超了直接拒** |
+| `flip_threshold` | `2` | ≥1，同一证据翻转多少次算 flaky |
+| `panel_budget` | — | ≥1 秒，评审席整组墙钟预算，超了记 `panel_incomplete` |
+| `feedback_command` | — | 只收建议，见下 |
+| `total_timeout_seconds` | — | 整卡总时限，跨轮次累计 |
+| `model_group` | — | 只作为 `$AURORA_MODEL_GROUP` 传给命令，本件不解释其含义（给网关/路由层的接口位） |
+| `reviewer_ids` | — | 评审身份声明，配合 `majority` 用 |
+
+**四个容易踩的坑**：
+
+1. **`allowed_paths` 指向的目录必须在仓库里真实存在**。git 不跟踪空目录，worktree 里就不会有它，实现器往里写会直接失败（`step=1`，`blocking=tests_fail`）。新建目录时先种一个文件（哪怕是 `.gitkeep`）再提交。
+2. **`goal` 不给 `goal_check`** ⇒ 记 `ignored_no_check` 警告，按「没声明」处理（2026-11-23 晚放宽：不再停 `stuck`，⛔ 也不补判通过）。两字段都没有 ⇒ 旧卡兼容路径，照常只按 build/test/review 判，`dry-run` 会打印提示。
+3. **`goal_check` 写成 `echo 0` 一样能过**——脚本只认退出码。这条**不防作弊，只把作弊从「无声」变「可审计」**。要求它验用户可见结果（真实接口返回、真实文件产物），⛔ 不验实现内部步骤。
+4. **`feedback_command` 写成会改代码的脚本＝自伤**。它在 review 之后单独跑，耗 `timeout_seconds`，产物只落 `evidence/feedback.md`；退出码**不计** `ready`、不驱动任何状态转移。跑完立刻做二次 diff 扫描，worktree 内出现任何新写入即记 `feedback_side_effect` ⇒ 阻断 `ready_to_commit`、反馈标 `adopted: false`。
 
 ## 三方证据
 
