@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.9.0 — 2026-11-24（借鉴批）
+
+前两批修「撞不撞墙」和「敲得累不累」，这一批修**花钱和看不见**。三条都从同类工具
+（Temporal／Dagster 的阶段续跑、Aider 的 diff、结构化日志）借来，⛔ 不动裁决。
+
+**1. 按阶段续跑：续跑不再重复付实现费。**
+以前 resume 一律 `attempts` 归零 → `attempt=1` → 无条件重跑实现器。哪怕代码早写好了、
+测试也过了、只是评审挂了，续跑还是把模型再烧一遍。半夜评审挂一次，早上 `--resume`
+又付一遍实现费。
+
+现在 `can_skip_implement()` 判四个条件，全满足才跳，⛔ 少一条就老实重跑：
+1. 上一轮实现器成功（`step == 0`）——否则代码可能是半成品。
+2. 上一轮 build 和 test 都过（`build == 0 and test == 0`）——证明这份代码是好的。
+3. 上一轮卡在评审或目标，不是卡在测试——测试红说明代码有问题，得让实现器修。
+4. worktree 指纹与上一轮一致——人可能手工改过文件，改过就不认旧结论。
+
+**只跳实现器，不跳 build/test**：实现器是模型调用，一次几毛到几块；build/test 是
+shell 命令，几秒。所以「重跑 build/test 复核」几乎免费，「重跑实现器」是真花钱。
+跳过的这一轮回执记 `implementation.skipped = true`，⛔ 不悄悄跳；日志明说原因。
+
+配套：stuck 回执补 `fingerprint`（以前只有成功路径写，停卡路径没有，续跑时无从对账）。
+
+**2. `diff` 子命令：commit 前看得见改动。**
+以前得自己 `cd .aurora/worktrees/<id>` 再 `git diff`——而 `commit_task` 里明明已经算过
+`changed_paths` 和 `worktree_fingerprint`，数据都在手上，就是没给入口。
+现在 `diff --task <id>` 给每个文件的增删行数，`--patch` 给完整 diff，`--json` 给机器可读。
+新增文件（untracked）单独列，因为 `git diff` 看不到它们。⛔ 只读，不动 worktree。
+
+**3. 结构化日志：`loop.jsonl` 与 `loop.log` 双写。**
+以前 `log()` 只写「时间戳 中文消息」，「这张卡在 build 上花了多久、重试几轮、每轮卡在哪」
+只能靠 grep 中文。Aurora 的卖点是可核验，日志却是最不可核验的部分。
+
+现在双写：`loop.log` **格式一字未变**（人半夜起来第一眼该看到中文），同时往
+`loop.jsonl` 追加一条 JSON。关键事件带结构化字段：`attempt` 事件有 `elapsed`
+（step/build/test 各阶段秒数）、`ok`、`skipped_implement`；`stop` 事件有 `blocking_stage`；
+`result` 事件有 `state` 和 `fingerprint`。⛔ 21 个老调用点一行都没改——`log()` 的
+`**fields` 是可选参数。
+
+自检 77 → 87 例，新增十条：首轮跑一次实现器并卡在评审、resume 跳过实现器、
+回执记 skipped、worktree 被改过就不跳（反例）、diff 列改动、diff --patch 出真 patch、
+diff 打错 id 给出路、jsonl 每行合法 JSON、attempt 事件带耗时、loop.log 人读格式没被带跑。
+正本与镜像同步。
+
+**没动的**：worktree 隔离、白名单与保护路径、`cost_ceiling`、单写者锁语义、`pending` 状态门、
+commit 必须交互终端、无 push／merge／部署入口、指纹对账。实现器非零退出仍判红。
+
 ## 1.8.8 — 2026-11-24（Mac/Linux 体验批）
 
 上一批修「第一次用会不会撞墙」，这一批修「在 Mac/Linux 上敲起来累不累」。

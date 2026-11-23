@@ -59,6 +59,8 @@ aurora --version                   # 确认装上
 aurora status                      # 有几张卡、各跑到哪了（不给 --task 就列全部）
 aurora status --task <id>          # 一张卡的详情 + 下一步该敲什么
 aurora run --task <id>             # 跑
+aurora diff --task <id>            # commit 前看改了什么（--patch 看完整 diff）
+aurora run --task <id> --resume    # 卡住了续跑（能跳实现器就跳，不重复付钱）
 ```
 
 `status` 默认是人读摘要；要机器可读加 `--json`（写前写后都认）。退出码见「DX 档」那节的表。
@@ -340,6 +342,9 @@ commit 必须交互终端（`AURORA_MANUAL_COMMIT=1`）、无 push／merge／部
 | 每次都要敲 `python3 /长/路径/aurora.py --repo .` | `sh scripts/install-cli.sh` 装全局 `aurora`，之后 `aurora status` |
 | 没有 `--version`，不知道自己装的哪版 | `aurora --version` |
 | `status` 必须给 `--task`，想知道有几张卡得先 `ls` | 不给 `--task` 就列出所有卡的一行摘要 |
+| resume 一律重跑实现器，评审挂了也再烧一遍模型 | 上一轮实现/build/test 都过、只卡评审时跳过实现器；worktree 被改过就不跳 |
+| commit 前想看改动得自己 `cd` 进 worktree 再 `git diff` | `diff --task <id>`，`--patch` 看完整 diff |
+| 日志只有「时间戳 中文」，耗时和重试得人肉算 | `loop.jsonl` 每行一条 JSON，attempt 事件带各阶段耗时；`loop.log` 格式不变 |
 
 ### 退出码
 

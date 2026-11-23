@@ -1028,6 +1028,155 @@ def main():
             direct.returncode == 0 and "Aurora" in direct.stdout
         )
 
+        # ── 借鉴批（2026-11-24）：按阶段续跑 / diff / 结构化日志 ──────────────
+        # 这一批解决「续跑不重复付钱」和「改动看得见」，⛔ 不动裁决。
+
+        # 1) 按阶段续跑：上一轮实现/build/test 都过了、只卡在评审时，resume 不该再跑实现器。
+        #    计数文件放在 worktree 之外，否则会被当成越界改动。
+        trace = repo / "impl-count.txt"
+        skip_repo = repo / "skipstage"
+        skip_repo.mkdir(parents=True, exist_ok=True)
+        _git_init(skip_repo)
+        marker = repo / "review-ok.txt"
+        if marker.exists():
+            marker.unlink()
+        skip_card = {
+            "id": "skipme",
+            "description": "按阶段续跑自检",
+            "acceptance": ["src.txt 存在"],
+            "allowed_paths": ["src.txt"],
+            "protected_paths": [],
+            "implement_command": (
+                f"python3 -c \"from pathlib import Path; "
+                f"Path(r'{trace}').open('a').write('impl\\n'); "
+                f"Path('src.txt').write_text('code')\""
+            ),
+            "fix_command": (
+                f"python3 -c \"from pathlib import Path; "
+                f"Path(r'{trace}').open('a').write('fix\\n'); "
+                f"Path('src.txt').write_text('code')\""
+            ),
+            "build_command": "python3 -c \"from pathlib import Path; Path('src.txt').read_text()\"",
+            "test_command": "python3 -c \"from pathlib import Path; Path('src.txt').read_text()\"",
+            # 评审看标记文件在不在：第一轮不在（挂），第二轮 touch 之后才过。
+            "review_commands": [
+                f"python3 -c \"from pathlib import Path; import sys; "
+                f"sys.exit(0 if Path(r'{marker}').exists() else 1)\""
+            ],
+            "max_attempts": 1,
+            "timeout_seconds": 20,
+            "cost_ceiling": 1.0,
+        }
+        write(skip_repo / "tasks.json", json.dumps({"tasks": [skip_card]}))
+        run(skip_repo, "init", "--file", "tasks.json")
+        first = run(skip_repo, "run", "--task", "skipme")
+        count_after_first = len(trace.read_text().splitlines()) if trace.exists() else 0
+        total += 1; passed += test(
+            "first round runs implementer once and gets stuck on review",
+            first.returncode == 5 and count_after_first == 1
+        )
+
+        # 让评审通过（worktree 一字未动），再 resume。
+        write(marker, "ok\n")
+        second = run(skip_repo, "run", "--task", "skipme", "--resume")
+        count_after_resume = len(trace.read_text().splitlines()) if trace.exists() else 0
+        total += 1; passed += test(
+            "resume skips implementer when only review failed",
+            second.returncode == 0 and count_after_resume == count_after_first
+        )
+
+        # 回执要记下这轮没跑实现器，⛔ 不能悄悄跳。
+        skip_receipt = json.loads((skip_repo / ".aurora" / "tasks" / "skipme"
+                                   / "evidence" / "receipt.json").read_text(encoding="utf-8"))
+        total += 1; passed += test(
+            "skipped implementer is recorded in receipt",
+            (skip_receipt.get("implementation") or {}).get("skipped") is True
+            and skip_receipt.get("state") == "ready_to_commit"
+        )
+
+        # 2) 反例：worktree 被人改过就不许跳，⛔ 不能拿旧结论糊弄。
+        tamper_repo = repo / "tamper"
+        tamper_repo.mkdir(parents=True, exist_ok=True)
+        _git_init(tamper_repo)
+        tamper_trace = repo / "tamper-count.txt"
+        tamper_marker = repo / "tamper-ok.txt"
+        if tamper_marker.exists():
+            tamper_marker.unlink()
+        tamper_card = dict(skip_card, id="tamper",
+                           implement_command=(
+                               f"python3 -c \"from pathlib import Path; "
+                               f"Path(r'{tamper_trace}').open('a').write('impl\\n'); "
+                               f"Path('src.txt').write_text('code')\""
+                           ),
+                           review_commands=[
+                               f"python3 -c \"from pathlib import Path; import sys; "
+                               f"sys.exit(0 if Path(r'{tamper_marker}').exists() else 1)\""
+                           ])
+        write(tamper_repo / "tasks.json", json.dumps({"tasks": [tamper_card]}))
+        run(tamper_repo, "init", "--file", "tasks.json")
+        run(tamper_repo, "run", "--task", "tamper")
+        tamper_before = len(tamper_trace.read_text().splitlines()) if tamper_trace.exists() else 0
+        # 手工改 worktree：模拟人半夜自己动了一行
+        worktree_src = tamper_repo / ".aurora" / "worktrees" / "tamper" / "src.txt"
+        write(worktree_src, "code\nhuman edit\n")
+        write(tamper_marker, "ok\n")
+        run(tamper_repo, "run", "--task", "tamper", "--resume")
+        tamper_after = len(tamper_trace.read_text().splitlines()) if tamper_trace.exists() else 0
+        total += 1; passed += test(
+            "resume reruns implementer when worktree was tampered",
+            tamper_after > tamper_before
+        )
+
+        # 3) diff 子命令：commit 前看得见改动，⛔ 不用自己 cd 进 worktree。
+        diff_out = run(skip_repo, "diff", "--task", "skipme")
+        total += 1; passed += test(
+            "diff shows changed files without entering the worktree",
+            diff_out.returncode == 0 and "src.txt" in diff_out.stdout
+        )
+
+        # diff --patch 要真给 diff 内容（改已有文件时）
+        write(skip_repo / ".aurora" / "worktrees" / "skipme" / "seed.txt", "seed\nextra\n")
+        patch_out = run(skip_repo, "diff", "--task", "skipme", "--patch")
+        total += 1; passed += test(
+            "diff --patch prints the actual patch",
+            patch_out.returncode == 0 and "@@" in patch_out.stdout
+        )
+
+        # diff 打错 id 也要给出路
+        diff_typo = run(skip_repo, "diff", "--task", "nope")
+        total += 1; passed += test(
+            "diff with unknown id lists available ids",
+            diff_typo.returncode != 0 and "fix" in diff_typo.stderr and "skipme" in diff_typo.stderr
+        )
+
+        # 4) 结构化日志：loop.jsonl 每行都是合法 JSON，且带结构化字段。
+        jsonl = skip_repo / ".aurora" / "tasks" / "skipme" / "loop.jsonl"
+        records = []
+        if jsonl.exists():
+            for line in jsonl.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line:
+                    records.append(json.loads(line))
+        total += 1; passed += test(
+            "loop.jsonl is one valid JSON object per line",
+            bool(records) and all(isinstance(item, dict) and "ts" in item and "msg" in item
+                                  for item in records)
+        )
+
+        # attempt 事件要带耗时，否则「这轮花了多久」还是得人肉算时间戳。
+        attempt_events = [item for item in records if item.get("event") == "attempt"]
+        total += 1; passed += test(
+            "attempt events carry structured elapsed timings",
+            bool(attempt_events) and all("elapsed" in item for item in attempt_events)
+        )
+
+        # loop.log 的人读格式不能被 jsonl 带跑：仍是「时间戳 中文消息」。
+        human_log = (skip_repo / ".aurora" / "tasks" / "skipme" / "loop.log").read_text(encoding="utf-8")
+        total += 1; passed += test(
+            "loop.log stays human readable after adding jsonl",
+            "attempt 1/1" in human_log and not human_log.lstrip().startswith("{")
+        )
+
     print(f"SUMMARY {passed}/{total}")
     return 0 if passed == total else 1
 
