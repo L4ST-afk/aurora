@@ -1,0 +1,41 @@
+name: selftest
+
+# aurora 只用 Unix 的 fcntl.flock 做跨进程互斥，Windows 上跑不起来，
+# 矩阵因此只有 Linux 与 macOS（口径见 安装说明.md 的平台限制段）。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selftest-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    name: ${{ matrix.os }} · py${{ matrix.python }}
+    timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: 自检（50 例，含状态机、卡字段、提交闸）
+        run: python3 scripts/selftest.py
+      - name: 命令行面（缺参必须报用法错，不许半写卡片）
+        run: |
+          python3 scripts/aurora.py --help
+          python3 scripts/aurora.py setup --help >/dev/null
+          if python3 scripts/aurora.py status >/dev/null 2>&1; then
+            echo "⛔ status 缺 --task 却退出 0"; exit 1
+          fi
