@@ -57,6 +57,9 @@ def validate_task(task):
     missing = [key for key in required if key not in task]
     if missing:
         raise ValueError("missing task fields: " + ", ".join(missing))
+    for key in ("max_attempts", "timeout_seconds", "cost_ceiling"):
+        if isinstance(task[key], bool) or not isinstance(task[key], (int, float)):
+            raise ValueError(f"{key} must be a number, got {type(task[key]).__name__}")
     if not task["id"] or "/" in task["id"] or "\\" in task["id"]:
         raise ValueError("invalid task id")
     if not isinstance(task["acceptance"], list) or not task["acceptance"]:
@@ -116,6 +119,9 @@ def load_tasks(repo, source=None):
 
 
 def task_dir(repo, task_id):
+    # CLI 传进来的 id 也过同一道校验：status／clean 曾把 --task 直接拼进路径（2026-11-23 补）
+    if not isinstance(task_id, str) or not task_id or "/" in task_id or "\\" in task_id or ".." in task_id:
+        raise ValueError(f"invalid task id: {task_id!r}")
     return repo / DEFAULT_STORE / "tasks" / task_id
 
 
@@ -276,6 +282,29 @@ def ledger_append(directory, entry):
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def _decode_timeout_output(exc):
+    """`text=True` 下 `TimeoutExpired.stdout` 仍是 bytes（CPython 行为）——
+    直接塞进 receipt 会让 `json.dumps` 抛 TypeError，整条航次收不了尾（2026-11-23 补）。"""
+    captured = exc.stdout or ""
+    if isinstance(captured, bytes):
+        captured = captured.decode("utf-8", "replace")
+    return captured[-8000:]
+
+
+def ignored_paths(repo):
+    """被 `.gitignore` 忽略的未跟踪文件（2026-11-23 补）。
+
+    `changed_paths` 走 `ls-files --others --exclude-standard`，看不见这些文件；
+    于是命令在被忽略的路径外写文件，路径闸也不会报。这里只取名字供提交闸复核。
+    """
+    result = run_git(repo, "status", "--porcelain", "--ignored")
+    names = []
+    for line in result.stdout.splitlines():
+        if line.startswith("!! "):
+            names.append(line[3:].strip())
+    return sorted(names)
+
+
 def worktree_fingerprint(path):
     """被测内容指纹（丙批）：worktree 相对 HEAD 的改动＋未跟踪文件内容。
 
@@ -354,7 +383,7 @@ def run_command(command, cwd, timeout, env=None):
             "ok": False,
             "exit": None,
             "timeout": True,
-            "output": (exc.stdout or "")[-8000:],
+            "output": _decode_timeout_output(exc),
             "elapsed_seconds": round(time.time() - started, 3),
         }
 
@@ -708,6 +737,14 @@ def commit_task(repo, task_id):
     changes = changed_paths(worktree)
     if not changes:
         raise RuntimeError("no changes to commit")
+    # 验收指纹对账：ready_to_commit 之后再动 worktree，提交的就不是验收过的东西（2026-11-23 补）
+    reviewed = (record.get("evidence") or {}).get("fingerprint")
+    if reviewed and worktree_fingerprint(worktree) != reviewed:
+        raise RuntimeError("content_changed_after_review: worktree 内容与验收时的指纹不一致；"
+                           "先 run --resume 重验，别直接 commit")
+    for path in ignored_paths(worktree):
+        if not any(is_within(path, root) for root in record["allowed_paths"]):
+            raise RuntimeError(f"ignored_path_outside_allowlist: {path}")
     for path in changes:
         if not any(is_within(path, record["allowed_paths"]) for path_root in record["allowed_paths"]):
             raise RuntimeError("outside allowlist")
@@ -744,7 +781,10 @@ def clean_task(repo, task_id):
     if branch and record.get("state") != "committed":
         lock = repo_lock(repo)
         try:
-            run_git(repo, "branch", "-D", branch)
+            deleted = run_git(repo, "branch", "-D", branch)
+            if deleted.returncode != 0:
+                # 删不掉就别报成功：以前这里不看返回码，屏幕照样打 worktree cleaned（2026-11-23 补）
+                raise RuntimeError(f"branch_delete_failed: {branch}: {deleted.stderr.strip()}")
         finally:
             release_lock(lock)
     if record.get("state") == "committed":

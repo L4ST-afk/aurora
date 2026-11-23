@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.8.4 — 2026-11-23
+
+外部代码审查（GitHub Copilot CLI 只读模式，0 高／6 中／2 低），逐条抽验后修 5 条、改 2 处文档口径：
+
+- **提交闸补指纹对账**：`commit_task` 以前只重查路径，`ready_to_commit` 之后 worktree 再被改，照样提交没验收过的内容。现在与 `receipt.fingerprint` 比对，不等即拒（`content_changed_after_review`），要求先 `run --resume` 重验。1.7.0 装了指纹却只在记录侧用，等于装了锁没上闩。
+- **`--task` 走 id 校验**：`task_dir()` 拒空值、`/`、`\\`、`..`。此前 `status`／`clean` 直接把参数拼进路径，可读到存储目录外的 `task.json`，再照它删 worktree 与分支。
+- **被忽略路径进复核**：`changed_paths` 走 `ls-files --exclude-standard`，看不见 `.gitignore` 的未跟踪文件；新增 `ignored_paths()`，提交前把落在白名单外的被忽略文件拦住（`ignored_path_outside_allowlist`），只拦不提交。
+- **超时输出解码**：`text=True` 下 `TimeoutExpired.stdout` 仍是 `bytes`（已在本机复现），直接进 receipt 会让 `json.dumps` 抛 TypeError，航次收不了尾。改为统一解码后截取。
+- **数值字段类型校验**：`max_attempts`／`timeout_seconds`／`cost_ceiling` 给成字符串时原本在比较处抛 TypeError、主入口吐 traceback。现在在校验段直接点名。
+- **`clean` 的 `branch -D` 看返回码**：删不掉不再打印 `worktree cleaned`。
+- 文档口径：`resource_group` 的串行**只在同一个并行器进程内**成立（两个并行器同开各持一把锁）；安装说明补平台限制（`fcntl` 使 Windows 直接失败）。
+- 自检 48 → 50 例（路径穿越被拒、改动发生在验收后 commit 被拒）。
+
 ## 1.8.2 — 2026-11-23
 
 首读盲判（`blindread.js` ⭢ 两席外部模型无上下文作答，不同家族）：

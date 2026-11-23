@@ -177,7 +177,7 @@ def first_run_doc(repo, cards, jobs):
         "",
         "## 装不进来看这三样",
         "",
-        "1. `python3 scripts/selftest.py` —— 离线 48 例，不联网、不改你的仓库。",
+        "1. `python3 scripts/selftest.py` —— 离线 50 例，不联网、不改你的仓库。",
         "2. `python3 scripts/aurora.py --repo <repo> dry-run` —— 只读，列出卡与状态。",
         "3. `.aurora/tasks/<id>/loop.log` —— 每次航次一行，卡住时从这里看最后一句。",
         "",
@@ -480,7 +480,7 @@ def main():
     else:
         print("  已建目录与说明，没写卡；把自己写的 tasks.json 放进 .aurora/ 后跑 dry-run")
     print("\n  装不进来看这三样：")
-    print("    1) python3 scripts/selftest.py            离线 43 例")
+    print("    1) python3 scripts/selftest.py            离线 50 例")
     print("    2) .aurora/FIRST_RUN.md                   卡字段与命令清单")
     print("    3) .aurora/tasks/<id>/loop.log             卡住时看最后一行")
     print()

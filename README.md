@@ -79,7 +79,7 @@ python3 scripts/aurora.py --help
 - 串行席的「盲」靠环境隔离：本件不把前席 verdict 传给后席，但卡上命令自己读文件仍可能被带偏。
 - 指纹只覆盖 ≤512 KB 的未跟踪文件正文，超大文件只记文件名。
 - `run --resume` 无条件复用旧 worktree，不检查半成品是否与新 `acceptance` 相符——改了验收标准再 resume，会拿旧代码验新标准。
-- 并行器的 `--budget` 只是上限之和预检，不做真实 token 计量；要记账用 `aurora.py meter --log <网关用量日志>`（只回填 `cost_observed`，不参与裁决）；`resource_group` 漏标不由本件发现。
+- 并行器的 `--budget` 只是上限之和预检，不做真实 token 计量；要记账用 `aurora.py meter --log <网关用量日志>`（只回填 `cost_observed`，不参与裁决）；`resource_group` 漏标不由本件发现，且它的串行只在同一个并行器进程内成立。
 
 
 ## 许可
