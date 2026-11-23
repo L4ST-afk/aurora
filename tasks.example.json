@@ -1,0 +1,25 @@
+{
+  "tasks": [
+    {
+      "id": "example-task",
+      "name": "Example controlled task",
+      "description": "示例任务：实现一个可运行的真实改动。",
+      "acceptance": [
+        "第二页返回与第一页不同的数据，且带稳定 next_page",
+        "超出最后一页返回空列表",
+        "构建、测试、审查命令退出码均为 0"
+      ],
+      "allowed_paths": ["src/", "tests/"],
+      "protected_paths": [".env", "secrets/", "package-lock.json"],
+      "goal": "分页对使用者可见：翻到第二页拿到新数据，翻过末页得到空列表。",
+      "goal_check": "python3 -c \"import pathlib,sys; sys.exit(0 if pathlib.Path('src').exists() else 1)\"",
+      "implement_command": null,
+      "build_command": null,
+      "test_command": null,
+      "review_commands": [],
+      "max_attempts": 3,
+      "timeout_seconds": 1800,
+      "cost_ceiling": 10.0
+    }
+  ]
+}
