@@ -57,7 +57,7 @@ def worker(repo, task, group_locks, results):
         lock.acquire()
     try:
         proc = subprocess.Popen(
-            [sys.executable, str(AURORA), "--repo", str(repo), "run", "--task", task["id"], "--cost", "0"],
+            [sys.executable, str(AURORA), "--repo", str(repo), "run", "--task", task["id"]],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

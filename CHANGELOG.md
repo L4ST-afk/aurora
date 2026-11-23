@@ -1,9 +1,41 @@
 # Changelog
 
-## 未发版 · CI（2026-11-23）
+## 1.8.6 — 2026-11-23（晚）
 
-- **新**：`.github/workflows/selftest.yml` —— 此前本仓没有任何 CI，50 例自检只在本机手动跑。现在 Linux 与 macOS 各配 Python 3.11／3.12 跑 `scripts/selftest.py`（Windows 不在矩阵内：`fcntl.flock` 是 Unix 专有，口径见 `安装说明.md` 的平台限制段），另跑一条命令行面算术：`--help` 必须退出 0，`status` 缺 `--task` 必须退出非 0（不许半写卡片）。
-- **加**：工作流级 `permissions: contents: read`、`concurrency` 取消同分支旧跑、单作业 15 分钟时限、第三方 action pin 到 commit SHA。
+放宽判断体验：让「挂机过夜跑个小活」真能跑完，而不可逆边界一点不动。
+
+**根因**：`escalation` 从未进 `ready` 合取，所以「`split` 让夜间报废」是文档口径错误。真正的夜间杀手是
+**评审与 `goal_check` 只在尝试循环之外跑一次**——build/test 一过就跳出循环，评审挂一次直接 `stuck`，
+`max_attempts` 一次都没用上。等于「稍有不顺就报废」，正是「重装装甲车买菜」的体感来源。
+
+- **评审与目标进循环**：每轮跑完 build＋test，过了才跑评审与 `goal_check`（测试就红时评审没意义，先省钱），
+  再判这轮是否全绿；不全绿且还有次数就进下一轮跑 `fix_command`。`attempts[]` 每轮多记 `review`／`goal`。
+  ⛔ 没松：`step` 非零退出仍判这轮红，实现器挂了不算过。
+- **停卡也出诊断**：分歧闸抽成 `evaluate_escalation`，`attempts_exhausted` 那条早退路径也会跑一次，
+  `evidence/escalation.json` 一定落盘；回执新增 `blocking_stage`（`tests_fail`／`reviews_vote`／
+  `acceptance_vote`／`goal`／`violations`），人一眼看出是卡在哪一环。
+- **`goal` 缺 `goal_check` 不再拒整卡**：从预检阻断降为警告，按 `ignored_no_check` 处理（goal 本来就不进裁决）。
+  ⛔ 不补判通过。
+- **`approval_policy: "none"`**：显式豁免独立评审，退化为单模型连续尝试。回执记 `review_waived: true`；
+  卡上若仍写了 `review_commands` 记 `reviews_ignored` 警告且不执行。commit 仍要人工签字。
+- **resume 补验收标准对账**（补 1.8.5 遗留缺口）：新增 `acceptance_fingerprint`（acceptance＋goal＋goal_check
+  的 sha256 前缀），落 `receipt.acceptance_fingerprint`。`run --resume` 发现标准被改过就拒跑并提示；
+  新增 `--rework` 明确丢弃旧 worktree 与分支、按新标准从头实现。这一条是**收紧**，不是放宽。
+- 自检 60 → 64 例（评审挂掉能在卡内自愈／`approval_policy=none` 记豁免／resume 遇验收变更拒跑／`--rework` 重来）。
+- 文档：SKILL.md 新增「放宽档」对照表，并修正「`split` 夜间报废」这条错误口径。
+
+## 1.8.5 — 2026-11-23
+
+外部素材（一次公开视频，Always-On AI Agent 的系统设计）落地两条判据，顺带修掉自检里的几个真 bug：
+
+- **拒绝要给修法**：`preflight_refusals` 的每条阻断项都带 `fix` 字段（该补哪个字段、怎么补），`receipt.refusals[]` 与 `result.md` 逐条打印 `- fix：…`。「不合格」不再是终点，拒绝本身就是一张待办。
+  另修：`save_task` 落 evidence 时，enrich 判定要求 `payload.state == "stuck"`，而 evidence 摘要自身不带 state，于是 `resume_kind`／`waiting_on` 从来没落进 `task.json`。现在由调用方把这张卡的状态传进去。
+- **停因分级＋人的答复有位置**：新增 `STUCK_META`（`fix_card`／`awaiting_budget`／`rework`／`awaiting_panel`／`unknown`）与 `waiting_on` 一句话。新增 `reply` 子命令：答复落 `.aurora/tasks/<id>/reply.json`（`from`／`text`／`at`），⛔ 不写 `tasks.json`；`run --resume` 读到即注入 `$AURORA_REPLY`，`loop.log` 记明「等到了谁／裸续跑」。停在「等外部」和「做不下去」从此可分辨，续跑也不必拿同一份旧卡再跑一遍。
+- **评审席预算没生效**：`panel_budget` 里 `started = time.time()` 与 `elapsed = time.monotonic() - started` 相减，得出一个巨大的负剩余时间，预算永远用不完。改为一律 `time.monotonic()`。
+- **计量器越界改裁决字段**：`aurora_meter.py` 原先连 `receipt.cost_source` 一起改写成 `gateway-log`。那个字段说的是「裁决用成本从哪来」，观测来源改放 `meter.json.cost_source`，回执侧只加 `cost_observed`。
+- **自检修三处假失败**：投票命令把 JSON 的双引号塞进 shell 双引号里，命令行在第一个 `"` 处被截断、票全变 unknown（改成只含单引号的 `json.dumps({...})`）；超时用例未 quote `sys.executable`，应用到带空格的 python 路径时整条命令变 exit 127；setup 的 `--implement` 与 `--sailor, --implement` 重复注册（`argparse` 直接抛错，整段用例链断掉）。
+- 文档口径：草卡名统一为 `.aurora/first-sail.json`（SKILL.md 与 `setup.py` 的 help 曾写 `first-run.json`，与 README／安装说明／实际落盘不一致）。
+- 自检 50 → 60 例（预检 fix／attempts 耗尽分级／答复落盘与注入／resume 记录答复来源）。
 
 ## 1.8.4 — 2026-11-23
 

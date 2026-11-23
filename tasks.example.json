@@ -16,9 +16,15 @@
       "implement_command": null,
       "build_command": null,
       "test_command": null,
-      "review_commands": [],
+      "approval_policy": "majority",
+      "reviewer_ids": ["reviewer-a", "reviewer-b"],
+      "review_commands": [
+        "python3 -c \"import json; print(json.dumps({'reviewer_id':'reviewer-a','verdict':'pass'}))\"",
+        "python3 -c \"import json; print(json.dumps({'reviewer_id':'reviewer-b','verdict':'pass'}))\""
+      ],
       "max_attempts": 3,
       "timeout_seconds": 1800,
+      "total_timeout_seconds": 14400,
       "cost_ceiling": 10.0
     }
   ]
