@@ -1,6 +1,6 @@
 # Tianmingdu Aurora
 
-A long-running engineering loop that stops for you. Constraints come from the acceptance commands you write on the card and a human commit gate, not from model self-restraint: isolated worktrees, explicit acceptance criteria, verification by command rather than by claim, bounded retries, auditable receipts.
+A long-running engineering loop that stops for you. Constraints come from the acceptance commands you write on the card and a human commit gate, not from model self-restraint: commands run in a temporary worktree by convention, explicit acceptance criteria, verification by command rather than by claim, bounded retries, auditable receipts.
 
 ## Quick start
 
@@ -55,7 +55,7 @@ Every command receives `AURORA_TASK_ID`, `AURORA_STAGE` (`implement`/`build`/`te
 
 Optional `goal` / `goal_check` add a business-outcome gate: the check runs after review and its exit code joins the `ready` conjunction. Optional `feedback_command` only writes `evidence/feedback.md`; its exit code never gates, and any worktree side effect blocks the task.
 
-The loop never commits implicitly, merges, pushes, or executes outside the task worktree. Non-interactive commit calls are refused unless `AURORA_MANUAL_COMMIT=1` is set by a human.
+The loop never commits implicitly, merges, or pushes; external commands are always launched inside the task worktree: the worktree whitelist is a **convention-level constraint, not an OS-level sandbox** — it fixes the starting working directory and cannot keep a command from reaching files outside the worktree. Non-interactive commit calls are refused unless `AURORA_MANUAL_COMMIT=1` is set by a human.
 
 ## Self-test
 
@@ -66,7 +66,7 @@ python3 scripts/selftest.py   # expect 48/48
 - Panel agreement is "seats disagree or any says split ⇒ split", not a real vote; a `split` always returns to a human (unattended overnight, that card is dead for the round). Depth-1 two-way forking (L2) is not implemented.
 - `flaky_evidence` only compares pass/fail flip indices of the same command; it cannot separate genuinely flaky tests from external randomness. A false escalation costs one extra panel run, never a false pass.
 - Evidence caching is not implemented: ledger `source` is always `live`; `cached` is a reserved field.
-- Panels are blind by environment isolation only: a card command that reads files itself can still be anchored.
+- Panels are blind only because this skill never passes an earlier seat's verdict to a later one: a card command that reads files itself can still be anchored.
 - The fingerprint covers untracked files only up to 512 KB; larger blobs contribute their name alone.
 - `run --resume` always reuses the old worktree and does not check whether the half-done code matches a changed `acceptance`.
 - Parallel `--budget` is a sum-of-ceilings precheck, not real token metering. For accounting use `aurora.py meter --log <gateway usage log>`: it only backfills `receipt.cost_observed` and never touches `state`, `ready` or `cost`.

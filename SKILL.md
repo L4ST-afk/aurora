@@ -174,7 +174,7 @@ python3 scripts/aurora_parallel.py --repo . --jobs 2 --budget 3.0
 
 ## 计量（opt-in）
 
-并行/长跑时 `cost` 一律传 0，成本闸等于开着的——这是已知缺口。想让「花了多少」有据可查，就跑计量器：
+~~并行/长跑时 `cost` 一律传 0，成本闸等于开着的~~ → **口径修正（2026-11-24）**：成本闸现在是**逐轮判**的——每轮开始前查账本累计花费，超了这轮就不启动（`blocked_reason=cost_ceiling`）。并行器不再传 `--cost 0`（那等于把未知写成 0），改为按卡自身上限挡；卡没写正数上限直接拒启。累计花费记在 `.aurora/tasks/<id>/ledger.json`，跨进程有效。想让「花了多少」有据可查，跑计量器：
 
 ```bash
 python3 scripts/aurora.py meter --repo . --task <id> --log ~/.magpie/usage.jsonl
@@ -321,14 +321,18 @@ python3 scripts/aurora.py meter --repo . --task <id> --log ~/.magpie/usage.jsonl
 | `feedback_command` | — | 只收建议，见下 |
 | `total_timeout_seconds` | — | 整卡总时限，跨轮次累计 |
 | `model_group` | — | 只作为 `$AURORA_MODEL_GROUP` 传给命令，本件不解释其含义（给网关/路由层的接口位） |
-| `reviewer_ids` | — | 评审身份声明，配合 `majority` 用 |
+| `reviewer_ids` | — | 评审身份声明，与 `review_commands` 一一对应，配合 `majority` 用 |
+| `reviewer_models` | — | 每席的 `{provider, model}` 二元组，与 `reviewer_ids` 一一对应。与 `sailor_model` 完全相同的那票**作废**（同源自评不算独立评审） |
+| `sailor_model` | — | 实现器的 `{provider, model}`。缺它或 `reviewer_models` ⇒ 身份校验跳过，回执记 `identity_check: skipped_no_model_declared` |
+| `require_model_selfreport` | `false` | 置 `true` 时要求评审产物首行写 `MODEL=<provider/model>`，不符或缺失该票作废。⚠️ **自报是弱证据**（模型自己写的，可以撒谎），只拦「换模型」事故，⛔ 不是强身份证明 |
 
 **四个容易踩的坑**：
 
 1. **`allowed_paths` 指向的目录必须在仓库里真实存在**。git 不跟踪空目录，worktree 里就不会有它，实现器往里写会直接失败（`step=1`，`blocking=tests_fail`）。新建目录时先种一个文件（哪怕是 `.gitkeep`）再提交。
 2. **`goal` 不给 `goal_check`** ⇒ 记 `ignored_no_check` 警告，按「没声明」处理（2026-11-23 晚放宽：不再停 `stuck`，⛔ 也不补判通过）。两字段都没有 ⇒ 旧卡兼容路径，照常只按 build/test/review 判，`dry-run` 会打印提示。
 3. **`goal_check` 写成 `echo 0` 一样能过**——脚本只认退出码。这条**不防作弊，只把作弊从「无声」变「可审计」**。要求它验用户可见结果（真实接口返回、真实文件产物），⛔ 不验实现内部步骤。
-4. **`feedback_command` 写成会改代码的脚本＝自伤**。它在 review 之后单独跑，耗 `timeout_seconds`，产物只落 `evidence/feedback.md`；退出码**不计** `ready`、不驱动任何状态转移。跑完立刻做二次 diff 扫描，worktree 内出现任何新写入即记 `feedback_side_effect` ⇒ 阻断 `ready_to_commit`、反馈标 `adopted: false`。
+4. **`clean` 遇到脏 worktree 不会删**（2026-11-24 加）。worktree 里有未提交改动时，`clean` 打印文件清单、退出码 **10**、worktree 与分支原样保留。`--force` 单独不够——必须在交互终端里输入 `yes` 才回收；非交互（stdin 不是 tty）一律不动盘。想保住改动就先 `git -C <worktree> stash` 或 commit。这条防的是「早上 clean 一下，昨天的半成品没了」。
+5. **`feedback_command` 写成会改代码的脚本＝自伤**。它在 review 之后单独跑，耗 `timeout_seconds`，产物只落 `evidence/feedback.md`；退出码**不计** `ready`、不驱动任何状态转移。跑完立刻做二次 diff 扫描，worktree 内出现任何新写入即记 `feedback_side_effect` ⇒ 阻断 `ready_to_commit`、反馈标 `adopted: false`。
 
 ## 三方证据
 
@@ -372,6 +376,14 @@ python3 scripts/aurora.py meter --repo . --task <id> --log ~/.magpie/usage.jsonl
 
 不可逆工作不能交给默认无人值守路径。只有人实际把选择落成参数时才允许提交。
 
+## 立意边界
+
+天明渡Aurora 是**受控工程任务的可恢复长程执行工位**，不是自主编码代理。执行可无人值守，放行须有可审计的多方判据：默认不合并、默认不推送、不自行扩大权限或预算；预算、尝试数、票数三项任一越线即停在原地等人，而不是自行降级绕过。
+
+## 能力边界
+
+worktree 白名单是**约定层约束**，不是 OS 级沙箱。它只限定命令的起始工作目录，不能阻止被执行的命令访问、修改或删除 worktree 之外的文件。本 skill 不宣称具备文件系统隔离能力；需要隔离请使用 VM / 容器 / 系统级沙箱。
+
 ## 门面与命名
 
 - 机器名：`aurora-crossing`
@@ -389,7 +401,7 @@ python3 scripts/selftest.py
 python3 scripts/aurora.py --help
 ```
 
-离线自检必须覆盖：worktree 隔离、白名单、保护路径、成本上限、超时、禁止隐式 commit、未验证测试不得通过、清理可逆性、`goal_check` 通过／失败／缺失三种走向、状态门与单写者锁、反馈副作用阻断、**并行（异卡同跑／真并发重叠／同卡互斥／预算预检）**、**首次接入（干跑不落盘／落地写卡／重跑不覆盖用户卡）**、**单入口透传与计量**、**L0 自愈／attempts 耗尽／resume 复用 worktree／评审席检出 split 但不放行／无 panel 记 no_panel**、**前置预检（goal 缺 check／review 为空提前拒）**、**串行席（两席一致即停／单席记 incomplete／预算切席）**、**账本与指纹**、**首航问话（角色映射／缺船长拒／草卡不污染 tasks.json／草卡缺口点名／非交互不许产半张卡）**、**停因分级（预检 fix 字段／attempts 耗尽归 rework／答复落盘并在 resume 注入 `$AURORA_REPLY`／日志记答复来源）**、**放宽（评审挂掉能在卡内自愈／`approval_policy=none` 记豁免／resume 遇验收标准变更拒跑／`--rework` 丢弃旧 worktree 重来）**（现为 64 例，`SUMMARY 64/64`）。
+离线自检必须覆盖：worktree 约束、白名单、保护路径、成本上限、超时、禁止隐式 commit、未验证测试不得通过、清理可逆性、`goal_check` 通过／失败／缺失三种走向、状态门与单写者锁、反馈副作用阻断、**并行（异卡同跑／真并发重叠／同卡互斥／预算预检）**、**首次接入（干跑不落盘／落地写卡／重跑不覆盖用户卡）**、**单入口透传与计量**、**L0 自愈／attempts 耗尽／resume 复用 worktree／评审席检出 split 但不放行／无 panel 记 no_panel**、**前置预检（goal 缺 check／review 为空提前拒）**、**串行席（两席一致即停／单席记 incomplete／预算切席）**、**账本与指纹**、**首航问话（角色映射／缺船长拒／草卡不污染 tasks.json／草卡缺口点名／非交互不许产半张卡）**、**停因分级（预检 fix 字段／attempts 耗尽归 rework／答复落盘并在 resume 注入 `$AURORA_REPLY`／日志记答复来源）**、**放宽（评审挂掉能在卡内自愈／`approval_policy=none` 记豁免／resume 遇验收标准变更拒跑／`--rework` 丢弃旧 worktree 重来）**（用例数见 `python3 scripts/selftest.py` 的 `SUMMARY` 输出）。
 
 > 自检里的外部命令一律 `shlex.quote(sys.executable)`：应用包内的 python 路径带空格，不 quote 会被 `/bin/sh` 截在第一个空格上，整条用例变成 exit 127 的假失败（本次踩过）。
 
@@ -406,7 +418,7 @@ python3 scripts/aurora.py --help
 | 改了验收标准再 `resume` 会拿旧代码验新标准 | 比 `acceptance_fingerprint`，变了就拒跑；`--rework` 明确重来 | 更紧了 |
 | 评审挂掉直接 `attempts_exhausted` 返回，无诊断 | 停卡前也跑分歧闸，`escalation.json` 一定落盘 | 只加诊断 |
 
-⛔ 没动的：worktree 隔离、白名单与保护路径、`cost_ceiling`、`timeout_seconds`、单写者 `flock`、`pending` 状态门、
+⛔ 没动的：worktree 约束、白名单与保护路径、`cost_ceiling`、`timeout_seconds`、单写者 `flock`、`pending` 状态门、
 commit 必须交互终端（`AURORA_MANUAL_COMMIT=1`）、无 push／merge／部署入口、指纹对账。
 
 ## DX 档（2026-11-24）
@@ -444,7 +456,7 @@ commit 必须交互终端（`AURORA_MANUAL_COMMIT=1`）、无 push／merge／部
 | `8` | 状态门拒（当前状态不允许这个动作） |
 | `9` | 验收标准变更（`--resume` 时标准被改过） |
 
-⛔ 没动的：worktree 隔离、白名单与保护路径、`cost_ceiling`、单写者锁语义、`pending` 状态门、
+⛔ 没动的：worktree 约束、白名单与保护路径、`cost_ceiling`、单写者锁语义、`pending` 状态门、
 commit 必须交互终端、无 push／merge／部署入口、指纹对账。实现器非零退出仍判红。
 
 ## 诚实缺口（2026-11-23）
@@ -454,11 +466,11 @@ commit 必须交互终端、无 push／merge／部署入口、指纹对账。实
 - ~~`resume` 无条件复用旧 worktree，改了验收标准再 resume 会拿旧代码验新标准~~ → **已修（2026-11-23 晚，2026-11-24 再调）**：`resume` 比 `acceptance_fingerprint`（acceptance＋goal＋goal_check 的 sha256 前缀）。标准变了不再拒跑，而是**自动**丢弃旧 worktree 与分支、按新标准从头实现，并在日志里说明原因；`--rework` 保留为「标准没变但我想强制重来」。
 - `feedback_command` 已实现，但「只读」仍是约定：脚本只能在跑完后查出 side effect 并阻断，⛔ 无法事前阻止反馈命令改文件。
 - **并行只保证「互不写同一个 worktree」，不保证互不干扰**：抢端口、抢本地库、抢账号这些由你声明的 `resource_group` 兜，而声明是人工的——漏标就是事故。
-- `--budget` 是**上限之和预检**，不是真实计量；真实 token 成本本件测不到。`receipt.cost` 仍来自调用方 `--cost`，并行器一律传 0，等于并行时成本闸是关的（只有单卡 `cost_ceiling` 事后再挡）。
+- `--budget` 仍是**上限之和预检**，不是真实计量；真实 token 成本本件测不到，只能读实现器自报的花费行。**但闸已不是开着的**（2026-11-24 修）：`cost_ceiling` 逐轮判、累计花费跨进程记在 `ledger.json`；并行器按卡自身上限挡，卡无上限拒启。残留缺口是「自报可以撒谎」——所以它是预算闸，不是审计。
 - **L1 的 `flaky_evidence` 判据仍然粗**：只比同一命令在 N 次内的 pass/fail 翻转索引，分不清「真不稳定」和「依赖外部随机资源（端口／时间／网络）」。误升级的代价是多跑一次评审席（≤3 席），不是误放行——所以宁可误升级。
 - **评审席只检测、不裁决**，这是刻意设计。~~`split` 一律回到人手上，夜间无人值守时等于这张卡当轮报废~~ → **口径修正（2026-11-23 晚）**：`escalation` 从未进 `ready` 合取，`split` 不额外阻断；真正让夜间报废的是「评审只在循环外跑一次」，已随规则 17 修掉（评审与目标现在每轮都跑，能靠 `fix_command` 自愈）。L2（深度 1、每卡 ≤2 路并行分叉、最后给人选）仍未实现。
 - **缓存（T1）仍未实现**：账本里 `source` 恒为 `live`，`cached` 只是预留字段。三席外部评审一致判「缓存键不完整＝旧 PASS 冒充新 PASS」，故本轮只把账本与指纹（它的前置件）做上。
-- **串行席的「盲」是环境隔离，不是代码强制**：本件只做到不把前席 verdict 拼进后席的 env／文件；若卡上命令自己读 `escalation.json` 或前席写下的文件，仍会被带偏。`escalation.json` 在 panel 之后才落盘，算一道兜底。
+- **串行席的「盲」是信息流通的约定，不是代码强制**：本件只做到不把前席 verdict 拼进后席的 env／文件；若卡上命令自己读 `escalation.json` 或前席写下的文件，仍会被带偏。`escalation.json` 在 panel 之后才落盘，算一道兜底。
 - **指纹的覆盖边界**：未跟踪文件只读 ≤512 KB 的正文，超过的文件只记文件名——大二进制或超大生成物不会进指纹，同一 HEAD 下换掉它们不会被发现。
 - `judgment_cases` 不设顶层字段；`expected` 若进版本库，worktree 从 HEAD 检出时实现器读得到（答案键污染）。
 

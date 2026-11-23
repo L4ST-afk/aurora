@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
-VERSION = "1.9.1"
+VERSION = "1.10.0"
 
 # 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,6 +43,7 @@ EXIT_VIOLATIONS = 6
 EXIT_LOCKED = 7
 EXIT_STATE_GATE = 8
 EXIT_ACCEPTANCE_CHANGED = 9
+EXIT_CLEAN_DIRTY = 10  # clean 遇到脏 worktree，原样保留（D3）
 
 # 停因 → 退出码。⛔ 未列出的停因落 EXIT_FAIL，不猜。
 REASON_EXIT = {
@@ -170,6 +172,30 @@ def validate_task(task):
         if (any(not isinstance(item, str) or not item.strip() for item in commands)
                 or len(set(commands)) != len(commands)):
             raise ValueError("majority review commands must be non-empty and unique")
+        # D5 可选身份层（2026-11-24 加，向后兼容：旧卡无这三字段照常加载）：
+        # reviewer_models 与 reviewer_ids 一一对应；sailor_model 是实现器的 (provider, model)。
+        # 校验只管字段形状——「是否同源」是运行时机械判（见 run_review_votes），⛔ 不在这里预判。
+        reviewer_models = task.get("reviewer_models")
+        if reviewer_models is not None:
+            if not isinstance(reviewer_models, list) or len(reviewer_models) != len(reviewer_ids):
+                raise ValueError("reviewer_models must correspond to reviewer_ids one-to-one")
+            for item in reviewer_models:
+                if (not isinstance(item, dict)
+                        or not str(item.get("provider") or "").strip()
+                        or not str(item.get("model") or "").strip()):
+                    raise ValueError("reviewer_models entries must be dicts with non-empty provider and model")
+        sailor_model = task.get("sailor_model")
+        if sailor_model is not None:
+            if (not isinstance(sailor_model, dict)
+                    or not str(sailor_model.get("provider") or "").strip()
+                    or not str(sailor_model.get("model") or "").strip()):
+                raise ValueError("sailor_model must be a dict with non-empty provider and model")
+        if task.get("require_model_selfreport") and (
+                not isinstance(reviewer_models, list) or len(reviewer_models) != len(reviewer_ids)):
+            raise ValueError("require_model_selfreport 需要 reviewer_models 与 reviewer_ids 一一对应（自报要有期望值可比）")
+    # D5：自报开关本身的形状（不依赖 majority，非 majority 卡上给了也只会被忽略）
+    if "require_model_selfreport" in task and not isinstance(task["require_model_selfreport"], bool):
+        raise ValueError("require_model_selfreport must be a boolean")
     # 可选终局层（2026-11-23 加，向后兼容：旧卡无这两字段照常加载）
     if "goal" in task and (not isinstance(task["goal"], str) or not task["goal"].strip()):
         raise ValueError("goal must be a non-empty string")
@@ -517,6 +543,14 @@ def preflight_refusals(task):
     if int(task.get("max_attempts", 1)) > 1 and not task.get("fix_command"):
         warnings.append({"code": "attempts_without_fix",
                          "detail": "max_attempts>1 但没有 fix_command ⇒ 实际只跑 1 次（不浪费钱，只是别指望自愈）"})
+    # 成本上限缺失（D1，2026-11-24 加）：⛔ 别把「没写上限」当成「无限」。
+    # 以前 `cost_ceiling=0` 等于成本闸开着——并行器一律传 0，闸就永远不响。
+    # 现在没有上限＝不成立：要么写一个数，要么别跑。
+    ceiling = task.get("cost_ceiling")
+    if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) or ceiling <= 0:
+        blocking.append({"code": "cost_ceiling_unset",
+                         "detail": f"cost_ceiling={ceiling!r} ⇒ 没有成本上限（等于成本闸一直开着）",
+                         "fix": "给卡写一个大于 0 的 cost_ceiling：这张卡允许花的上限（单位随你的计价口径）"})
     return blocking, warnings
 
 
@@ -529,7 +563,8 @@ STUCK_META = {
     "adapter_missing": ("fix_card", "改卡：补 implement_command"),
     "acceptance_commands_missing": ("fix_card", "改卡：补 build_command 与 test_command"),
     "cost_ceiling": ("awaiting_budget", "等额度：提高 cost_ceiling 或另立预算后 run --resume"),
-    "attempts_exhausted": ("rework", "人接手：看 evidence/attempts 与 result.md，改实现、补 fix_command，或写答复后 run --resume"),
+    "attempts_exhausted": ("rework", "人接手：看 evidence/attempts 与 result.md，改实现、补 fix_command，"
+                                       "或写答复后 run --resume（⛔ 尝试次数用尽后 resume 不再放行：换标准／--rework／换新卡才作废重来）"),
     "violations": ("rework", "人接手：改动越过 allowed_paths／protected_paths，先决定这些路径该不该动"),
     "tests_fail": ("rework", "人接手：build/test 没过，看 ledger 定位哪一步红"),
     "acceptance_vote": ("awaiting_panel", "等合议：看 evidence/escalation.json 定夺"),
@@ -610,6 +645,155 @@ def ledger_append(directory, entry):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+# ── 持久预算账本（D1/D2，2026-11-24 加）────────────────────────────────────
+# 每卡一份：`.aurora/tasks/<id>/ledger.json`。
+# ⛔ 与 `evidence/ledger.jsonl` 不是一回事：那份是「每条外部命令一行」的执行流水（只记事实）；
+#    这份是**预算账**——这张卡已经用掉几次尝试、累计花了多少。续跑能不能再花一次钱，看它。
+LEDGER_FILE = "ledger.json"
+
+# 外部命令自报花费的格式：单独一行 `cost: 0.6` 或 `AURORA_COST=0.6`。
+# ⛔ 不猜别的形状：没有按调用回报用量的适配器就报不出花费——那时成本闸只能按**已知**的那部分挡，
+#    ⛔ 也不把「没报」当成「没花」（那是未知，不是零）。
+COST_LINE_RE = re.compile(r"^\s*(?:AURORA_)?cost\s*[:=]\s*(\d+(?:\.\d+)?)\s*$",
+                           re.IGNORECASE | re.MULTILINE)
+
+
+def ledger_path(directory):
+    """这张卡的预算账本在哪。"""
+    return Path(directory) / LEDGER_FILE
+
+
+def read_ledger(directory):
+    """读预算账本。⛔ 读不到就当空账本继续（不猜内容），⛔ 不因为账本坏了就不跑这张卡。"""
+    empty = {
+        "task_id": None,
+        "episode": 0,
+        "episodes": [],
+        "attempts": [],
+        "cost": 0.0,
+        "cost_declared": 0.0,
+        "skipped_reason": None,
+    }
+    path = ledger_path(directory)
+    if not path.exists():
+        return empty
+    try:
+        data = read_json(path)
+    except (json.JSONDecodeError, ValueError, OSError):
+        log(directory, "ledger.json 读不出来，按空账本继续（⛔ 不猜里面的内容）")
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    merged = dict(empty)
+    merged.update(data)
+    if not isinstance(merged.get("attempts"), list):
+        merged["attempts"] = []
+    if not isinstance(merged.get("episodes"), list):
+        merged["episodes"] = []
+    for key in ("cost", "cost_declared"):
+        try:
+            merged[key] = float(merged.get(key) or 0.0)
+        except (TypeError, ValueError):
+            merged[key] = 0.0
+    try:
+        merged["episode"] = int(merged.get("episode") or 0)
+    except (TypeError, ValueError):
+        merged["episode"] = 0
+    return merged
+
+
+def write_ledger(directory, data):
+    """原子写预算账本：先写同目录临时文件，再 `os.replace` 换名。
+
+    ⛔ 为什么必须原子：账本是「续跑还能不能再花一次钱」的凭据。写到一半被 kill，
+    下一次续跑读到半截 JSON，预算就算错了——那正是这条要防的事。
+    `os.replace` 是 rename(2)：换名要么整体生效、要么完全没生效，不会留下半截文件。
+    """
+    path = ledger_path(directory)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(data)
+    payload["updated_at"] = utc_now()
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".ledger-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def episode_attempts(ledger, episode):
+    """当前这段（episode）里已经用掉的尝试次数。"""
+    return [item for item in ledger.get("attempts", [])
+            if isinstance(item, dict) and item.get("episode") == episode]
+
+
+def start_episode(ledger, reason):
+    """开新的一段预算：上一段的尝试作废（人明确换了标准／明确重来／换卡集重开）。
+
+    ⛔ 历史一条都不删：`attempts` 只追加，`episodes` 记下每次换段的来由。
+    ⛔ 累计花费**不**清零——`cost_ceiling` 是这张卡的上限，不是这一段的。
+    """
+    episodes = list(ledger.get("episodes") or [])
+    episode = int(ledger.get("episode") or 0) + 1
+    episodes.append({"episode": episode, "reason": reason, "started_at": utc_now()})
+    ledger["episode"] = episode
+    ledger["episodes"] = episodes
+    return ledger
+
+
+def reported_cost(output):
+    """从一条外部命令的输出里读它自报的花费；没报就是 None（⛔ 不当 0 装）。"""
+    if not output:
+        return None
+    found = COST_LINE_RE.findall(output)
+    if not found:
+        return None
+    try:
+        return float(found[-1])
+    except ValueError:
+        return None
+
+
+def review_outputs(reviews):
+    """把评审结果摊平成「一条命令一份输出」，⛔ 两种形状都认（legacy 列表／majority 投票表）。"""
+    outputs = []
+    if isinstance(reviews, dict):
+        for vote in reviews.get("votes") or []:
+            result = vote.get("result") if isinstance(vote, dict) else None
+            outputs.append((result or {}).get("output"))
+    elif isinstance(reviews, list):
+        for item in reviews:
+            result = item.get("result") if isinstance(item, dict) else None
+            outputs.append((result or {}).get("output"))
+    return outputs
+
+
+def measure_round_cost(*results):
+    """这一轮实测花了多少：把各阶段命令**自报**的花费加起来。
+
+    返回 (总额, 自报了几条)。没自报花费的阶段不计入——⛔ 那叫「没报」，不叫「没花」。
+    """
+    total = 0.0
+    reported = 0
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        value = reported_cost(result.get("output"))
+        if value is None:
+            continue
+        total += value
+        reported += 1
+    return round(total, 6), reported
 
 
 def _decode_timeout_output(exc):
@@ -695,15 +879,76 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
     return result
 
 
+# ── D5：评审身份机械校验（2026-11-24 加）────────────────────────────────────
+# 以前「评审席与实现器是否真由不同模型/供应商执行」只靠卡片配置约定，无机械验证；
+# `--model X` 这类参数实测可能被静默忽略（不报错、内容正常、实际换了档）。D5 做三件事：
+#   ① MODEL= 首行自证（opt-in，由卡片字段 require_model_selfreport 控制）
+#   ② reviewer 与 sailor 的 (provider, model) 二元组必须不同源
+#   ③ 放行判据写死 ≥2/3 有效通过票；平票/缺票/身份不符/同源自评一律不放行
+#
+# ⚠️ 身份自证是**弱证据，不是强身份证明**：`MODEL=` 由模型自己写出，模型可以撒谎，
+#    它只能配合行为指纹拦「派发说了 X、实际跑的是 Y」这类换模型事故。
+#    ⛔ 任何场合不得声称「已验证身份」——本件只提供可审计的票面记录与机械判据。
+MODEL_SELFREPORT_RE = re.compile(r"^MODEL=(\S+)\s*$")
+
+
+def model_pair(entry):
+    """把 {"provider":..., "model":...} 归一成二元组；不合法返回 None（⛔ 不猜、不兜底）。"""
+    if not isinstance(entry, dict):
+        return None
+    provider = str(entry.get("provider") or "").strip()
+    model = str(entry.get("model") or "").strip()
+    if not provider or not model:
+        return None
+    return (provider, model)
+
+
+def parse_model_selfreport(output):
+    """读评审输出首行的 `MODEL=<provider/model>` 自报；没有返回 None。
+
+    看的是**第一个非空行**（容忍开头空行），格式不匹配即视为没自报——
+    ⛔ 不全文搜索：自报必须是首行约定，夹在正文中间的 MODEL= 不算数。
+    """
+    if not output:
+        return None
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        found = MODEL_SELFREPORT_RE.match(line.strip())
+        return found.group(1) if found else None
+    return None
+
+
 def run_review_votes(directory, task, stage, cwd, deadline=None):
-    """Run isolated reviewer commands and count only identity-matched JSON votes."""
+    """跑评审席并做身份机械校验（D5），只认真实可核的票。
+
+    「有效」＝ 票面 reviewer_id 与注册一致 **且** 身份校验（②不同源）通过
+            **且** 自报匹配（①，若启用）。
+    放行判据（③）：pass_count * 3 >= valid_total * 2（≥2/3），且 valid_total 必须
+    等于注册席位数（缺票不算有效票）。平票、缺票、身份不符、同源自评一律不放行，
+    blocked_reason 四种情形各不相同，⛔ 不许一句通用话盖住。
+
+    返回里带 `ledger_votes`：每票的 reviewer_id/verdict/valid/reason/provider/model/
+    selfreported_model/at，由调用方（run_task）并进预算账本 review_votes 数组落盘，
+    ⛔ 不能只在内存里聚合——人要看得到每一票为什么算/不算。
+    """
     reviewers = task["reviewer_ids"]
+    reviewer_models = task.get("reviewer_models") or []
+    sailor_pair = model_pair(task.get("sailor_model"))
+    require_selfreport = bool(task.get("require_model_selfreport"))
+    identity_active = bool(reviewer_models) and sailor_pair is not None
     votes = []
-    for reviewer_id, command in zip(reviewers, task["review_commands"]):
+    for index, (reviewer_id, command) in enumerate(zip(reviewers, task["review_commands"])):
+        expected = model_pair(reviewer_models[index]) if index < len(reviewer_models) else None
+        extra_env = {"AURORA_REVIEWER_ID": reviewer_id}
+        if require_selfreport and expected:
+            # ①：把期望的 provider/model 二元组传进命令侧，要求首行 MODEL= 自证。
+            extra_env["AURORA_REQUIRE_MODEL_SELFREPORT"] = "1"
+            extra_env["AURORA_EXPECTED_MODEL"] = f"{expected[0]}/{expected[1]}"
         result = run_stage_command(
             directory, task, stage, command, cwd, counts_toward_ready=True,
             deadline=deadline,
-            extra_env={"AURORA_REVIEWER_ID": reviewer_id},
+            extra_env=extra_env,
             reviewer_id=reviewer_id,
         )
         verdict = "unknown"
@@ -720,19 +965,71 @@ def run_review_votes(directory, task, stage, cwd, deadline=None):
                     if candidate in {"pass", "fail", "abstain"}:
                         verdict = candidate
                 break
+        selfreported = parse_model_selfreport(result.get("output"))
+        valid = verdict != "unknown"
+        reason = None
+        if not valid:
+            reason = "command_failed" if not result["ok"] else "no_matching_vote"
+        if identity_active and expected == sailor_pair:
+            # ②：reviewer 与实现器同源 ⇒ 这票不是独立评审，作废。只比二元组，不比别的。
+            valid = False
+            reason = "same_source_as_sailor"
+        elif require_selfreport and expected:
+            # ①：自报是弱证据（见文件头注释）——能拦换模型事故，但不是强身份证明。
+            if selfreported is None:
+                valid = False
+                reason = "model_not_reported"
+            elif selfreported != f"{expected[0]}/{expected[1]}":
+                valid = False
+                reason = "model_mismatch"
         votes.append({
             "reviewer_id": reviewer_id,
             "command": command,
             "verdict": verdict,
+            "valid": valid,
+            "reason": reason,
+            "provider": expected[0] if expected else None,
+            "model": expected[1] if expected else None,
+            "selfreported_model": selfreported,
             "result": result,
         })
-    quorum = len(reviewers) // 2 + 1
-    pass_count = sum(vote["verdict"] == "pass" for vote in votes)
+    valid_total = sum(1 for vote in votes if vote["valid"])
+    pass_count = sum(1 for vote in votes if vote["valid"] and vote["verdict"] == "pass")
+    required_pass = -(-valid_total * 2 // 3)  # ⌈valid_total * 2 / 3⌉
+    invalid_reasons = {vote["reason"] for vote in votes if vote["reason"]}
+    if "same_source_as_sailor" in invalid_reasons:
+        blocked_reason = "review_identity_mismatch"
+    elif invalid_reasons & {"model_mismatch", "model_not_reported"}:
+        blocked_reason = "review_model_mismatch"
+    elif valid_total < len(reviewers):
+        blocked_reason = "review_quorum_not_reached"
+    elif pass_count * 3 < valid_total * 2:
+        blocked_reason = "review_tie"
+    else:
+        blocked_reason = None
+    ledger_votes = [{
+        "at": utc_now(),
+        "stage": stage,
+        "reviewer_id": vote["reviewer_id"],
+        "verdict": vote["verdict"],
+        "valid": vote["valid"],
+        "reason": vote["reason"],
+        "provider": vote["provider"],
+        "model": vote["model"],
+        "selfreported_model": vote["selfreported_model"],
+    } for vote in votes]
     return {
         "votes": votes,
-        "quorum": quorum,
+        "ledger_votes": ledger_votes,
+        "quorum": len(reviewers),  # 注册席位（仅供参考）；放行看 valid_total 与 2/3 判据，⛔ 不是半数
+        "registered_seats": len(reviewers),
+        "valid_total": valid_total,
+        "required_pass": required_pass,
         "pass_count": pass_count,
-        "passed": pass_count >= quorum,
+        "passed": blocked_reason is None,
+        "blocked_reason": blocked_reason,
+        "identity_check": "active" if identity_active else "skipped_no_model_declared",
+        "selfreport": "enabled" if require_selfreport else "disabled",
     }
 
 
@@ -1012,17 +1309,87 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         return EXIT_LOCKED
 
     cost_so_far = None if cost is None else float(cost)
-    if cost_so_far is not None and cost_so_far > task["cost_ceiling"]:
-        save_task(repo, task, "stuck", evidence={"reason": "cost_ceiling"})
+    # 预算账本（D2）：这张卡的「已用尝试次数／累计花费」记在磁盘上，⛔ 不随进程结束消失。
+    # ⛔ 与 `evidence/ledger.jsonl` 分开：那份记每条命令的事实，这份记预算。
+    ledger = read_ledger(directory)
+    ledger["task_id"] = task_id
+    if cost_so_far is not None:
+        # --cost 是「这次运行之前已经花掉的绝对数」⇒ 取历史最大值，⛔ 不累加（免得续跑重复计）。
+        ledger["cost_declared"] = max(float(ledger.get("cost_declared") or 0.0), cost_so_far)
+    max_attempts = int(task.get("max_attempts", 1))
+    cost_ceiling = float(task["cost_ceiling"])
+    if cost_so_far is not None and cost_so_far > cost_ceiling:
+        receipt = {
+            "task_id": task_id,
+            "state": "stuck",
+            "reason": "cost_ceiling",
+            "blocked_reason": "cost_ceiling",
+            "cost": cost_so_far,
+            "cost_source": "caller",
+            "cost_ceiling": cost_ceiling,
+            "updated_at": utc_now(),
+        }
+        write_receipt(directory / "evidence" / "receipt.json", receipt)
+        ledger["skipped_reason"] = "cost_ceiling"
+        write_ledger(directory, ledger)
+        save_task(repo, task, "stuck", evidence=receipt)
         log(directory, "STOP cost_ceiling exceeded")
         return REASON_EXIT["cost_ceiling"]
 
     worktree_record = directory / "task.json"
     old_record = read_json(worktree_record) if worktree_record.exists() else {}
+
+    def apply_budget(reason):
+        """换段（有人明确换标准／明确重来）＋查尝试预算（D2）。
+
+        返回 True＝可以继续跑；False＝预算用尽（回执与账本已写好，调用方直接返回即可）。
+        ⛔ 裸 resume 不换段：它不是重置按钮。以前每次 resume 都把 attempts 归零，
+        等于 max_attempts 只管第一次那一轮，续跑可以无限重来。
+        """
+        nonlocal ledger
+        if reason:
+            ledger = start_episode(ledger, reason)
+            write_ledger(directory, ledger)
+            log(directory, f"attempt budget 新起一段（{reason}）：本段尝试次数从头算，⛔ 历史一条都没删",
+                event="episode", episode=ledger["episode"], reason=reason)
+        used = len(episode_attempts(ledger, ledger["episode"]))
+        if used < max_attempts:
+            return True
+        receipt = {
+            "task_id": task_id,
+            "state": "stuck",
+            "reason": "attempts_exhausted",
+            "blocked_reason": "max_attempts",
+            "attempts_used": used,
+            "attempts_total": len(ledger.get("attempts") or []),
+            "max_attempts": max_attempts,
+            "episode": ledger["episode"],
+            "acceptance_fingerprint": acceptance_fingerprint(task),
+            "cost": cost_so_far,
+            "cost_source": "caller" if cost_so_far is not None else "unknown",
+            "updated_at": utc_now(),
+        }
+        write_receipt(directory / "evidence" / "receipt.json", receipt)
+        ledger["skipped_reason"] = "max_attempts"
+        write_ledger(directory, ledger)
+        save_task(repo, task, "stuck", evidence=receipt,
+                  worktree=old_record.get("worktree"), branch=old_record.get("branch"))
+        (directory / "evidence" / "result.md").write_text(
+            "# 未运行（尝试次数已达上限）\n\n"
+            f"- 本段已用 {used}/{max_attempts} 次尝试；⛔ 续跑不是重置按钮。\n"
+            "- 要重来：`run --task <id> --resume --rework`（显式丢弃旧 worktree 重来），或换一张新卡。\n",
+            encoding="utf-8",
+        )
+        log(directory, f"STOP attempts 已达上限（{used}/{max_attempts}），不再启动新一轮",
+            event="stop", reason="max_attempts", attempts_used=used, max_attempts=max_attempts)
+        return False
     # 状态门（2026-11-23 加）：只有 pending 能进 run。其余态（含 stuck／committed）一律拒，
     # 要重跑须人工 `init` 重置（⛔ 别靠改 task.json 的 state 口令绕过）。
     prior_state = old_record.get("state", "pending")
     reply_info = None
+    # 换段的来由（D2）：人明确换标准／明确重来 ⇒ 上一段的尝试作废，本段预算从头算。
+    # ⛔ 裸 resume **不**换段——它不是重置按钮（这正是本条要修的绕过）。
+    episode_reason = None
     if prior_state == "stuck" and (resume or rework):
         # --rework 单独给也当 resume 处理：它本来就是「丢掉旧 worktree 重来」，
         # ⛔ 不该因为少写一个 --resume 就什么都不做。
@@ -1030,7 +1397,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         # resume（2026-11-23 加）：复用原 worktree 与改动，⛔ 不重新 checkout、⛔ 不清空已实现的代码。
         # 这是「重跑」的唯一正确入口——`init` 是换卡集，用它来重跑会丢 worktree 字段（实测会报
         # worktree already exists）。
-        log(directory, "resume from stuck（attempts 归零，worktree 保留）")
+        log(directory, "resume from stuck（尝试次数不归零：沿用持久账本，worktree 保留）")
         # 验收标准对账（2026-11-23 晚，补已知缺口 #4）：以前无条件复用旧 worktree，
         # 人改了 acceptance／goal 再 resume，等于拿旧代码去验新标准——验过了也是假的。
         # 现在比指纹：标准变了就不许裸续跑，要么 --rework 明确重来，要么把标准改回去。
@@ -1052,8 +1419,13 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         # `--rework` 保留为「强制重来」——标准没变但人就是想丢掉旧 worktree 时用。
         if acceptance_changed:
             log(directory, "acceptance changed：旧 worktree 是按旧标准写的，自动按新标准重来")
+            episode_reason = "acceptance_changed"
         elif rework:
             log(directory, "rework：按你的要求丢弃旧 worktree 重来（验收标准未变）")
+            episode_reason = "rework"
+        # 预算闸（D2）放在 destructive 之前：没预算就别动旧 worktree。
+        if not apply_budget(episode_reason):
+            return EXIT_ATTEMPTS
         if acceptance_changed or rework:
             old_worktree = old_record.get("worktree")
             old_branch = old_record.get("branch")
@@ -1106,6 +1478,16 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         else:
             print(f"  fix：`init --file <卡集.json>` 换卡集会重置成 pending（⛔ 会丢 worktree 字段）", file=sys.stderr)
         return EXIT_STATE_GATE
+
+    # ── 预算闸（D2）：pending 这条路是新开的一段（换卡集重开／首次跑）──────────
+    # 换段只有三种来由，每一种都留痕（`ledger.episodes`）：换卡集重开／人改了验收标准／人明确 --rework。
+    # ⛔ 裸 `--resume` **不**换段——它不是重置按钮。以前每次 resume 都把 attempts 归零，
+    #    等于 max_attempts 只管第一次那一轮，续跑可以无限重来（D2 的病根）。
+    if prior_state == "pending":
+        if not apply_budget("initial"):
+            return EXIT_ATTEMPTS
+    attempts_used = len(episode_attempts(ledger, ledger["episode"]))
+
     deadline = (
         time.monotonic() + float(task["total_timeout_seconds"])
         if task.get("total_timeout_seconds") is not None else None
@@ -1171,13 +1553,29 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
     goal_pass = True
     changes = []
     violations = []
+    cost_blocked = False
+    cost_blocked_at = None
     while True:
-        attempt = len(attempts) + 1
-        stage = "implement" if attempt == 1 else "fix"
-        step_command = implement if attempt == 1 else fix
-        if attempt > 1 and not step_command:
+        # 成本闸（D1）：每轮开始前查一次累计花费——超了就不再启动下一轮。
+        # 比的是**已知花费**：调用方声明的（--cost）＋各阶段命令自报的实测值。
+        # ⛔ 没自报的那部分算未知，⛔ 不当 0 装——回执里 cost_source 会说清来源。
+        effective_cost = round(
+            float(ledger.get("cost_declared") or 0.0) + float(ledger.get("cost") or 0.0), 6)
+        if effective_cost > cost_ceiling:
+            cost_blocked = True
+            cost_blocked_at = effective_cost
+            log(directory, f"STOP cost_ceiling：累计花费 {effective_cost} 已超上限 {cost_ceiling}，本轮不启动",
+                event="cost_gate", blocked_reason="cost_ceiling",
+                cost=effective_cost, ceiling=cost_ceiling)
             break
-        if attempt == 1 and skip_implement:
+        run_index = len(attempts) + 1
+        # attempt 是**本段**里的第几次尝试（跨 run 连号）：resume 接着数，⛔ 不从头数。
+        attempt = attempts_used + run_index
+        stage = "implement" if run_index == 1 else "fix"
+        step_command = implement if run_index == 1 else fix
+        if run_index > 1 and not step_command:
+            break
+        if run_index == 1 and skip_implement:
             # 跳过实现器（2026-11-24 加）：上一轮实现/build/test 都过了、只卡在评审或目标，
             # 且 worktree 指纹未变。这里造一个「已通过」的合成结果，让后面的 build/test
             # 照常跑一遍确认代码还是好的——build/test 是 shell 命令，几乎免费。
@@ -1189,10 +1587,10 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             implementation = step
             save_task(repo, task, "testing", worktree=worktree, branch=branch)
         else:
-            save_task(repo, task, "implementing" if attempt == 1 else "fixing", worktree=worktree, branch=branch)
+            save_task(repo, task, "implementing" if run_index == 1 else "fixing", worktree=worktree, branch=branch)
             step = run_stage_command(directory, task, stage, step_command, worktree_path,
                                      counts_toward_ready=False, deadline=deadline)
-            if attempt == 1:
+            if run_index == 1:
                 implementation = step
         save_task(repo, task, "testing", worktree=worktree, branch=branch)
         build_result = run_stage_command(directory, task, "build", build, worktree_path,
@@ -1220,6 +1618,11 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                 )
                 reviews_pass = review_results["passed"]
                 acceptance_pass = acceptance_reviews["passed"]
+                # D5④：每票落预算账本 review_votes 数组（可审计）——并进本轮账本，
+                # 随 attempts 在同一次原子写（write_ledger）里落盘，⛔ 不另开写路径、
+                # ⛔ 不在 run_review_votes 里直接写（那样会与本轮账本写互踩、丢票）。
+                for vote_set in (acceptance_reviews, review_results):
+                    ledger.setdefault("review_votes", []).extend(vote_set.get("ledger_votes") or [])
             else:
                 review_results = []
                 for command in task.get("review_commands", []):
@@ -1257,6 +1660,13 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         # （旧口径如此，放宽的是「评审与目标进循环」，⛔ 不是「实现器挂了也算过」）。
         step_ok = bool(step["ok"])
         round_ok = step_ok and tests_ok and reviews_pass and acceptance_pass and goal_pass and not violations
+        # 本轮实测花费（D1）：各阶段命令自报多少就算多少，⛔ 没自报的不当 0 装。
+        round_cost, cost_reported = measure_round_cost(
+            step, build_result, test_result,
+            *review_outputs(review_results), *review_outputs(acceptance_reviews),
+            goal_result or {},
+        )
+        ledger["cost"] = round(float(ledger.get("cost") or 0.0) + round_cost, 6)
         attempts.append({
             "attempt": attempt,
             "stage": stage,
@@ -1266,7 +1676,19 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             "review": "pass" if reviews_pass else "fail",
             "goal": goal_status,
             "ok": round_ok,
+            "cost": round_cost,
         })
+        # 预算账本（D2）：这一条进账本就再也删不掉——续跑接着数，⛔ 不许从头数。
+        ledger.setdefault("attempts", []).append({
+            "episode": ledger["episode"],
+            "attempt": attempt,
+            "stage": stage,
+            "ok": round_ok,
+            "cost": round_cost,
+            "cost_reported_by": cost_reported,
+            "at": utc_now(),
+        })
+        write_ledger(directory, ledger)
         log(directory, f"attempt {attempt}/{max_attempts} stage={stage} step={step['exit']} "
                        f"build={build_result['exit']} test={test_result['exit']} "
                        f"review={'pass' if reviews_pass else 'fail'} goal={goal_status}",
@@ -1274,12 +1696,68 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             step_exit=step["exit"], build_exit=build_result["exit"], test_exit=test_result["exit"],
             review="pass" if reviews_pass else "fail", goal=goal_status, ok=round_ok,
             skipped_implement=bool(step.get("skipped")),
+            cost=round_cost,
             # 耗时（2026-11-24 加）：以前只能靠人肉看时间戳相减。现在直接可算。
             elapsed={"step": step.get("elapsed_seconds"),
                      "build": build_result.get("elapsed_seconds"),
                      "test": test_result.get("elapsed_seconds")})
         if round_ok or attempt >= max_attempts:
             break
+
+    # D5：评审停卡的细因。四种 blocked_reason 各不相同，⛔ 不许一句通用话盖住四种情形。
+    # 验收/评审两席的停因按「验收席优先」报出——两席同源同命令时停因一致，不矛盾。
+    review_blocked_reason = None
+    identity_check = None
+    for vote_set in (acceptance_reviews, review_results):
+        if not isinstance(vote_set, dict):
+            continue
+        if review_blocked_reason is None and vote_set.get("blocked_reason"):
+            review_blocked_reason = vote_set["blocked_reason"]
+        if identity_check is None and vote_set.get("identity_check"):
+            identity_check = vote_set["identity_check"]
+
+    if cost_blocked:
+        # 成本闸拦下的（D1）：这一轮**没有启动**（外部命令一条没跑）。
+        # ⛔ 不改裁决口径：只是把「为什么停」说清楚——blocked_reason=cost_ceiling，账本记 skipped_reason。
+        receipt = {
+            "task_id": task_id,
+            "state": "stuck",
+            "reason": "cost_ceiling",
+            "blocked_reason": "cost_ceiling",
+            "attempts": attempts,
+            "acceptance_fingerprint": acceptance_fingerprint(task),
+            "implementation": implementation,
+            "build": build_result or {},
+            "test": test_result or {},
+            "reviews": review_results,
+            "acceptance_reviews": acceptance_reviews,
+            "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
+            "changes": changes,
+            "violations": violations,
+            "cost": cost_so_far,
+            "cost_source": "caller" if cost_so_far is not None else "unknown",
+            "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
+            "cost_effective": cost_blocked_at,
+            "cost_ceiling": cost_ceiling,
+            "updated_at": utc_now(),
+        }
+        write_receipt(directory / "evidence" / "receipt.json", receipt)
+        ledger["skipped_reason"] = "cost_ceiling"
+        write_ledger(directory, ledger)
+        save_task(repo, task, "stuck", evidence=receipt, worktree=worktree, branch=branch)
+        (directory / "evidence" / "result.md").write_text(
+            "# 天明渡航次报告\n\n"
+            f"- Task: `{task_id}`\n"
+            "- State: `stuck`\n"
+            f"- Blocked: `cost_ceiling`（累计花费 {cost_blocked_at} > 上限 {cost_ceiling}）\n"
+            f"- Attempts: {len(attempts)}/{max_attempts}\n"
+            "- ⛔ 成本闸拦下的这一轮**没有启动**：外部命令一条没跑。\n",
+            encoding="utf-8",
+        )
+        log(directory, f"STOP cost_ceiling（累计 {cost_blocked_at} > 上限 {cost_ceiling}）",
+            event="stop", reason="cost_ceiling", blocked_reason="cost_ceiling",
+            cost=cost_blocked_at, ceiling=cost_ceiling)
+        return REASON_EXIT["cost_ceiling"]
 
     if not attempts[-1]["ok"]:
         # 次数用尽（或没给 fix_command 只跑了一轮）才停。细分原因留在 blocking_stage，
@@ -1325,6 +1803,10 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             "violations": violations,
             "cost": cost_so_far,
             "cost_source": "caller" if cost_so_far is not None else "unknown",
+            "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
+            "cost_ceiling": cost_ceiling,
+            "attempts_used": attempts_used + len(attempts),
+            "attempts_total": len(ledger.get("attempts") or []),
             "updated_at": utc_now(),
         })
         log(directory, f"STOP attempts exhausted ({len(attempts)}/{max_attempts}) blocking={blocking_stage}",
@@ -1410,6 +1892,10 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         "violations": violations,
         "cost": cost_so_far,
         "cost_source": "caller" if cost_so_far is not None else "unknown",
+        "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
+        "cost_ceiling": cost_ceiling,
+        "attempts_used": attempts_used + len(attempts),
+        "attempts_total": len(ledger.get("attempts") or []),
         "updated_at": utc_now(),
     }
     evidence_dir = directory / "evidence"
@@ -1569,7 +2055,30 @@ def commit_task(repo, task_id):
     return 0
 
 
-def clean_task(repo, task_id):
+def worktree_dirty_files(worktree_path):
+    """worktree 里有未提交改动吗？返回文件清单（空列表＝干净）。
+
+    2026-11-24 加（D3）。防的事故：`git worktree remove --force` 会连未提交改动一起丢，
+    而人往往不知道里面还有东西——夜间跑完，早上 clean 一下，昨天的半成品就没了。
+    ⛔ 只读，不碰盘。
+    """
+    if not worktree_path or not Path(worktree_path).exists():
+        return []
+    result = run_git(Path(worktree_path), "status", "--porcelain")
+    if result.returncode != 0:
+        # 读不出状态时按「脏」处理：宁可不动，也不要盲删。
+        return ["<status unreadable: " + (result.stderr or "").strip()[:200] + ">"]
+    return [line for line in (result.stdout or "").splitlines() if line.strip()]
+
+
+def clean_task(repo, task_id, force=False, interactive=None):
+    """回收 worktree 与分支。
+
+    脏保护（2026-11-24 加，D3）：worktree 里有未提交改动时，
+    ⛔ 既不 remove 也不删分支——打印清单 + 给出后续选项，让人自己决定。
+    只有 `--force` **且**交互确认为真才回收。`--force` 单独不够：
+    非交互（stdin 关掉／不是 tty）一律不动盘。
+    """
     directory = task_dir(repo, task_id)
     record_path = directory / "task.json"
     if not record_path.exists():
@@ -1578,6 +2087,37 @@ def clean_task(repo, task_id):
     worktree = record.get("worktree")
     branch = record.get("branch")
     if worktree:
+        dirty = worktree_dirty_files(worktree)
+        if dirty:
+            if interactive is None:
+                interactive = sys.stdin.isatty()
+            confirmed = False
+            if force and interactive:
+                print(f"⚠️ {task_id} 的 worktree 有 {len(dirty)} 处未提交改动：", file=sys.stderr)
+                for line in dirty[:40]:
+                    print(f"    {line}", file=sys.stderr)
+                if len(dirty) > 40:
+                    print(f"    …还有 {len(dirty) - 40} 处", file=sys.stderr)
+                print("", file=sys.stderr)
+                print("丢弃这些改动会永久丢失。要继续吗？输入 yes 确认：", file=sys.stderr)
+                try:
+                    confirmed = input().strip().lower() == "yes"
+                except (EOFError, KeyboardInterrupt):
+                    confirmed = False
+            if not confirmed:
+                # 保留 worktree 与分支，把选项摆出来——⛔ 不替人做决定。
+                print(f"clean 未执行：{task_id} 的 worktree 有未提交改动，已原样保留。", file=sys.stderr)
+                for line in dirty[:40]:
+                    print(f"  {line}", file=sys.stderr)
+                if len(dirty) > 40:
+                    print(f"  …还有 {len(dirty) - 40} 处", file=sys.stderr)
+                print("", file=sys.stderr)
+                print("两个选项：", file=sys.stderr)
+                print(f"  1) 先保住改动：git -C {worktree} stash 或 commit，再跑 clean --task {task_id}", file=sys.stderr)
+                print(f"  2) 确认丢弃：aurora clean --task {task_id} --force（需在交互终端里输入 yes）", file=sys.stderr)
+                log(directory, f"clean skipped: worktree dirty ({len(dirty)} files)",
+                    event="clean_skipped", reason="worktree_dirty", files=len(dirty))
+                return EXIT_CLEAN_DIRTY
         lock = repo_lock(repo)
         try:
             result = run_git(repo, "worktree", "remove", str(worktree))
@@ -1640,6 +2180,9 @@ def build_parser():
     commit_parser.add_argument("--yes", action="store_true")
     clean_parser = sub.add_parser("clean")
     clean_parser.add_argument("--task", required=True)
+    clean_parser.add_argument(
+        "--force", action="store_true",
+        help="worktree 有未提交改动时仍要回收（须在交互终端里输入 yes 确认）")
     sub.add_parser("selftest")
     return parser
 
@@ -1726,7 +2269,7 @@ def main():
                 return 3
             return commit_task(repo, args.task)
         if args.command == "clean":
-            return clean_task(repo, args.task)
+            return clean_task(repo, args.task, force=getattr(args, "force", False))
     except AuroraError as exc:
         # 带出路的错误：先打错在哪，再打 fix；⛔ 不吞 fix。
         print(exc.render(), file=sys.stderr)

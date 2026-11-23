@@ -4,6 +4,8 @@
 只做三件事：挑卡、按并发数起子进程、汇总结果。
 ⛔ 不产生任何裁决：ready 仍由 aurora.py 的固定代码路径给出；本文件只读 state 汇总。
 ⛔ 不碰 commit：并行只到 ready_to_commit，提交仍逐卡人工。
+成本（D1，2026-11-24）：⛔ 不再把「cost=0」当「成本闸开着」——每张卡自己声明 cost_ceiling，
+子进程按它**逐轮**挡；卡没写上限（缺失或非正数）＝这张卡不成立，本件拒启（exit 3）。
 
 用法：
   python3 scripts/aurora_parallel.py --repo . --jobs 2
@@ -43,6 +45,25 @@ def state_of(repo, task_id):
     return json.loads(path.read_text(encoding="utf-8")).get("state", "pending")
 
 
+def blocked_of(repo, task_id):
+    """这张卡是被哪条闸拦下的（⛔ 没有就当没拦）。"""
+    path = repo / ".aurora" / "tasks" / task_id / "evidence" / "receipt.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("blocked_reason")
+    except (json.JSONDecodeError, ValueError, OSError):
+        return None
+
+
+def ceiling_of(task):
+    """这张卡声明的成本上限；⛔ 缺了／不是正数＝没有上限（= 成本闸一直开着）。"""
+    ceiling = task.get("cost_ceiling")
+    if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) or ceiling <= 0:
+        return None
+    return float(ceiling)
+
+
 def emit(line):
     with PRINT_LOCK:
         print(line, flush=True)
@@ -56,6 +77,8 @@ def worker(repo, task, group_locks, results):
         emit(f"[{task['id']}] waiting on resource_group={group}")
         lock.acquire()
     try:
+        # ⛔ 不传 `--cost 0`：那等于把「不知道花了多少」写成「花了 0」（规则 16：未知成本不伪装成零）。
+        #    成本闸现在由子进程自己按**卡上的 cost_ceiling 逐轮**挡（D1）：并行器传不传 0 都不影响它。
         proc = subprocess.Popen(
             [sys.executable, str(AURORA), "--repo", str(repo), "run", "--task", task["id"]],
             stdout=subprocess.PIPE,
@@ -124,6 +147,17 @@ def main():
             )
             return 3
 
+    # 成本上限缺失（D1）：⛔ 别把「没写上限」当成「无限」。
+    # 以前并行器一律传 cost=0，等于成本闸一直开着——并行跑得越多，花得越多没人拦。
+    # 现在没有上限＝这张卡不成立：要么写一个数，要么别进并行。
+    no_ceiling = [t["id"] for t in selected if ceiling_of(t) is None]
+    if no_ceiling:
+        emit(
+            "cost_ceiling_unset: 这些卡没有成本上限（cost_ceiling 缺失或不是正数）"
+            f"⇒ 成本闸等于一直开着：{', '.join(no_ceiling)}；请给每张卡写一个大于 0 的 cost_ceiling"
+        )
+        return 3
+
     emit(f"dispatch: {len(selected)} task(s), jobs={jobs}"
          + (f", budget={args.budget}" if args.budget is not None else ""))
 
@@ -143,7 +177,9 @@ def main():
     for task in selected:
         info = results.get(task["id"], {})
         state = state_of(repo, task["id"])
-        emit(f"  {task['id']}: exit={info.get('exit')} state={state} elapsed={info.get('elapsed')}s")
+        blocked = blocked_of(repo, task["id"])
+        emit(f"  {task['id']}: exit={info.get('exit')} state={state} elapsed={info.get('elapsed')}s"
+             + (f" blocked={blocked}" if blocked else ""))
     ready = sum(1 for t in selected if state_of(repo, t["id"]) == "ready_to_commit")
     emit(f"  ready_to_commit {ready}/{len(selected)}，总耗时 {round(time.time() - started, 1)}s")
     emit("  ⛔ commit 未执行：逐卡人工确认后跑 aurora.py commit")
