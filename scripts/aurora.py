@@ -12,6 +12,7 @@ from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
+VERSION = "1.8.8"
 
 # 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -261,6 +262,50 @@ def dry_run(repo):
             print(f"  ⛔ {task['id']}: 前置预检会拒（{item['code']}）——run 不建 worktree、不跑实现器")
         for item in warnings:
             print(f"  ⚠️ {task['id']}: {item['code']}（{item['detail']}）")
+    return 0
+
+
+def status_all(repo, as_json=False):
+    """列出所有卡的一行摘要（2026-11-24 加，Mac/Linux 体验批）。
+
+    以前 `status` 必须给 `--task`，人想知道「我这儿有几张卡、各跑到哪了」得先 `ls` 目录
+    再一张张查。现在不给 `--task` 就列全部，一行一张。
+    """
+    tasks_root = repo / DEFAULT_STORE / "tasks"
+    if not tasks_root.exists():
+        raise AuroraError(
+            "还没有任何卡",
+            fix="先跑 `init --file <你的卡集.json>`；想先看流程用 `init --file tasks.example.json`",
+        )
+    records = []
+    for directory in sorted(tasks_root.iterdir()):
+        record_path = directory / "task.json"
+        if not directory.is_dir() or not record_path.exists():
+            continue
+        try:
+            records.append(read_json(record_path))
+        except (json.JSONDecodeError, OSError):
+            continue  # 坏文件跳过，⛔ 不因一张坏卡挡住整张列表
+    if as_json:
+        print(json.dumps({"tasks": records}, ensure_ascii=False, indent=2))
+        return 0
+    if not records:
+        print("还没有任何卡（.aurora/tasks/ 是空的）")
+        return 0
+    print(f"{len(records)} 张卡")
+    for record in records:
+        state = record.get("state", "pending")
+        evidence = record.get("evidence") or {}
+        line = f"  {record.get('id'):<24} {state}"
+        if state == "stuck":
+            reason = evidence.get("reason") or "unknown"
+            blocking = evidence.get("blocking_stage")
+            line += f"  ({reason}" + (f" @ {blocking}" if blocking else "") + ")"
+        attempts = evidence.get("attempts") or []
+        if attempts:
+            line += f"  {len(attempts)} 轮"
+        print(line)
+    print(f"\n看某一张：status --task <id>    详情：.aurora/tasks/<id>/evidence/result.md")
     return 0
 
 
@@ -1371,12 +1416,14 @@ def build_parser():
     parser.add_argument("--repo", default=".", help="repository root")
     parser.add_argument("--json", action="store_true",
                         help="机器可读输出（给脚本/CI 用）；默认是人读摘要")
+    parser.add_argument("--version", action="version", version=f"Aurora {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
     init_parser = sub.add_parser("init")
     init_parser.add_argument("--file", required=True)
     sub.add_parser("dry-run")
     status_parser = sub.add_parser("status")
-    status_parser.add_argument("--task", required=True)
+    status_parser.add_argument("--task", default=None,
+                               help="不给就列出所有卡的一行摘要")
     status_parser.add_argument("--json", dest="json_sub", action="store_true",
                                help="吐原始 task.json（给脚本/CI 用）；默认是人读摘要")
     run_parser = sub.add_parser("run")
@@ -1454,6 +1501,8 @@ def main():
         if args.command == "dry-run":
             return dry_run(repo)
         if args.command == "status":
+            if not args.task:
+                return status_all(repo, as_json=getattr(args, "json", False))
             return status(repo, args.task, as_json=getattr(args, "json", False))
         if args.command == "reply":
             path, payload = write_reply(repo, args.task, args.text, args.sender)

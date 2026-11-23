@@ -40,6 +40,29 @@ python3 scripts/aurora.py setup --repo <repository>   # 同上，透传给 setup
 python3 scripts/aurora.py meter --repo <repository> --task <id> --log <usage.jsonl>   # opt-in 计量
 ```
 
+## 装一次，之后敲 `aurora`
+
+Mac/Linux 上先装全局入口，省掉每次一长串路径：
+
+```sh
+sh scripts/install-cli.sh          # 链到 ~/.local/bin/aurora，不需要 sudo
+aurora --version                   # 确认装上
+```
+
+装完就是 `aurora status`、`aurora run --task x`，不用再写 `python3 /path/to/aurora.py --repo .`。
+入口脚本只是转发（`exec python3 scripts/aurora.py "$@"`），⛔ 不复制任何逻辑，改脚本立刻生效。
+`--uninstall` 移除；`AURORA_BIN_DIR` 换安装位置；`AURORA_SKILL_DIR` 换技能目录。
+
+**日常三条命令**：
+
+```sh
+aurora status                      # 有几张卡、各跑到哪了（不给 --task 就列全部）
+aurora status --task <id>          # 一张卡的详情 + 下一步该敲什么
+aurora run --task <id>             # 跑
+```
+
+`status` 默认是人读摘要；要机器可读加 `--json`（写前写后都认）。退出码见「DX 档」那节的表。
+
 ## 首次接入
 
 第一次进一个仓库，跑 `setup.py`，不要先手抄 `tasks.example.json`。五段：体检（python/git/仓库/是否已接入）→ 采集（allowed/protected/实现命令）→ 探测（工作区、worktree 可写、离线自检）→ 落地（写 `.aurora/tasks.json` 与 `.aurora/FIRST_RUN.md`）→ 下一步（几条可直接粘的命令）。
@@ -314,6 +337,9 @@ commit 必须交互终端（`AURORA_MANUAL_COMMIT=1`）、无 push／merge／部
 | `task not found` 就四个字 | `AuroraError` 自带 `fix`：打错 id 列出可选 id，没 init 指向 init |
 | 标准改过要人记着补 `--rework` | `--resume` 自己判断，标准变了自动重来；`--rework` 降级为「强制重来」 |
 | `setup.py` 20 个参数平铺，航海隐喻与真名混着 | 分三组（常用／进阶／三个角色），真名做主名、航海名做别名 |
+| 每次都要敲 `python3 /长/路径/aurora.py --repo .` | `sh scripts/install-cli.sh` 装全局 `aurora`，之后 `aurora status` |
+| 没有 `--version`，不知道自己装的哪版 | `aurora --version` |
+| `status` 必须给 `--task`，想知道有几张卡得先 `ls` | 不给 `--task` 就列出所有卡的一行摘要 |
 
 ### 退出码
 
