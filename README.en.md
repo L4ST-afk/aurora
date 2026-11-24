@@ -1,4 +1,8 @@
+[中文](README.md) · English
+
 # Tianmingdu Aurora
+
+<img src="docs/cover.jpg" alt="Tianmingdu Aurora — a night-mail steamer breaking waves under stars, crescent moon and swirling cloud; inscription: 午发麻行，夜入溟沧" width="720">
 
 > 午发麻行，夜入溟沧；
 > 雾深迷向，塔影为航；
@@ -8,6 +12,8 @@
 > 独以船线・舱界・账本维纲。
 > 汽笛三响，长夜相将；
 > 天明十六铺，东海已渡港。
+
+> **The name**: Chinese **天明渡**, Latin **Aurora** (Latin for "dawn", used only as a retrieval anchor and an image cue), written together as `Tianmingdu Aurora`; machine name `aurora-crossing`. It takes the image of a night voyage reaching shore: work advances across sessions in the dark, and at daybreak it hands over one verifiable result.
 
 Long-horizon execution skill: continues implementation, testing, fixing, and review across sessions overnight, pausing each round for your sign-off. Constraints come from the acceptance commands you put on the card and a manual commit gate, not model self-discipline.
 
@@ -164,4 +170,13 @@ This tool maintains strict engineering restraint and transparency; keep the foll
 
 ## License
 
-Apache License 2.0. See `LICENSE.txt` and `NOTICE`.
+**Apache License 2.0** — full text in [`LICENSE`](LICENSE), copyright attribution in [`NOTICE`](NOTICE).
+
+Apache 2.0 rather than MIT, because it pins down two things that matter materially for this skill:
+
+- **Patent grant (§3)**: contributors explicitly grant a patent licence.
+- **Attribution and change marking (§4)**: redistribution must keep the copyright notice, the full licence text and the NOTICE; modified files must carry a prominent statement of what changed.
+
+**Attribution requirement** (how §4 lands here): when you use, modify, or distribute this, keep `Copyright (c) 2026 L4ST-afk`, keep the full [`LICENSE`](LICENSE) text, keep [`NOTICE`](NOTICE); if you changed the content and redistribute it, state at the change what you changed.
+
+Apache 2.0 grants no trademark rights (§6) — the names 天明渡 and Aurora are not licensed along with the text.
