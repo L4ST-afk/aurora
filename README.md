@@ -143,7 +143,7 @@ python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ## 自检与验证
 
 ```bash
-python3 scripts/selftest.py    # 期望 SUMMARY 91/91
+python3 scripts/selftest.py    # 期望 SUMMARY 109/109
 python3 scripts/aurora.py --help
 ```
 
