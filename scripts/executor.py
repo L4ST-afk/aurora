@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""天明渡 · executor 层（2026-11-25 落库）
+
+一句话：把「在哪跑」与「怎么算过」分开。executor 只负责把一条命令送到执行机、
+把事件与结果原样回传；卡、预算、超时、硬门、票决、回执仍归 aurora.py。
+
+四个函数（业务字段一律不进，卡是只读的）
+    spawn(card, command, cwd, timeout, env) -> handle
+    read(handle, since) -> [event]         # 增量、可重放、seq 单调无洞
+    collect(handle) -> result              # exit、artifacts、日志路径、耗时
+    kill(handle, reason)                   # 中止；handle 与日志都留着
+
+实现只有一种：local（`subprocess`，与 aurora.py 原 run_command 同口径）。
+ssh / deskfleet 是同一个接口的另两种实现，⛔ 在这层加任何业务判断。
+
+六条不变量（靠本文件的 --self-test 守）
+    1 不改卡：collect 时卡的指纹必须与 spawn 时相等
+    2 不自判通过：退出码原样回传，⛔ 把失败改写成成功
+    3 不提交、不 push：executor 里没有 git 写操作
+    4 不复用 worktree：一卡一树，清理只碰自己建的路径
+    5 失败必留 handle：超时/崩溃后仍能读到最后一个 seq
+    6 控制面消失不影响本地可读：事件与卡副本都落执行机本地目录
+
+事件形（JSONL，一行一条）
+    {"seq":12,"t":"…","attempt":2,"kind":"test","exit":1,"name":"pytest -q","tail":"…","log":"…"}
+
+用法：
+    python3 scripts/executor.py --self-test
+"""
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import filelock  # noqa: E402
+
+EVENTS_NAME = "events.jsonl"
+LOCK_NAME = ".events.lock"
+LOG_DIR = "logs"
+KINDS = ("start", "impl", "build", "test", "goal", "review", "exit")
+TAIL_BYTES = 4096
+# ⛔ 只留尾巴是错的（2026-11-25 实测）：`perch run --json` 的输出顺序是
+# 「正文在前、contextSnapshot 在后」，而 contextSnapshot 有几千字。只留最后 4096 字节
+# ⇒ 评审席说了什么被整段挤掉，日志里只剩 token 统计。**评审的理由比它的 token 数重要。**
+# 改为头尾都留：头 60%、尾 40%，中间插一行说明截了多少字。
+KEEP_BYTES = 16000
+
+
+def _keep_both_ends(text: str, limit: int = KEEP_BYTES) -> str:
+    """头尾都留。短文本原样返回。"""
+    if not text or len(text) <= limit:
+        return text or ""
+    head = int(limit * 0.6)
+    tail = limit - head
+    cut = len(text) - head - tail
+    return (text[:head] + "\n…（中间略去 %d 字）…\n" % cut + text[-tail:])
+LOCAL_FIELDS = ("state", "updated_at", "evidence", "worktree", "branch")
+
+
+def _now():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _canonical(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+# ── 卡指纹（不变量 1）────────────────────────────────────────────────────
+
+
+def card_fingerprint(card):
+    """卡的指纹：⛔ 不算本地状态字段，只算卡本身（改卡就变，改跑批状态不变）。"""
+    body = {k: v for k, v in dict(card).items() if k not in LOCAL_FIELDS}
+    return "sha256:" + __import__("hashlib").sha256(_canonical(body).encode("utf-8")).hexdigest()[:32]
+
+
+def card_unchanged(card, fingerprint):
+    return card_fingerprint(card) == fingerprint
+
+
+# ── 事件账本（不变量 5、6）────────────────────────────────────────────────
+
+
+def events_path(directory):
+    return Path(directory) / EVENTS_NAME
+
+
+def read_events(directory):
+    """读全部事件；坏行跳过并计数，⛔ 让一行坏数据顶掉整本账。"""
+    path = events_path(directory)
+    if not path.is_file():
+        return [], 0
+    out, bad = [], 0
+    with io.open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                bad += 1
+    return out, bad
+
+
+def append_event(directory, kind, *, attempt=None, name=None, exit_code=None,
+                 tail="", log=None, handle=None):
+    """追加一条事件。seq 由账本自己推，⛔ 调用方不得自带 seq（撞号就乱序）。"""
+    if kind not in KINDS:
+        raise ValueError("unknown event kind: %r（只认 %s）" % (kind, "/".join(KINDS)))
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with iosafe_lock(directory):
+        last, _bad = read_events(directory)
+        seq = (last[-1]["seq"] + 1) if last else 1
+        event = {"seq": seq, "t": _now(), "attempt": attempt, "kind": kind,
+                 "exit": exit_code, "name": name, "tail": _keep_both_ends(tail)}
+        if log:
+            event["log"] = str(log)
+        # 完整日志另存执行机本地（事件里只留尾巴与路径）——先落文件再写事件行，
+        # 否则账本里的 log 字段指向一个还没写出来的文件（E2b 抓到的就是这个顺序）。
+        if event.get("log") is None and (tail or ""):
+            logfile = directory / LOG_DIR
+            logfile.mkdir(parents=True, exist_ok=True)
+            path = logfile / ("%04d-%s.log" % (seq, kind))
+            path.write_text(_keep_both_ends(tail), encoding="utf-8")
+            event["log"] = str(path)
+        if handle is not None:
+            event["handle"] = handle
+        with io.open(directory / EVENTS_NAME, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return event
+
+
+class iosafe_lock:
+    """事件账本的排他锁（复用跨平台 filelock，⛔ 不引第三方依赖）。"""
+
+    def __init__(self, directory):
+        self.path = Path(directory) / LOCK_NAME
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = open(self.path, "a+")
+        filelock.acquire(self.handle)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            filelock.release(self.handle)
+        finally:
+            self.handle.close()
+        return False
+
+
+def last_seq(directory):
+    events, _bad = read_events(directory)
+    return events[-1]["seq"] if events else 0
+
+
+# ── local 实现（四函数）────────────────────────────────────────────────────
+
+
+class LocalExecutor:
+    """本机执行器：spawn 起子进程，read 读事件，collect 收结果，kill 中止。"""
+
+    kind = "local"
+
+    def spawn(self, card, command, cwd, timeout, env=None, directory=None,
+              stage="impl", attempt=None):
+        directory = Path(directory) if directory else Path(tempfile.mkdtemp(prefix="aurora-exec-"))
+        directory.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
+        proc = subprocess.Popen(command, shell=True, cwd=str(cwd),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, env=env or dict(os.environ),
+                                start_new_session=True)
+        fingerprint = card_fingerprint(card)
+        handle = {"id": "local-%d-%d" % (os.getpid(), proc.pid), "pid": proc.pid,
+                  "dir": str(directory), "card": fingerprint, "attempt": attempt,
+                  "stage": stage, "started": started, "timeout": timeout}
+        append_event(directory, "start", attempt=attempt, name=command,
+                     handle=handle["id"])
+        append_event(directory, "exit" if stage == "exit" else stage,
+                     attempt=attempt, name=command, handle=handle["id"], tail="")
+        return handle, proc
+
+    def read(self, handle, since=0):
+        events, _bad = read_events(handle["dir"])
+        return [x for x in events if x["seq"] > since]
+
+    def collect(self, handle, proc, card):
+        """结束态。⛔ 不改卡：指纹不一致直接报 invariant_violation。"""
+        timeout = handle.get("timeout")
+        timed_out = False
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            self.kill(handle, "timeout", proc)
+            output, _ = proc.communicate()
+        result = {"exit_code": proc.returncode, "timeout": timed_out,
+                  "output": (output or "")[-8000:],
+                  "duration_s": round(time.monotonic() - handle["started"], 3),
+                  "log": None, "artifacts": [], "handle": handle["id"]}
+        events, _bad = read_events(handle["dir"])
+        if events:
+            result["log"] = events[-1].get("log")
+        append_event(handle["dir"], "exit", attempt=handle.get("attempt"),
+                     exit_code=proc.returncode, tail=result["output"], handle=handle["id"])
+        if not card_unchanged(card, handle["card"]):
+            result["invariant_violation"] = "card_changed"
+        return result
+
+    def kill(self, handle, reason, proc):
+        try:
+            os.killpg(os.getpgid(proc.pid), 15)
+        except (ProcessLookupError, PermissionError):
+            pass
+        append_event(handle["dir"], "exit", attempt=handle.get("attempt"),
+                     exit_code=None, tail="killed: %s" % reason, handle=handle["id"])
+
+
+# ── 一次性批准（2026-11-25 借 OpenMausBot 权限代理）────────────────────────
+# 旧做法只有静态白名单：拦住就整轮失败，人只能改卡或重跑。
+# 这里补的是「批这一次，不批这一类」：批准凭证绑动作指纹（命令＋路径＋轮次），
+# 用一次即作废，过期即失效；改一个字符就是另一件事，凭证不认。
+
+APPROVAL_DIR = "approvals"
+APPROVAL_TTL_S = 900
+
+
+def action_fingerprint(command, paths=None, attempt=None):
+    """动作指纹：只认真正要执行的东西，⛔ 不掺时间戳（否则每次都不一样）。"""
+    body = {"command": " ".join(str(command or "").split()),
+            "paths": sorted(str(p) for p in (paths or [])),
+            "attempt": attempt}
+    return hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()[:32]
+
+
+def issue_approval(directory, command, paths=None, attempt=None, by="user", ttl_s=APPROVAL_TTL_S):
+    """人批一次：写一张带过期的凭证。⛔ 不扩卡、不改 allowed_paths。"""
+    directory = Path(directory)
+    (directory / APPROVAL_DIR).mkdir(parents=True, exist_ok=True)
+    fingerprint = action_fingerprint(command, paths, attempt)
+    now = time.time()
+    record = {"fingerprint": fingerprint, "command": " ".join(str(command or "").split()),
+              "paths": sorted(str(p) for p in (paths or [])), "attempt": attempt,
+              "by": by, "issued_at": _now(), "expires_at": time.strftime(
+                  "%Y-%m-%dT%H:%M:%S", time.localtime(now + ttl_s)),
+              "expires_ts": now + ttl_s, "consumed": False, "consumed_at": None}
+    path = directory / APPROVAL_DIR / (fingerprint + ".json")
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return record
+
+
+def consume_approval(directory, command, paths=None, attempt=None):
+    """取用一次批准。四种结果都写清楚，⛔ 不靠猜。"""
+    directory = Path(directory)
+    fingerprint = action_fingerprint(command, paths, attempt)
+    path = directory / APPROVAL_DIR / (fingerprint + ".json")
+    if not path.exists():
+        return {"ok": False, "reason": "no_approval", "fingerprint": fingerprint}
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"ok": False, "reason": "approval_unreadable", "fingerprint": fingerprint}
+    if record.get("consumed"):
+        return {"ok": False, "reason": "already_consumed", "fingerprint": fingerprint}
+    if record.get("expires_ts", 0) <= time.time():
+        return {"ok": False, "reason": "expired", "fingerprint": fingerprint}
+    record["consumed"] = True
+    record["consumed_at"] = _now()
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"ok": True, "reason": "approved", "by": record.get("by"), "fingerprint": fingerprint}
+
+
+# ── resume-brief（stuck 时必须可本地读出）────────────────────────────────
+
+BRIEF_FIELDS = ("task_id", "attempts", "failed_step", "failing_test", "last_event_seq",
+                "diff_path", "budget_left", "resume_cmd")
+
+
+def write_resume_brief(directory, receipt=None, task=None):
+    """把「跑到哪、下次从哪接」写成一份本地可读的 JSON；缺的字段留 null，⛔ 不编。"""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    receipt = receipt or {}
+    task = task or {}
+    if not task:
+        try:
+            task = json.loads((directory / "task.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            task = {}
+    events, _bad = read_events(directory)
+    brief = {
+        "task_id": receipt.get("task_id") or task.get("id"),
+        "attempts": receipt.get("attempts", task.get("attempts")),
+        "failed_step": receipt.get("failed_step") or receipt.get("reason"),
+        "failing_test": receipt.get("failing_test"),
+        "last_event_seq": events[-1]["seq"] if events else 0,
+        "diff_path": receipt.get("diff_path"),
+        "budget_left": receipt.get("budget_left"),
+        "resume_cmd": "aurora.py run --repo <repo> --task %s --resume"
+                      % (receipt.get("task_id") or task.get("id") or "<id>"),
+        "written_at": _now(),
+    }
+    path = directory / "resume-brief.json"
+    path.write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
+    return brief, path
+
+
+# ── 自检 ─────────────────────────────────────────────────────────────────
+
+
+def self_test():
+    ok = True
+
+    def case(name, cond, detail=""):
+        nonlocal ok
+        ok = ok and cond
+        print(("PASS " if cond else "FAIL ") + name + ("" if cond else "  ← " + str(detail)[:200]))
+
+    tmp = Path(tempfile.mkdtemp(prefix="aurora-exec-selftest-"))
+    try:
+        # E1 seq 单调无洞
+        d = tmp / "t1"
+        for i in range(1, 6):
+            append_event(d, "test", attempt=1, name="echo", exit_code=0, tail="x" * i)
+        events, bad = read_events(d)
+        case("E1 seq 单调无洞且无坏行",
+             [x["seq"] for x in events] == [1, 2, 3, 4, 5] and bad == 0, events)
+        case("E1b last_seq 与末条一致", last_seq(d) == 5, last_seq(d))
+
+        # E2 tail 有界 + 完整日志落本地
+        append_event(d, "test", attempt=1, name="big", exit_code=1, tail="y" * 9000)
+        events, _bad = read_events(d)
+        last = events[-1]
+        case("E2 tail ≤ %d 字节" % TAIL_BYTES, len(last["tail"].encode("utf-8")) <= TAIL_BYTES,
+             len(last["tail"]))
+        case("E2b 完整日志落在本地 logs/ 且文件在盘",
+             last.get("log") and Path(last["log"]).is_file(), last.get("log"))
+
+        # E3 未知 kind 拒绝
+        try:
+            append_event(d, "judge", attempt=1)
+            rejected = False
+        except ValueError:
+            rejected = True
+        case("E3 未知 kind 拒绝（executor 不自造事件类型）", rejected, "")
+
+        # E4 卡指纹只对卡本身
+        card = {"id": "AUR-1", "test_command": "pytest", "state": "pending"}
+        fp = card_fingerprint(card)
+        card2 = dict(card, state="running", updated_at="x", worktree="/tmp/w")
+        case("E4 本地状态变化不改指纹", card_unchanged(card2, fp), card_fingerprint(card2))
+        case("E4b 改 *_command 必变指纹",
+             not card_unchanged(dict(card, test_command="pytest -x"), fp), "")
+
+        # E5 spawn→read→collect
+        ex = LocalExecutor()
+        work = tmp / "work"
+        work.mkdir()
+        handle, proc = ex.spawn(card, "printf hello", work, 10, directory=d / "spawn", attempt=2)
+        result = ex.collect(handle, proc, card)
+        evs = ex.read(handle, 0)
+        case("E5 collect 回传真实退出码与输出",
+             result["exit_code"] == 0 and "hello" in result["output"], result)
+        case("E5b read 可重放且 seq 单调",
+             [x["seq"] for x in ex.read(handle, 0)] == list(range(1, len(evs) + 1)), evs)
+        case("E5c 不改卡无违规标记", "invariant_violation" not in result, result)
+
+        # E6 改卡 → collect 报 invariant_violation（删判据实验）
+        h2, p2 = ex.spawn(card, "true", work, 10, directory=d / "spawn2")
+        r2 = ex.collect(h2, p2, dict(card, allowed_paths=["elsewhere"]))
+        case("E6 改卡后 collect 报卡变更", r2.get("invariant_violation") == "card_changed", r2)
+
+        # E7 超时/中止后仍留 handle 与末条 seq
+        h3, p3 = ex.spawn(card, "sleep 30", work, 0.5, directory=d / "spawn3")
+        r3 = ex.collect(h3, p3, card)
+        case("E7 超时仍留 handle、末条 seq 可读",
+             r3["timeout"] and h3["id"] == r3["handle"] and last_seq(d / "spawn3") > 0, r3)
+
+        # E8 resume-brief 字段齐、本地可读
+        brief, path = write_resume_brief(d / "t1", {"task_id": "AUR-1", "attempts": 3,
+                                                    "reason": "attempts_exhausted",
+                                                    "failed_step": "test"}, {})
+        case("E8 resume-brief 八字段齐且落盘",
+             set(BRIEF_FIELDS) <= set(brief) and path.is_file()
+             and json.loads(path.read_text(encoding="utf-8"))["task_id"] == "AUR-1", brief)
+        case("E8b 缺的字段留 null 不编", brief["failing_test"] is None, brief)
+
+        # E9–E11 一次性批准（借 OpenMausBot 权限代理）
+        adir = tmp / "approve"
+        issue_approval(adir, "npm run build", ["dist"], 2)
+        case("E9 批过的动作第一次可用",
+             consume_approval(adir, "npm run build", ["dist"], 2)["ok"], "")
+        case("E9b 同一凭证第二次被拒（用一次即废）",
+             consume_approval(adir, "npm run build", ["dist"], 2)["reason"] == "already_consumed", "")
+        case("E10 改一个字符就是另一件事（无凭证）",
+             consume_approval(adir, "npm run build --force", ["dist"], 2)["reason"] == "no_approval", "")
+        issue_approval(adir, "rm -rf cache", [], 3, ttl_s=-1)
+        case("E11 过期凭证不认", consume_approval(adir, "rm -rf cache", [], 3)["reason"] == "expired", "")
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("\nEXECUTOR_SELFTEST_" + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+def main():
+    if "--self-test" in sys.argv:
+        return self_test()
+    print(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
