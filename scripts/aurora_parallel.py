@@ -79,12 +79,15 @@ def worker(repo, task, group_locks, results):
     try:
         # ⛔ 不传 `--cost 0`：那等于把「不知道花了多少」写成「花了 0」（规则 16：未知成本不伪装成零）。
         #    成本闸现在由子进程自己按**卡上的 cost_ceiling 逐轮**挡（D1）：并行器传不传 0 都不影响它。
+        child_env = dict(os.environ)
+        child_env["AURORA_VIEW"] = "0"  # 父调度器只开一页；子进程不各自弹窗。
         proc = subprocess.Popen(
             [sys.executable, str(AURORA), "--repo", str(repo), "run", "--task", task["id"]],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            env=child_env,
         )
         for line in proc.stdout:
             emit(f"[{task['id']}] {line.rstrip()}")
@@ -103,6 +106,8 @@ def main():
     parser.add_argument("--budget", type=float, default=None,
                         help="本次总预算上限；只做『上限之和』预检，不是真实计量")
     parser.add_argument("--tasks", default=None, help="逗号分隔的 task id，缺省=全部 pending")
+    parser.add_argument("--no-view", action="store_true",
+                        help="本次不自动打开只读航海日志 GUI（等价于 AURORA_VIEW=0）")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -157,6 +162,14 @@ def main():
             f"⇒ 成本闸等于一直开着：{', '.join(no_ceiling)}；请给每张卡写一个大于 0 的 cost_ceiling"
         )
         return 3
+
+    # 并行只开一个只读页面；子进程继承 AURORA_VIEW=0，启动失败不阻断发船。
+    if not args.no_view:
+        try:
+            from aurora_view import ensure_view
+            ensure_view(repo, selected[0]["id"])
+        except Exception as exc:
+            emit(f"航海日志 GUI 未启动（不影响本次 run）：{exc}")
 
     emit(f"dispatch: {len(selected)} task(s), jobs={jobs}"
          + (f", budget={args.budget}" if args.budget is not None else ""))

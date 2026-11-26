@@ -281,6 +281,18 @@ def main():
     initialized = (repo / STORE / "tasks.json").exists()
     if initialized:
         ok(f"已接入过：{repo / STORE / 'tasks.json'}")
+        # 已接入 ≠ 选过角。这里补一次船员体检：卡集在、船员配置丢了或角色不可用，
+        # 后面每张卡都会被 run 拦下，但用户此刻看不到原因。（2026-11-25 加）
+        import crew as crewmod
+        _crew = crewmod.load(repo)
+        _probe = crewmod.probe(_crew)
+        _need, _why = crewmod.needs_reassign(_crew, _probe)
+        if _need:
+            no(f"但船员没配好：{'；'.join(_why)}")
+            dim("run 会被 preflight 拦下（crew_unassigned）。先选角：")
+            dim(f"  python3 scripts/aurora.py --repo {repo} crew assign")
+        else:
+            ok(f"船员就绪：{crewmod.describe(_crew)}")
         if not args.force:
             no("重复接入会覆盖卡集。确认要重配就加 --force（会保留你自己加的卡）。")
             return 3
@@ -392,7 +404,23 @@ def main():
                 no(f"角色没填全：{exc}")
                 role_card = None
     else:
-        dim("（跳过；要按角色生成首航卡就加 --interview）")
+        # 2026-11-25 改（F 批）：以前这里静默跳过，于是 operator 拿到一张没有船长的卡，
+        # 自己编了 `python3 -c "print(pass)"` 当评审席——恒 0 的船长，闸变装饰。
+        # 现在：⛔ 不再静默。没选角就明说「run 会被拦」，并给出选角命令。
+        import crew as crewmod
+        existing = crewmod.load(repo)
+        miss = crewmod.missing_roles(existing)
+        if miss:
+            no(f"还没选角：缺 {', '.join(miss)}")
+            dim("这不是可选项——没有船长，卡永远到不了 ready，run 会被 preflight 拦下。")
+            dim("选角（交互，只问两个必填）：")
+            dim(f"  python3 scripts/aurora.py --repo {repo} crew assign")
+            dim("或一次给全：")
+            dim(f"  python3 scripts/aurora.py --repo {repo} crew assign "
+                "--sailor \"<实现命令>\" --captain \"<评审命令>\"")
+            dim("⛔ 别用 approval_policy=none 绕过——那等于没有评审，回执会记 review_waived。")
+        else:
+            ok(f"船员已配置：{crewmod.describe(existing)}")
 
     # ── 4/5 落地 ─────────────────────────────────────────────
     hdr("4/5 写配置")

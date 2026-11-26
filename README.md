@@ -1,8 +1,4 @@
-中文 · [English](README.en.md)
-
 # 天明渡Aurora
-
-<img src="docs/cover.jpg" alt="天明渡 Aurora — 夜航邮轮破浪，星月与旋涡云，题诗「午发麻行，夜入溟沧」" width="720">
 
 > 午发麻行，夜入溟沧；
 > 雾深迷向，塔影为航；
@@ -18,8 +14,6 @@
 ## 航线缘起
 
 旧时浙东沿海，“民主”号客轮午后自温州麻行码头起锚，出瓯江口，穿舟山群岛近海与夜雾，三百一十六海里、约二十二小时，次日天明靠泊上海十六铺。
-
-> **名字**：中文名 **天明渡**，拉丁名 **Aurora**（拉丁语「黎明」，只作检索锚与意象旁证），合写 `天明渡Aurora`，机器名 `aurora-crossing`。取「夜航抵岸」之象：夜里跨会话推进，天明只交一份可核验的产物。
 
 长程 AI 编码亦如一场夜航：夜幕下的模型有深不可测的算力，也潜藏着随时失控的幻觉与深海暗流。**天明渡（Aurora）** 是一套夜间无人值守的跨会话执行 Skill——它不依赖模型的“自觉”或自我表白，而是靠**舱界约束、路径白名单、退出码硬证据与人工靠岸门**，在黑夜里跨会话推进实现、测试、修复与盲审；每轮停下来，等你在黎明验收入港。
 
@@ -149,7 +143,9 @@ python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ## 自检与验证
 
 ```bash
-python3 scripts/selftest.py    # 期望 SUMMARY 109/109
+python3 scripts/selftest.py    # 期望 SUMMARY 172/172
+python3 scripts/aurora.py --repo . status --portable   # 换机器／换 agent 前查绝对路径
+python3 scripts/aurora.py --repo . sources --task <id>          # 各来源读到哪（游标账）
 python3 scripts/aurora.py --help
 ```
 
@@ -166,17 +162,17 @@ python3 scripts/aurora.py --help
 7. **环境盲评边界**：串行评审席的“盲评”依赖本系统不向后席传递前席 `verdict`；但若卡上配置的外部命令自行读取工作区内临时日志文件，仍存在被前序结果干扰的可能。
 8. **大文件指纹截断**：被测指纹仅计算 ≤512 KB 未跟踪文件的完整正文哈希，超出该体积的文件只记录文件名。
 9. **续跑标准一致性**：`run --resume` 复用旧 `worktree`；启动时比对 `acceptance_fingerprint`，验收标准（acceptance／goal／goal_check）改过即自动丢弃旧 worktree 按新标准重来，`--rework` 用于标准没变仍强制重来。
-10. **并行预算与资源组**：并行器的 `--budget` 仅为各卡预算上限之和的静态预检，不做实时 token 计量（真实开销需通过 `aurora.py meter --log <网关用量日志>` 回填 `cost_observed`，且该数值不参与状态裁决）；`resource_group` 漏标不会主动报错，其互斥串行仅在同一个并行器进程内有效。
+10. **并行预算与资源组**：并行器的 `--budget` 仅为各卡预算上限之和的静态预检，不做实时 token 计量（真实开销需通过 `aurora.py meter --log <网关用量日志>` 回填 `cost_observed`，且该数值不参与状态裁决）；`resource_group` 漏标不会主动报错，其互斥串行仅在同一个并行器进程内有效——`run` 会探 `.lock` 把「同组已有人在跑」说出来，但只警告、不拒跑。
+11. **全局副作用零观测**：白名单只管 worktree 内的路径。`pip install --user`、往 `~/` 下再下一份浏览器、改宿主解释器、写 `/usr/local` 这类动作既不触发 `outside_allowlist`、也不进指纹——它们看不见。要隔离只能由卡上的命令自己做（venv／容器／`PYTHONNOUSERSITE`）。
+12. **游标与投递只是账，不是裁决**：`sources.json` 记的是「各来源读到哪」，`evidence/delivery.json` 记的是「外部动作发出去没有」；两者都只进状态显示与回执，⛔ 不进 `ready` 合取。游标写成什么（时间戳／行号／sha）由卡上的命令自己解释，本件不设重叠窗口；`deliver` 也不校验你报的状态真假——它把「记错」变成「留痕可查」。
+13. **用户规则读不到就停，可选字段仍宽容**：`allowed_paths`／`protected_paths` 必须是「非空字符串列表」；卡内副本 `task.json` 存在却解析不了 ⇒ `run` 停 `hard_gate_unreadable`（退出码 8），⛔ 不退回默认值继续跑。但 `goal` 缺 `goal_check` 仍只是警告——**只对用户规则硬停，不对可选字段硬停**。
+14. **任务状态可搬，但认领制不做**：`.aurora/` 全在仓库内、走相对路径（`status --portable` 可查），换 agent／换机器读 `status --json` 即可接手；但「先查有没有同类任务、有则认领」属于调度器，本件是单机 `flock` 执行器，不引入跨机注册表与租约。
+
+15. **同模型多会话只隔离上下文，不是独立评审**：`independence_policy: multi_session` 允许同一 (provider, model) 多席，票有效但打标 `same_vendor`，且要**全票一致**才放行；回执与 `result.md` 会写明「本卡放行不含跨厂商证据」。买到的只是「多次互相看不见的判断」，买不到「同一权重、同一盲区」之外的分布；新进程与独立上下文要卡上的命令自己做到，本件看不出来。`single_model_serial` 则完全只作建议。
+16. **`status` 的航海日志是显示层**：只加不换，事实行与 `--json` 不变；`--plain` 可关。
+
+17. **克苏鲁彩蛋是确定性显示层**：航程中途约 4%、搁浅约 22% 的卡会多一行「异象」；seed 由 `task_id＋state＋停因` 哈希，同一状态永远同一句（⛔ 不是真随机，⛔ 不进裁决、`--json`／`--plain`／回执里都没有）。`AURORA_CTHULHU=always|never` 可强制。
 
 ## 许可
 
-**Apache License 2.0**，全文见 [`LICENSE`](LICENSE)，版权归属见 [`NOTICE`](NOTICE)。
-
-选 Apache 2.0 而非 MIT，是因为它把两件事写死了，而这两件事对本 skill 是实质的：
-
-- **专利授权（§3）**：贡献者明确授予使用者专利许可。
-- **署名与改动标注（§4）**：分发时必须保留版权声明、许可全文与 NOTICE；修改过的文件必须显著标注改动。
-
-**署名要求**（§4 的具体落法）：使用、修改、分发时，保留 `Copyright (c) 2026 L4ST-afk`、保留 [`LICENSE`](LICENSE) 全文、保留 [`NOTICE`](NOTICE)；改过本仓内容再分发，在改动处注明你改了什么。
-
-Apache 2.0 不授予商标权（§6）——「天明渡」「Aurora」这两个名字不随代码许可一并授权。
+Apache License 2.0。详情见 `LICENSE.txt` 与 `NOTICE`。

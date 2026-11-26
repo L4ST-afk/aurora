@@ -38,7 +38,7 @@ MAX_BYTES = 5 * 1024 * 1024
 REQUIRED_FILES = [
     "SKILL.md",
     "README.md",
-    "LICENSE",
+    "LICENSE.txt",
     "scripts/aurora.py",
     "scripts/selftest.py",
     "tasks.example.json",
@@ -243,14 +243,86 @@ def check_p7():
                 + pack_lines
                 + find_lines,
             )
+
+        # 2026-11-25 补：P7 第一版只查文件名（mcp.json / .perch），漏了「内容里的宿主残留」。
+        # 外发件里出现本机绝对路径或宿主配置根，等于把写作者的机器布局带出去——
+        # 对读者无用，对作者是泄露。判「需补件」。
+        leaks = scan_host_leaks(unpacked)
+        if leaks:
+            return (
+                False,
+                [f"解包面文档里泄露宿主残留 {len(leaks)} 处（期望 0）"]
+                + [f"  {path}:{ln}  {text}" for path, ln, text in leaks]
+                + pack_lines
+                + find_lines,
+            )
+
         return (
             True,
-            [f"调 pack.py 打包→解包，find 计数 = {count}（期望 0），P7 达标"]
+            [f"调 pack.py 打包→解包，find 计数 = {count}（期望 0），"
+             f"内容泄露 0 处，P7 达标"]
             + pack_lines
             + find_lines,
         )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# 内容里的宿主残留：本机绝对路径 + 宿主配置根
+# ⛔ 判据是「泄露了写作者的机器布局」，不是「出现了斜杠路径」。
+# 所以示例/占位符不算：`/Users/someone/`、`<配置根>`、`~/` 开头的通用示例都是给别人看的。
+HOST_LEAK_PATTERNS = [
+    (re.compile(r"/Users/(?!someone\b|you\b|example\b|username\b)[A-Za-z0-9._-]+/"),
+     "本机绝对路径"),
+    (re.compile(r"/home/(?!someone\b|you\b|example\b|username\b)[A-Za-z0-9._-]+/"),
+     "本机绝对路径"),
+    (re.compile(r"[A-Za-z]:\\\\Users\\\\(?!someone\b|you\b|example\b)[A-Za-z0-9._-]+"),
+     "本机绝对路径"),
+]
+
+# 只扫这些后缀的文本文件
+SCAN_SUFFIXES = {".md", ".txt", ".json", ".py", ".sh", ".yml", ".yaml", ".toml"}
+
+# 宿主配置根：只认「~/<具体宿主目录>/」，不认泛指的 ~/.local 之类安装位置
+HOST_ROOT_RE = re.compile(r"~/\.(orca|dsh|copilot|codex|claude|config/opencode)/")
+
+# 允许出现宿主配置根的文件：这些是「告诉用户怎么装」的说明书，
+# 里面的 `~/.claude/settings.json` 是给读者用的通用路径，不是作者的本机布局。
+# ⛔ 只放行这几个文件，别把整类都放行——否则真泄露也看不见。
+HOST_ROOT_ALLOWLIST = {
+    "scripts/hooks/install.py",     # 用法示例
+    "scripts/check_delivery.py",    # 本闸自己的正则字面量（自指，不是泄露）
+}
+
+
+def scan_host_leaks(root: Path) -> list[tuple[str, int, str]]:
+    """扫解包后的文本文件，找本机绝对路径与宿主配置根。
+
+    返回 [(相对路径, 行号, 命中片段)]。⛔ 只报不改。
+    """
+    hits = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in SCAN_SUFFIXES:
+            continue
+        rel = str(p.relative_to(root))
+        allow_host_root = rel in HOST_ROOT_ALLOWLIST
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for pat, label in HOST_LEAK_PATTERNS:
+                m = pat.search(line)
+                if m:
+                    hits.append((rel, lineno, f"[{label}] {m.group(0)}"))
+                    break
+            else:
+                if allow_host_root:
+                    continue
+                m = HOST_ROOT_RE.search(line)
+                if m:
+                    hits.append((rel, lineno, f"[宿主配置根] {m.group(0)}"))
+    return hits
 
 
 # ---------------------------------------------------------------- 5. 禁用词扫描

@@ -1,24 +1,7 @@
-天明渡 Aurora
-Copyright (c) 2026 L4ST-afk
+天明渡Aurora
+Copyright 2026
 
-This product is licensed under the Apache License, Version 2.0.
-The full licence text is in LICENSE.
+This project is independently designed and maintained for controlled
+long-running engineering execution.
 
----
-
-本作品以 Apache License 2.0 发布，许可全文见 LICENSE。
-
-本仓为长程执行 skill：夜里跨会话继续实现、测试、修复和审查，每轮停下来等人工验收。
-约束来自写在卡上的验收命令与人工 commit 门，而不是模型自觉。
-
-本仓不含第三方资产、代码或字体文件，故无第三方许可需要随附。
-
----
-
-Trademark notice: Apache License 2.0 does not grant trademark rights (§6).
-The names 天明渡 and Aurora, and any associated marks, are not licensed with
-the text and may not be used to endorse or promote derived works without
-separate permission.
-
-商标声明：Apache License 2.0 不授予商标权（§6）。「天明渡」「Aurora」及相应用名
-不随正文许可一并授权，未经另行许可不得用于背书或推广衍生作品。
+Licensed under the Apache License, Version 2.0.
