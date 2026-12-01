@@ -6,7 +6,7 @@
 > Before pointing it at your real repository: run one full chain in a scratch repo (`aurora status` → `aurora run --task`) and confirm the sign-off gate and receipts behave as you expect.
 > Issues are welcome. We would rather publish slowly than pretend this is stable.
 
-<img src="assets/cover.jpg" alt="Tianmingdu Aurora — the white-hulled steamer Minzhu crossing a star-swirled night sea toward daybreak: a red moon and gold star-glints above ink-blue swells, the route and the word AURORA reflected in the water" width="720">
+<img src="assets/cover.jpg" alt="Tianmingdu Aurora — a copperplate night-voyage engraving: a red crescent and gold star-glints in a star-swirled sky, the white-hulled steamer Minzhu with a red flag on an ink-blue sea, giant AURORA and Tianmingdu lettering showing through the water, four lines of verse at lower right" width="720">
 
 > 午发麻行，夜入溟沧；
 > 雾深迷向，塔影为航；

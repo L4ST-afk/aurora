@@ -2691,6 +2691,108 @@ def _silence_kill(command=None):
         return SILENCE_KILL
 
 
+# 空转判死（2026-12-01，用户令「在航中途某个角色失效就自动降级，别等空航」）：
+# 缓冲型通道（perch --json 之类）既不看 stdout 静默、又只受阶段总超时（常见 1 小时）约束，
+# 于是一条挂死的通道能把整趟船陪站一小时才判红——这才是「等空航」的真正成本。
+# 现在改看**物证**：stdout 有没有新字节、整组子进程 CPU 时间有没有涨、工作树有没有落盘。
+# 三样都静止超过阈值 ⇒ 判空转、收工、交给降级链。
+PROGRESS_KILL = 420          # 缓冲型通道：7 分钟既无输出也无落盘 ⇒ 判空转
+PROGRESS_SAMPLE = 10         # 每 10 秒采一次物证（ps 与 git 都便宜）
+
+
+def _stall_kill(command=None):
+    """空转判死（秒）。0 或负数＝关掉这层。
+
+    ⛔ 只对**缓冲型**通道默认开（`--json` 那种）：流式命令自有静默判死，再加一层会误杀。
+    卡或环境可用 AURORA_PROGRESS_KILL 覆盖；卡面 `stall_kill_seconds` 亦可。
+    """
+    try:
+        if command and re.search(r"(^|[\s;&|/])perch(\.exe)?\s", str(command) + " ") \
+                and "--json" in str(command):
+            return int(os.environ.get("AURORA_PROGRESS_KILL") or PROGRESS_KILL)
+        return int(os.environ.get("AURORA_PROGRESS_KILL_STREAM") or 0)
+    except (TypeError, ValueError):
+        return PROGRESS_KILL
+
+
+def _proc_group_cpu(pid):
+    """整组子进程累计 CPU 秒（ps 的 pgid=pid）。查不到返回 None，⛔ 不抛。"""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pgid=,time="], capture_output=True,
+                             text=True, timeout=8).stdout
+    except Exception:  # noqa: BLE001
+        return None
+    total, found = 0.0, False
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            if int(parts[0]) != pid:
+                continue
+        except ValueError:
+            continue
+        found = True
+        try:
+            sec = 0.0
+            for seg in parts[1].split(":"):
+                sec = sec * 60 + float(seg)
+            total += sec
+        except ValueError:
+            pass
+    return total if found else None
+
+
+def _tree_sig(path):
+    """工作树「有没有落盘」的粗指纹：改动文件数 + 最新 mtime + 总字节。
+
+    优先走 git（实现阶段 cwd 就是 worktree，最准也最快）；不是仓才退回遍历，
+    且遍历**限深限时**：看门狗自己的采样绝不能比它监视的进程还慢（实测 /tmp 全量
+    遍历一次 40 秒，等于把判死窗口整段吞掉）。返回 None＝这次采不到。
+    """
+    try:
+        if not path:
+            return None
+        p = Path(path)
+        if not p.is_dir():
+            return None
+        r = subprocess.run(["git", "-C", str(p), "status", "--porcelain"],
+                           capture_output=True, text=True, timeout=8)
+        if r.returncode == 0:
+            lines = r.stdout.splitlines()
+            return "git:%d:%d" % (len(lines), hash("\n".join(lines)) & 0xFFFFF)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        started = time.monotonic()
+        newest, total, seen = 0.0, 0, 0
+        stack = [(str(path), 0)]
+        while stack and seen <= 3000 and time.monotonic() - started < 2.0:
+            d, depth = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            for e in entries:
+                seen += 1
+                if seen > 3000:
+                    break
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name not in {".git", "node_modules", "__pycache__"} and depth < 3:
+                            stack.append((e.path, depth + 1))
+                        continue
+                    st = e.stat()
+                except OSError:
+                    continue
+                newest = max(newest, st.st_mtime)
+                total += st.st_size
+        return "walk:%d:%.1f:%d" % (seen, newest, total)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+
 def _command_env(command, env=None):
     # Perch hardcodes a 20-minute idle stop; buffered runs should use the stage timeout.
     child_env = dict(os.environ if env is None else env)
@@ -4660,6 +4762,15 @@ STUCK_META = {
                                      "① 修首选（豆包开 js_toggle／MiniMax 打开 App 刷新 token）；"
                                      "② 或给该席补 fallback 链；③ 或临时 crew assign 换一席。"
                                      "⛔ 别去改代码——代码没问题，是通道起不来"),
+    # 2026-12-01 加（用户令「中途角色失效要自动降级」）：实现席既没报错也没落盘，
+    # 是空转被看门狗收工（且降级链也没接住）。与 step_fail 分开：后者有退出码可查，
+    # 这条连退出码都没有——查的是通道订阅／额度／网关排队。
+    "sailor_stall": ("awaiting_agent", "实现席空转：既不输出也不落盘，被空转看门狗收工"
+                                      "（降级链也没接住）。"
+                                      "① 换一条能出声的通道（crew assign sailor）；"
+                                      "② 或调 AURORA_PROGRESS_KILL 放宽阈值；"
+                                      "③ 查该通道是不是在网关排队／额度耗尽。"
+                                      "⛔ 别去改代码——它连一行都没写"),
     # 2026-11-27 加：闸红但属登记/编码类琐碎事项。活没干错，是手续没走完。
     # 与 tests_fail 分开记，是为了让「搁浅」这个词不再误导人以为活没干完。
     "tests_fail_trivial": ("rework", "琐碎失败：活没干错，是登记手续没走完"
@@ -6354,6 +6465,12 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
         # 轮询等：每 0.5s 看一眼「子进程还吐字吗」。静默超 AURORA_SILENCE_KILL 就先收工，
         # ⛔ 不再干等 timeout_seconds（实测 30 分钟零输出，人只能陪站）。
         kill_after = _silence_kill(command)
+        # 空转判死（2026-12-01）：缓冲型通道的 stdout 静默是常态，但「三样物证全静止」
+        # 就不是慢而是死了。⛔ 与静默判死是两条独立的闸，谁先命中谁收工。
+        stall_after = _stall_kill(command)
+        stall_state = {"last": time.monotonic(), "cpu": None, "sig": None,
+                       "next": time.monotonic() + PROGRESS_SAMPLE}
+        stalled_for = None
         watch_deadline = time.monotonic() + timeout
         timed_out = False
         silenced_for = None
@@ -6367,10 +6484,32 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                 if kill_after > 0 and idle >= kill_after:
                     silenced_for = idle
                     break
+                if stall_after > 0 and now >= stall_state["next"]:
+                    stall_state["next"] = now + PROGRESS_SAMPLE
+                    _moved = False
+                    if idle < PROGRESS_SAMPLE:          # stdout 有新字节
+                        _moved = True
+                    _cpu = _proc_group_cpu(proc.pid)
+                    if stall_state["cpu"] is None:
+                        _moved = True                   # 第一次采样只立基线，⛔ 别拿它判死
+                    elif _cpu is not None and _cpu - stall_state["cpu"] > 0.2:
+                        _moved = True
+                    stall_state["cpu"] = _cpu
+                    _sig = _tree_sig(cwd)
+                    if stall_state["sig"] is None:
+                        _moved = True                   # 同上：基线那一拍不算静止
+                    elif _sig is not None and _sig != stall_state["sig"]:
+                        _moved = True
+                    stall_state["sig"] = _sig
+                    if _moved:
+                        stall_state["last"] = now
+                    elif now - stall_state["last"] >= stall_after:
+                        stalled_for = now - stall_state["last"]
+                        break
                 if now >= watch_deadline:
                     timed_out = True
                     break
-        if timed_out or silenced_for is not None:
+        if timed_out or silenced_for is not None or stalled_for is not None:
             if proc is not None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -6398,7 +6537,11 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                     pass
             state_ref["done"] = True
             reader.join(timeout=2)
-            if silenced_for is not None:
+            if stalled_for is not None:
+                head = (f"stall_timeout: 子进程 {_human_dur(stalled_for)} 既没有输出、也没有落盘、"
+                        f"CPU 也不再涨（阈值 {stall_after}s），已终止。"
+                        "⛔ 这条通道在空转：立刻交给降级链，别等阶段总超时")
+            elif silenced_for is not None:
                 head = (f"silence_timeout: 子进程 {_human_dur(silenced_for)} 没吐一个字"
                         f"（阈值 {kill_after}s），已终止。"
                         "⛔ 静默≠慢：先确认这一席是不是根本不干活")
@@ -6422,6 +6565,8 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                 "timeout": True,
                 "silence_timeout": silenced_for is not None,
                 "silenced_seconds": round(silenced_for or 0, 1),
+                "stall_timeout": stalled_for is not None,
+                "stalled_seconds": round(stalled_for or 0, 1),
                 "output_lines": output_lines,
                 "output": head + "\n" + finish_output("".join(buf), keep)[0],
                 "dropped_head_chars": dropped_head[0],
@@ -7646,6 +7791,8 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         # 判据：**探活只在真失败之后做**——先按卡上的命令跑，`step` 非零才去试 fallback。
         # 这样「通道好」的路径零额外成本，「通道坏」的路径才付一次探活钱。
         _implement_fallbacks = []
+        _tried_fb = set()          # 本趟船已试过的降级通道（⛔ 不反复试同一条）
+        _degraded_this_attempt = False   # 每轮最多就地降级一次，⛔ 无限换下去
         _implement_current_sailor = None
         _original_sailor = None
         _active_sailor = None
@@ -7811,6 +7958,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                     cost=effective_cost, ceiling=cost_ceiling)
                 break
             run_index = len(attempts) + 1
+            _degraded_this_attempt = False   # 每轮重置：一轮内最多就地降级一次
             # attempt 是**本段**里的第几次尝试（跨 run 连号）：resume 接着数，⛔ 不从头数。
             attempt = attempts_used + run_index
             stage = "implement" if run_index == 1 else "fix"
@@ -7901,6 +8049,59 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                             % step.get("exit"), event="sailor_channel_suspect")
                 if run_index == 1:
                     implementation = step
+                # 航中就地降级（2026-12-01 加，用户令「中途某个角色失效就自动降级，别等空航」）：
+                # 旧版的 fallback 只写在**停船那一刻**（attempts 用尽之后），于是坏通道在
+                # 第 1、2、3 轮被反复重跑，人看到的就是「一路等空航」。现在这一步失败
+                # （含被空转看门狗判死）当场换链上的下一条，只重跑**实现**这一段，
+                # ⛔ 不重跑 build/test，⛔ 不改卡上定义。
+                if (not step.get("ok")) and not step.get("skipped") \
+                        and _implement_fallbacks and not _degraded_this_attempt:
+                    _degraded_this_attempt = True
+                    try:
+                        import crew as _crewmid
+                        _mid_cands = []
+                        for _i, _alt in enumerate(_implement_fallbacks, 1):
+                            _mcmd = (_alt.get("fix_command") if run_index > 1 else None) \
+                                or _alt.get("command")
+                            if _mcmd and _mcmd not in _tried_fb:
+                                _mid_cands.append((_i, _alt, _mcmd))
+                        _mid_res = {}
+
+                        def _mid_probe(_i, _alt):
+                            _c = dict(_alt, role="sailor")
+                            try:
+                                _mid_res[_i] = _crewmid.probe_role(_c)
+                            except Exception:  # noqa: BLE001
+                                _mid_res[_i] = {"ok": False}
+
+                        _mthreads = [threading.Thread(target=_mid_probe, args=(_i, _alt), daemon=True)
+                                     for _i, _alt, _mcmd in _mid_cands]
+                        for _t in _mthreads:
+                            _t.start()
+                        for _t in _mthreads:
+                            _t.join(timeout=200)
+                        for _i, _alt, _mcmd in _mid_cands:
+                            if (_mid_res.get(_i) or {}).get("ok") is not True:
+                                log(directory, "航中降级候选第 %d 条探活未过（%s）⇒ 看下一条"
+                                    % (_i, (_mid_res.get(_i) or {}).get("reason") or "未说明"),
+                                    event="sailor_mid_degrade_skip")
+                                continue
+                            _tried_fb.add(_mcmd)
+                            log(directory,
+                                "航中降级：第 %d 轮水手通道%s ⇒ 就地换 fallback 第 %d 条（%s）重跑实现"
+                                % (run_index,
+                                   ("空转判死" if step.get("stall_timeout") or step.get("silence_timeout")
+                                    else "退出 %s" % step.get("exit")),
+                                   _i, (_alt.get("model") or "?")),
+                                event="sailor_mid_degrade")
+                            step = run_stage_command(directory, task, stage, _mcmd,
+                                                     worktree_path, counts_toward_ready=False,
+                                                     deadline=deadline)
+                            _active_sailor = dict(_alt)
+                            _schedule_sailor_recovery()
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        log(directory, "航中降级跳过：%s" % exc)
             save_task(repo, task, "testing", worktree=worktree, branch=branch)
             build_result = run_stage_command(directory, task, "build", build, worktree_path,
                                              counts_toward_ready=True, deadline=deadline)
@@ -8379,31 +8580,64 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                             % (_got.get("reason") or "未说明"))
                 except Exception as exc:  # noqa: BLE001
                     log(directory, "当前水手接管跳过：%s" % exc)
-            if not step_ok_now and _implement_fallbacks and run_index == 1:
+            # 降级链（2026-12-01 放宽，用户令「中途失效就自动降级，别等空航」）：
+            # 旧版只在 run_index==1 试 fallback，于是第一轮通道挂了之后，第 2、3 轮
+            # 仍按原命令重跑——同一根坏通道把人耗到 max_attempts 用尽，等于「等空航」。
+            # 现在每轮都可降级；已试过的通道记在 _tried_fb 里，⛔ 不在同一趟船里反复试同一个。
+            if not step_ok_now and _implement_fallbacks:
                 try:
                     import crew as _crewmod2
+                    _why = ("空转/静默判死" if step.get("stall_timeout") or step.get("silence_timeout")
+                            else "跑挂（exit=%s）" % step.get("exit"))
+                    # 并行探活（2026-12-01）：串行探 3 条候选＝最多白等 9 分钟（每条上限 180s），
+                    # 那还是「等空航」。改成一齐探、按链序取第一条通过的，最坏只等一条的时间。
+                    _cands = []
                     for _i, _alt in enumerate(_implement_fallbacks, 1):
-                        _cand = dict(_alt)
-                        _cand["role"] = "sailor"
+                        _alt_cmd = (_alt.get("fix_command") if run_index > 1 else None) \
+                            or _alt.get("command")
+                        if _alt_cmd and _alt_cmd not in _tried_fb:
+                            _cands.append((_i, _alt, _alt_cmd))
+                    _probe_res = {}
+
+                    def _probe_one(_i, _alt):
+                        _c = dict(_alt)
+                        _c["role"] = "sailor"
                         try:
-                            _got = _crewmod2.probe_role(_cand)
+                            _probe_res[_i] = _crewmod2.probe_role(_c)
                         except Exception:  # noqa: BLE001
-                            _got = {"ok": False}
+                            _probe_res[_i] = {"ok": False}
+
+                    _probers = [threading.Thread(target=_probe_one, args=(_i, _alt), daemon=True)
+                                for _i, _alt, _cmd in _cands]
+                    for _t in _probers:
+                        _t.start()
+                    for _t in _probers:
+                        _t.join(timeout=200)
+                    for _i, _alt, _alt_cmd in _cands:
+                        _got = _probe_res.get(_i) or {"ok": False, "reason": "探活未回"}
                         if _got.get("ok") is True:
+                            _tried_fb.add(_alt_cmd)
                             log(directory,
-                                "卡上 implement_command 跑挂了（exit=%s）⇒ 换 crew fallback 第 %d 条重试"
-                                % (step.get("exit"), _i))
-                            step = run_stage_command(directory, task, stage, _alt.get("command"),
+                                "水手通道%s ⇒ 第 %d 轮自动降级到 crew fallback 第 %d 条（%s）重跑"
+                                % (_why, run_index, _i, (_alt.get("model") or "?")))
+                            step = run_stage_command(directory, task, stage, _alt_cmd,
                                                      worktree_path, counts_toward_ready=False,
                                                      deadline=deadline)
                             step_ok_now = bool(step.get("ok"))
+                            step["degraded_from"] = _active_sailor or _original_sailor
                             _active_sailor = dict(_alt)
                             _schedule_sailor_recovery()
                             break
+                        else:
+                            log(directory, "降级候选第 %d 条探活未过（%s）⇒ 看下一条"
+                                % (_i, _got.get("reason") or "未说明"),
+                                event="sailor_degrade_skip")
                 except Exception as exc:  # noqa: BLE001
                     log(directory, "卡上命令的 fallback 重试跳过：%s" % exc)
             if not step_ok_now:
                 blocking_stage = "step_fail"
+                if step.get("stall_timeout"):
+                    blocking_stage = "sailor_stall"
                 # 2026-11-28 加（用户令「全批」）：`step_fail` 分两态。
                 # 现场：61127MA（skills-disk-reclaim-p1）17 条验收全落、三席调研留档在、
                 # cache-report.py 能跑，但实现器 EXIT=2 ⇒ 报 step_fail，人看到会去查通道，
