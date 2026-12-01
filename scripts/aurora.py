@@ -807,29 +807,31 @@ def cmd_wait(repo, task_id, timeout=3600.0, interval=5.0, as_json=False):
     `--interval` 有下限 1s（acceptance 底线三）：⛔ 忙等。
     """
     interval = max(1.0, float(interval))
-    deadline = time.monotonic() + max(0.0, float(timeout))
+    timeout_seconds = max(0.0, float(timeout))
+    started = time.monotonic()
+    deadline = started + timeout_seconds
     state, record = task_state_now(repo, task_id)
     if state is None:
         raise AuroraError(
             f"task not initialized: {task_id}",
             fix="先 `aurora status` 看有哪些卡；没跑过 run 的卡没有 task.json",
         )
-    waited = 0.0
+    measure_wait = timeout_seconds > 0 and state not in TERMINAL_STATES
     while state not in TERMINAL_STATES:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(interval, remaining))
-        waited += interval
         state, record = task_state_now(repo, task_id)
         if state is None:
             break
+    waited = round(time.monotonic() - started, 1) if measure_wait else 0.0
     if state in TERMINAL_STATES:
         reason = ((record.get("evidence") or {}).get("reason")
                   if isinstance(record.get("evidence"), dict) else None)
         if as_json:
             print(json.dumps({"task": task_id, "state": state, "reason": reason,
-                              "waited_s": round(waited, 1), "terminal": True},
+                              "waited_s": waited, "terminal": True},
                              ensure_ascii=False, indent=2))
         else:
             print("状态 %s%s" % (state, ("（%s）" % reason) if reason else ""))
@@ -838,13 +840,13 @@ def cmd_wait(repo, task_id, timeout=3600.0, interval=5.0, as_json=False):
               if isinstance(record.get("evidence"), dict) else None)
     if as_json:
         print(json.dumps({"task": task_id, "state": state, "reason": reason,
-                          "waited_s": round(waited, 1), "terminal": False,
+                          "waited_s": waited, "terminal": False,
                           "timeout_s": timeout}, ensure_ascii=False, indent=2))
         return EXIT_WAIT_TIMEOUT
     print("状态 %s%s" % (state or "未知", ("（%s）" % reason) if reason else ""))
-    print("未到终态（等了 %ss，上限 %ss）。建议：aurora status --task %s 看卡在哪；"
+    print("未到终态（等了 %gs，上限 %gs）。建议：aurora status --task %s 看卡在哪；"
           "aurora logs --task %s --tail 20 看最后几行；要接着等就加大 --timeout"
-          % (int(waited), int(timeout), task_id, task_id))
+          % (waited, float(timeout), task_id, task_id))
     return EXIT_WAIT_TIMEOUT
 
 
