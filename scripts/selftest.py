@@ -220,6 +220,8 @@ def _sparse_worktree_probe(root):
     root.mkdir(parents=True, exist_ok=True)
     git(root, "init", "-q", ".")
     write(root / "README.md", "root\n")
+    workflow = ".github/workflows/ci.yml"
+    write(root / workflow, "name: test\n")
     write(root / "skills" / "Target" / "SKILL.md", "# target\n")
     write(root / "skills" / "Target" / "scripts" / "a.py", "print(1)\n")
     write(root / "skills" / "Target" / "references" / "r.md", "# ref\n")
@@ -253,6 +255,18 @@ def _sparse_worktree_probe(root):
         ("B4 稀疏检出后 status 仍干净（否则脏保护会把每张卡判成有改动）",
          git(wt, "status", "--porcelain").stdout.strip() == ""),
     ]
+    for index, allowed_path in enumerate((workflow, "./" + workflow), 1):
+        dotdir, _branch, dotdir_mode, dotdir_scope = aurora.create_worktree(
+            root, f"sparse-dotdir-{index}", {"allowed_paths": [allowed_path]},
+        )
+        checked_out = dotdir / workflow
+        checks.append((
+            f"B4 相对点目录保持稀疏且检出目标（{allowed_path}）",
+            dotdir_mode == "sparse" and dotdir_scope == [".github/workflows"]
+            and checked_out.is_file() and checked_out.read_text(encoding="utf-8") == "name: test\n"
+            and not (dotdir / "skills").exists()
+            and git(dotdir, "status", "--porcelain").stdout.strip() == "",
+        ))
     # 2026-12-01（61128VG 事故）：rebase 只在 worktree 里真存在时才改写。
     # 原版无条件改写 ⇒ 稀疏 worktree 里没有的脚本被指成不存在的路径 ⇒ python 0.025 s
     # exit 2 ⇒ 评审席集体 unknown ⇒ 判 reviewer_unavailable（看着像通道坏）。
