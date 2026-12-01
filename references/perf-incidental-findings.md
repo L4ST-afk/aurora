@@ -66,7 +66,7 @@ FAIL resume plan preserves logical identity and reruns every gate
 **现象**：第一版基线自检跑到 `selftest.py:3964` 读 `wv/evidence/receipt.json` 时
 `FileNotFoundError`，整轮 `SELFTEST_INCONCLUSIVE reason=runner_exception`，**没到 SUMMARY**。
 
-**原因**：那一轮是**边改边跑**——自检跑到一半，工作树里的文件被我改了，自检自己的夹具跟着变。
+**原因**：那一轮是**边改边跑**——自检跑到一半，工作树里的文件已被改过，自检自己的夹具跟着变。
 不是自检的 bug，是**测量装置没自证**。
 
 **规矩（已写进 `perf-baseline.md` §6）**：基线必须在**冻结的树**上跑。做法是
