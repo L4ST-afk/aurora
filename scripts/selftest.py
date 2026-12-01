@@ -2144,24 +2144,35 @@ def main():
         write(meter_repo / "tasks.json", json.dumps({"tasks": [meter_card]}))
         run(meter_repo, "init", "--file", "tasks.json")
         run(meter_repo, "run", "--task", "metered")
-        write(meter_repo / "usage.jsonl", "\n".join([
-            json.dumps({"task_id": "metered", "stage": "implement", "cost": 0.4}),
-            json.dumps({"task_id": "metered", "stage": "review", "usage": {"cost": 0.1}}),
-            json.dumps({"task_id": "other", "stage": "implement", "cost": 9.9}),
-        ]) + "\n")
+        usage_rows = [
+            {"task_id": "metered", "stage": "implement", "cost": 0.4},
+            {"task_id": "metered", "stage": "review", "usage": {"cost": 0.1}},
+            {"task_id": "other", "stage": "implement", "cost": 9.9},
+        ]
+        usage_rows.extend({"task_id": "metered", "stage": "review", "cost": 0.0000004}
+                          for _ in range(10))
+        write(meter_repo / "usage.jsonl", "\n".join(map(json.dumps, usage_rows)) + "\n")
         meter = subprocess.run(
             [sys.executable, str(AURORA), "--repo", str(meter_repo), "meter", "--task", "metered", "--log", "usage.jsonl"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
-        receipt = json.loads((meter_repo / ".aurora" / "tasks" / "metered" / "evidence" / "receipt.json").read_text())
+        meter_evidence = meter_repo / ".aurora" / "tasks" / "metered" / "evidence"
+        receipt = json.loads((meter_evidence / "receipt.json").read_text())
+        report_path = meter_evidence / "meter.json"
+        meter_report = json.loads(report_path.read_text()) if report_path.exists() else {}
         total += 1; passed += test(
             "meter backfills observed cost without touching arbitration",
             meter.returncode == 0
-            and receipt.get("cost_observed") == 0.5
+            and receipt.get("cost_observed") == 0.500004
             and receipt.get("state") == "ready_to_commit"
             and receipt.get("cost") is None
             and receipt.get("cost_source") == "unknown"
-            and (meter_repo / ".aurora" / "tasks" / "metered" / "evidence" / "meter.json").exists()
+            and report_path.exists()
+        )
+        total += 1; passed += test(
+            "meter rounds stage totals after summing matched entries",
+            meter_report.get("by_stage") == {"implement": 0.4, "review": 0.100004}
+            and meter_report.get("entries") == 12 and meter_report.get("skipped") == 1,
         )
 
 
