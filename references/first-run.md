@@ -28,8 +28,8 @@
 **随口说角色（1.22.0）**：`crew assign --say "船长用 gemini" --say "大副随便"` 就行，不必记全名也不必拼命令。
 `crew models` 认当前 harness、现取清单、按角色推荐；⛔ 只给候选不判可用，清单外的名字照样能填。见 `references/crew.md`。
 
-**多 harness 探活（1.23.0）**：船员可以分走不同通道（perch／`:8994` relay／opencode），探活按命令内容认 harness、
-各读各的落档字段，⛔ 不共用 perch 的 `contextSnapshot` 假设。有的通道（opencode）回执不带模型身份 ⇒
+**多 harness 探活（1.23.0）**：船员可以分走不同通道（perch／`:8994` relay／通用 CLI 宿主），探活按命令内容认 harness、
+各读各的落档字段，⛔ 不共用 perch 的 `contextSnapshot` 假设。有的通道（通用 CLI 宿主）回执不带模型身份 ⇒
 标 `landing_unverifiable`：**放行但记账，不冒充核过、也不当不可用废掉席位**。见 `references/crew.md`。
 
 **豆包 harness（1.26.1）**：船员可以走豆包桌面 App——角色命令里字面出现 `cli-anything-doubao` 即认成 `doubao`，

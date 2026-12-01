@@ -7009,14 +7009,14 @@ def main():
     total += 1; passed += test(
         "GUI 水手席（loomy GUI）探活只报「待核」不冒充落档：--probe 的 model 必须留空",
         json.loads(_sp.run(
-            [sys.executable, str(Path(__file__).resolve().parent / "loomy_seat.py"), "--probe"],
+            [sys.executable, str(Path(__file__).resolve().parent / "gui_seat.py"), "--probe"],
             capture_output=True, text=True,
             env=dict(os.environ, AUR_TIER="GLM-5.3-Flash")).stdout.split("__AUR_LANDING__")[-1]
         )["model"] == "",
     )
     total += 1; passed += test(
         "水手席被当实现器调用时不静默退 0（退 3 并说明「器要写 implementer: host」）",
-        _sp.run([sys.executable, str(Path(__file__).resolve().parent / "loomy_seat.py")],
+        _sp.run([sys.executable, str(Path(__file__).resolve().parent / "gui_seat.py")],
                        capture_output=True, text=True).returncode == 3,
     )
     total += 1; passed += test(

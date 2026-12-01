@@ -61,7 +61,7 @@
 | dsh（DeepSeek Harness，本机 0.2.2-rc.5） | L3（经桥接插件） | `<配置根>/dsh/cordis.patch.yml` 装 `@deepseek-ai/dsh-hooks-claude-code`，`configPath` 指向上表的 json ⇒ **不是原生同名机制，是兼容层** |
 | Copilot CLI | L3 | `<配置根>/copilot/hooks/orca.json`：`SessionStart`／`SessionEnd`… 事件名与 Claude 系**不完全同名**，见下节映射 |
 | Codex | L2 | `<配置根>/codex/config.toml` 只有 `notify = […, 'turn-ended']`：一轮结束打个点，没有工具前置拦截面 |
-| opencode（本机 v2.2.7） | L1 | `<配置根>/opencode/plugins/*.js` 插件 API（本机 Orca 状态插件已在用 `hookEventName: PermissionRequest`／`AskUserQuestion`） |
+| 通用 CLI 宿主（本机 v2.2.7） | L1 | `<配置根>/通用 CLI 宿主/plugins/*.js` 插件 API（本机 Orca 状态插件已在用 `hookEventName: PermissionRequest`／`AskUserQuestion`） |
 | 无钩子的宿主／裸 CLI | L0 | 只能走第五节的垫片 |
 
 ⚠️ 这几档是**读配置得出的能力判断**，不代表我在这四家里真拦住过一次越界动作（见第四节）。

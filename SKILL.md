@@ -127,7 +127,7 @@ aurora improve verify
 **先选执行权限**：向导首屏提醒「最好开放 YOLO／自动批准」，否则会多次停下等批准、看起来像卡住；边界见 [first-run](references/first-run.md)。
 **必须先有船员**：`setup.py` 不许静默跳过角色问话（没船长＝闸是装饰，2026-11-25 真事故）；选角存
 `.aurora/crew.json`、`run` 前自动深度探活，三态分开（无评审无豁免⇒拦／卡级 `approval_policy=none`⇒放行但警告／自带评审⇒不拦）。
-探活只认回执里落档的 `provider/modelId`，⛔ 不看退出码与 `ok:true`；通道不报身份（opencode／豆包）记
+探活只认回执里落档的 `provider/modelId`，⛔ 不看退出码与 `ok:true`；通道不报身份（通用 CLI 宿主／豆包）记
 `landing_unverifiable`（放行记账，不冒充核过）。取值只走命名参数，`--dry-run` 在写文件那一层验收，
 重复接入默认拒、`--force` 保留你自己加的卡。首次问答（`--interview`）产出草卡不并库。
 
@@ -137,7 +137,7 @@ aurora improve verify
 循环 ⛔ 不跑命令、不假装实现成功，等 `evidence/implement.done.json`（`files_changed`／`gates`／`why_host`；
 可选 `worktree_fingerprint`）到场再 `run --task <id> --resume` 续 build/test/评审；没交接单就停 `implementing`、退出码 3、`result.md` 写明缺什么）／
 两者都没有（预检拒 `adapter_missing`）。交接单在跳过实现器航道前先过 schema 与可声明的指纹校验；
-坏单记 `host_handoff_invalid`，旧单未声明指纹仍可走但记 `fingerprint_verified=false`。为什么要有第二种：实测外部慢脑（Loomy 脑＋oc 手）每回合约 2 分钟，
+坏单记 `host_handoff_invalid`，旧单未声明指纹仍可走但记 `fingerprint_verified=false`。为什么要有第二种：实测外部慢脑（GUI 通道 脑＋oc 手）每回合约 2 分钟，
 伪 TTY ＋ `--auto` 能落盘，但 1800s 也走不到「写文件」那一步 ⇒ 它当脑不当手。`timeout_seconds < 3600` 且实现器是外部模型时
 `dry-run` 出 `slow_brain_timeout` 警告（不拦，只提醒这钱大概率白花）。
 
