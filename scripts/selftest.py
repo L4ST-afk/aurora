@@ -2131,6 +2131,28 @@ def main():
             argc.returncode == 0 and "4/5" in argc.stdout
         )
 
+        dispatch_repo = Path(tmp).resolve() / "meter"
+        dispatch_repo.mkdir()
+        git(dispatch_repo, "init", "-q")
+        write(dispatch_repo / "cards.json", json.dumps({"tasks": [dict(base, id="meter")]}))
+        run(dispatch_repo, "init", "--file", "cards.json")
+        selected = run(dispatch_repo, "status", "--task", "meter", "--json")
+        total += 1; passed += test(
+            "a task named meter is a status argument, not a subcommand",
+            selected.returncode == 0 and json.loads(selected.stdout)["id"] == "meter",
+        )
+        for args in (["--quiet", "--repo=meter", "setup"], ["--repo", "meter", "setup"],
+                     ["setup", "--repo=meter"]):
+            setup_dry_run = subprocess.run(
+                [sys.executable, str(AURORA), *args, "--dry-run", "--yes", "--no-probe", "--force"],
+                cwd=dispatch_repo.parent, capture_output=True, text=True,
+            )
+            total += 1; passed += test(
+                f"setup uses the selected repository with {' '.join(args)}",
+                setup_dry_run.returncode == 0
+                and str(dispatch_repo / ".aurora" / "tasks.json") in setup_dry_run.stdout,
+            )
+
         # opt-in 计量（2026-11-23 加）：只回填 cost_observed，⛔ 不改 state/ready/cost
         meter_repo = Path(tmp) / "meterrepo"
         meter_repo.mkdir()

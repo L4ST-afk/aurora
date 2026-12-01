@@ -11132,31 +11132,14 @@ def build_parser():
     approve_parser.add_argument("--paths", default="", help="涉及的路径，逗号分隔")
     approve_parser.add_argument("--ttl", type=int, default=900, help="凭证有效秒数（默认 900）")
     sub.add_parser("selftest")
+    for verb in PASSTHROUGH:
+        sub.add_parser(verb, add_help=False)  # 选项与 --help 都留给子脚本。
     return parser
 
 
-# 透传入口（2026-11-23 加）：setup / meter 的参数空间原样交给子脚本。
-# ⛔ 不塞进上面的解析器——argparse 的 REMAINDER 在子命令后遇选项会吞参数，
-#    而且自己的 flag 一旦重名，就会把子脚本的语义搅乱（「取值走命名参数」那课）。
+# 主解析器只识别这些命令的位置，具体参数由各脚本解析。
 PASSTHROUGH = {"setup": "setup.py", "meter": "aurora_meter.py",
                "verify-lite": "check_lite.py", "verify-skill": "check_skill.py"}
-
-
-def maybe_passthrough(repo):
-    argv = sys.argv[1:]
-    for verb, script in PASSTHROUGH.items():
-        if verb in argv:
-            idx = argv.index(verb)
-            head, rest = argv[:idx], argv[idx + 1:]
-            if "--repo" in head:
-                repo = Path(head[head.index("--repo") + 1]).resolve()
-            elif "--repo" in rest:
-                repo = Path(rest[rest.index("--repo") + 1]).resolve()
-            else:
-                # 与主入口同一条规矩（D3）：没给 --repo 就向上找已有库，⛔ 不在子目录开平行库。
-                repo = find_store_root(Path.cwd()) or Path.cwd().resolve()
-            return passthrough(script, repo, rest)
-    return None
 
 
 def passthrough(script_name, repo, rest):
@@ -11165,7 +11148,7 @@ def passthrough(script_name, repo, rest):
         print(f"{script_name} missing", file=sys.stderr)
         return 2
     argv = list(rest)
-    if "--repo" not in argv:
+    if not any(arg == "--repo" or arg.startswith("--repo=") for arg in argv):
         argv = ["--repo", str(repo)] + argv
     return subprocess.run([sys.executable, str(script), *argv], check=False).returncode
 
@@ -11696,11 +11679,15 @@ def cmd_crew(repo: Path, args) -> int:
 
 
 def main():
-    # 透传要在解析器之前：否则形如 `aurora.py setup --yes` 会先被主讲机解析器判成未知参数。
-    early = maybe_passthrough(Path("."))
-    if early is not None:
-        return early
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args, rest = parser.parse_known_args()
+    if args.command in PASSTHROUGH:
+        # 子命令之后的参数才属于子脚本；命令之前的未知全局选项仍按原 CLI 报错。
+        if not rest or rest == sys.argv[-len(rest):]:
+            repo = Path(args.repo).resolve() if args.repo else find_store_root(Path.cwd()) or Path.cwd()
+            return passthrough(PASSTHROUGH[args.command], repo, rest)
+    if rest:
+        parser.error("unrecognized arguments: " + " ".join(rest))
     # 全局 --json 与子命令 --json 用不同 dest，避免 argparse 同名覆盖；这里合并成一个事实。
     args.json = bool(getattr(args, "json", False) or getattr(args, "json_sub", False))
     # 实时航海日志：默认开（打到 stderr）。--json 时关掉——stdout 要留给机器读的 JSON，
