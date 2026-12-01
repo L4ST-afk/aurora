@@ -19,11 +19,11 @@
   `posix.stat` 单函数 53 080 次、自耗时 0.208 s，是**全 profile 自耗第一**。
 - **复现命令**：
   ```
-  python3 -X importtime skills/天明渡Aurora/scripts/aurora.py --repo /Users/nath/dia-skills status
+  python3 -X importtime skills/天明渡Aurora/scripts/aurora.py --repo <库> status
   ```
   进程内归因（import 在 profile 之外，避开 runpy 陷阱）：
   ```
-  # 见 perf-baseline.md §3.1 的 prof2.py 写法
+  # 见 perf-baseline.md「profile 采样」一节的 prof2.py 写法
   ```
 - **影响面**：`status`（2 次）、`status --json`（1 次）、`status --quiet`（0 次，走 `quiet_first_screen` 提前 return）。
   每次调用扫 12 194 个文件 ≈ 26 000 次 `stat`。
@@ -52,7 +52,7 @@
   import importlib.util,sys,io,contextlib
   from collections import Counter
   A="skills/天明渡Aurora/scripts/aurora.py"
-  sys.argv=[A,"--repo","/Users/nath/dia-skills","status"]
+  sys.argv=[A,"--repo","<库>","status"]
   spec=importlib.util.spec_from_file_location("am",A); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
   paths=[]; orig=m.read_json
   m.read_json=lambda p:(paths.append(str(p)),orig(p))[1]
@@ -87,7 +87,7 @@
   `runtime_policy` 12.3 ms，`improvement` 8.3 ms，`executor` 6.8 ms。
 - **复现命令**：
   ```
-  python3 -X importtime skills/天明渡Aurora/scripts/aurora.py --repo /Users/nath/dia-skills --version 2>&1 \
+  python3 -X importtime skills/天明渡Aurora/scripts/aurora.py --repo <库> --version 2>&1 \
     | sort -t'|' -k2 -rn | head -25
   ```
 - **影响面**：**每一条**主路径（每条命令都冷启动一次）。这是唯一「对所有命令都收税」的热点。
@@ -101,7 +101,7 @@
 - **坏值出生点**：`scripts/aurora_capacity.py:706` 的 `Path(path).stat()`——15 741 次；
   配合 `:719` 的 `footprint_mb`（15 次）与 `os.walk`（2 354 次）逐文件量坞位。
 - **症状**：`preflight` 中位 847.8 ms，`aurora_capacity.plan` cumulative 0.873 s。
-- **复现命令**：`python3 /tmp/prof2.py preflight`（写法见 perf-baseline.md §3.3）
+- **复现命令**：`python3 /tmp/prof2.py preflight`（写法见 perf-baseline.md「profile 采样」一节）
 - **影响面**：`preflight` 主路径。
 - **该改成惰性／缓存／降频？** → **不许修**。本卡 forbidden 第 2 条明令：
   「不重写并行容量与批次机制（1.30.16 已落地）——本卡只许读 `aurora_capacity.py` 与

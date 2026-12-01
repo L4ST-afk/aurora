@@ -16,9 +16,9 @@
 
     "test_groups": [
       {"name": "rassarpa", "cmd": ["python3","-m","unittest","discover","-s","tests","-q"],
-       "cwd": "/Users/nath/gitty/rassarpa", "tier": "fast"},
+       "cwd": "~/gitty/rassarpa", "tier": "fast"},
       {"name": "vudgio-slow", "cmd": ["python3","-m","unittest","-q","test_take_shots"],
-       "cwd": "/Users/nath/gitty/vudgio", "tier": "slow"}
+       "cwd": "~/gitty/vudgio", "tier": "slow"}
     ]
 
 三条编排规则：
