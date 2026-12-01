@@ -96,22 +96,22 @@ class ViewLogicTest(unittest.TestCase):
         self.assertEqual(aurora_view._STATE_CACHE, {})
 
     def test_actual_sailor_comes_from_ledger_not_current_crew(self):
-        """卡内旧 Perch 命令不能被当前 wb 水手覆盖；fallback 以账本最后一条为准。"""
+        """卡内旧命令不能被当前水手覆盖；fallback 以账本最后一条为准。"""
         (self.repo / ".aurora" / "tasks.json").write_text(
             json.dumps({"tasks": [{"id": "demo"}]}), encoding="utf-8")
         (self.directory / "task.json").write_text(json.dumps({
             "id": "demo", "state": "stuck", "implementer": "crew",
-            "implement_command": "perch run \"x\" --model auto --json",
-            "sailor_model": {"provider": "perch", "model": "auto"},
+            "implement_command": "sx run \"x\" --model auto --json",
+            "sailor_model": {"provider": "sx", "model": "auto"},
         }), encoding="utf-8")
         (self.evidence / "ledger.jsonl").write_text(
-            json.dumps({"stage": "implement", "command": "perch run \"x\" --model auto --json",
+            json.dumps({"stage": "implement", "command": "sx run \"x\" --model auto --json",
                         "at": "2026-11-29T00:41:36Z", "elapsed_seconds": 2}) + "\n",
             encoding="utf-8")
         with patch.object(aurora_view, "collect_crew", return_value=[{
                 "key": "sailor", "provider": "wb", "model": "glm-5.4"}]):
             result = aurora_view.collect_state(self.repo)["tasks"][0]
-        self.assertEqual(result["actual_sailor"], "perch/auto")
+        self.assertEqual(result["actual_sailor"], "sx/auto")
         self.assertEqual(result["current_sailor"], "wb/glm-5.4")
         self.assertEqual(result["actual_sailor_source"], "ledger")
         self.assertTrue(result["sailor_differs_from_current"])

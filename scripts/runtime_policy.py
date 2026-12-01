@@ -30,15 +30,26 @@ ENGINE_ARTIFACTS = frozenset({
 })
 _ENGINE_ARTIFACTS = ENGINE_ARTIFACTS
 
-# Tool/runtime directories are matched against every path segment.  In
-# particular, .perch is recognized below skills/<name>/, not only at repo root.
+# Tool/runtime directories are matched against every path segment, so a tool dir
+# is recognized below skills/<name>/ too, not only at repo root.
+# 具体有哪些「工具自建目录」由本机配置给（`tool_dirs`），仓里不点具体产品名。
+def _configured_tool_dirs() -> list[str]:
+    """本机配置里的工具自建目录（`channels.tool_dirs()`）；读不到就当没有。"""
+    try:
+        import channels  # noqa: PLC0415  （同目录模块，按需导入以免循环）
+        return [str(d) for d in channels.tool_dirs()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 _TOOL_RUNTIME_DIRS = frozenset({
     # 2026-12-01（61128VG 实测）：`.aurora/` 是引擎自己的运行时目录（`progress.md`／回执／
     # worktree 内的引擎状态），工具一开就写。旧版不认它 ⇒ `git status --ignored` 里出现
     # `.aurora/` ⇒ 提交闸报 `ignored_path_outside_allowlist: .aurora/` 直接卡死提交。
-    # 判据与 2026-11-28 的 `.perch/` 同款：**工具自建的运行时目录不是实现器的改动**。
+    # 判据与 2026-11-28 那批工具目录同款：**工具自建的运行时目录不是实现器的改动**。
     ".aurora",
-    ".perch", ".claude", ".cursor", ".idea", ".vscode",
+    *[d.strip("/") for d in _configured_tool_dirs()],
+    ".claude", ".cursor", ".idea", ".vscode",
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
     ".ipynb_checkpoints", ".gradle", ".tox",
     "node_modules", ".venv", "venv", "env", "vendor",
@@ -632,17 +643,17 @@ def _self_test():
           and resumed_event["launch_id"] == resumed["launch_id"]
           and resumed_event["run_id"] != resumed_event["launch_id"])
 
-    nested = classify_path("skills/天明渡Aurora/.perch/mcp.json",
+    nested = classify_path("skills/天明渡Aurora/.claude/mcp.json",
                            allowed_paths=("skills/天明渡Aurora/",),
                            repo_base="/repo")
-    check("nested .perch is tool runtime", nested["category"] == "tool_runtime")
+    check("nested tool dir is tool runtime", nested["category"] == "tool_runtime")
     check("nested .aurora is not blanket-ignored",
           classify_path("skills/天明渡Aurora/.aurora/tasks/x/task.json",
                         allowed_paths=("skills/天明渡Aurora/",),
                         repo_base="/repo")["category"] == "business")
-    protected = classify_path("skills/天明渡Aurora/.perch/mcp.json",
+    protected = classify_path("skills/天明渡Aurora/.claude/mcp.json",
                               allowed_paths=("skills/天明渡Aurora/",),
-                              protected_paths=("skills/天明渡Aurora/.perch/",),
+                              protected_paths=("skills/天明渡Aurora/.claude/",),
                               repo_base="/repo")
     check("protected outranks runtime", protected["category"] == "protected")
     check("unknown is not default-allowed",
@@ -659,7 +670,7 @@ def _self_test():
           parsed == ["space name\n.txt", "new name\n.py", "old name\n.py",
                      "copy new.py", "copy old.py"])
     filtered = normalize_fingerprint_entries(
-        [*parsed, "skills/X/.perch/state.json", "evidence/receipt.json",
+        [*parsed, "skills/X/.claude/state.json", "evidence/receipt.json",
          "evidence/fixture.json", "protected/keep.py"],
         allowed_paths=("evidence/", "protected/"),
         protected_paths=("protected/",), repo_base="/repo")

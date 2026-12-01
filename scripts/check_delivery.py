@@ -7,7 +7,7 @@
 1. 体量闸     剔除 ignore 规则后的文件数与字节数，对照上限（200 文件 / 5 MB），超了报红并说明超在哪
 2. 交付面闸   必需文件齐不齐（缺一个报红）
 3. 引用闸     SKILL.md 与 README*.md 的 markdown 链接 + 反引号路径，断链报红并列出
-4. P7 闸      调 pack.py 打包→解包→find mcp.json/.perch 计数必须为 0（原始输出打印）
+4. P7 闸      调 pack.py 打包→解包→find mcp.json/工具目录 计数必须为 0（原始输出打印）
 5. 禁用词扫描 SKILL.md、README*.md、references/** 命中即逐条列出 file:line（只报不改文档）
 
 用法：python3 scripts/check_delivery.py（无需参数）
@@ -224,7 +224,8 @@ def check_p7():
         with tarfile.open(out_tar, "r:gz") as tar:
             tar.extractall(unpacked, filter="data")
 
-        find_cmd = f'find "{unpacked}" \\( -name mcp.json -o -name .perch \\) | wc -l'
+        _tool_names = " -o ".join(f'-name "{d.strip("/")}"' for d in _tool_dirs_for_pack())
+        find_cmd = f'find "{unpacked}" \\( -name mcp.json -o {_tool_names} \\) | wc -l'
         fp = subprocess.run(find_cmd, shell=True, capture_output=True, text=True)
         raw = fp.stdout.strip()
         find_lines = [
@@ -244,7 +245,7 @@ def check_p7():
                 + find_lines,
             )
 
-        # 2026-11-25 补：P7 第一版只查文件名（mcp.json / .perch），漏了「内容里的宿主残留」。
+        # 2026-11-25 补：P7 第一版只查文件名（mcp.json / 工具目录），漏了「内容里的宿主残留」。
         # 外发件里出现本机绝对路径或宿主配置根，等于把写作者的机器布局带出去——
         # 对读者无用，对作者是泄露。判「需补件」。
         leaks = scan_host_leaks(unpacked)
@@ -284,6 +285,15 @@ HOST_LEAK_PATTERNS = [
 SCAN_SUFFIXES = {".md", ".txt", ".json", ".py", ".sh", ".yml", ".yaml", ".toml"}
 
 # 宿主配置根：只认「~/<具体宿主目录>/」，不认泛指的 ~/.local 之类安装位置
+def _tool_dirs_for_pack() -> list[str]:
+    """打包面要剔除的工具目录（与 pack.py 同源：本机 `tool_dirs`）。"""
+    try:
+        import channels  # noqa: PLC0415
+        return [str(d) for d in channels.tool_dirs()]
+    except Exception:  # noqa: BLE001
+        return [".claude/", ".cursor/", ".idea/", ".vscode/"]
+
+
 HOST_ROOT_RE = re.compile(r"~/\.(orca|dsh|copilot|codex|claude)/")
 
 # 允许出现宿主配置根的文件：这些是「告诉用户怎么装」的说明书，

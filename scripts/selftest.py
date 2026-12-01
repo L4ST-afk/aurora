@@ -39,9 +39,11 @@ _CHANNEL_HOME = Path(tempfile.mkdtemp(prefix="aurora-channels-"))
             "relay": "http://127.0.0.1:9/messages",
             "relay_health": "http://127.0.0.1:9/health",
             "app_key_env": "AURORA_TEST_APP_KEY", "app_key": "selftest"},
+    "tool_dirs": [".sx/", ".claude/", ".cursor/", ".idea/", ".vscode/"],
     "harnesses": {
-        "perch": {"kind": "json_snapshot", "name": "Perch CLI",
-                  "tiers": ["standard", "standard 1m", "pro", "pro 1m", "auto"]},
+        "sx": {"kind": "json_snapshot", "name": "夹具·快照型",
+               "tiers": ["standard", "standard 1m", "pro", "pro 1m", "auto"],
+               "capability": {"flag": "--mode", "allow": ["agents", "plan"], "deny": ["ask"]}},
         "hx": {"kind": "json_cli", "name": "夹具·结构化流"},
         "hy": {"kind": "plain", "name": "夹具·纯正文"},
         "hz": {"kind": "marked", "name": "夹具·标记型"},
@@ -4368,7 +4370,7 @@ def main():
         return lambda *a, **k: (stdout_text, "", 0)
 
     # 探活命令要带 --model 才会被构造（真实角色命令都带）
-    probe_cmd = 'perch run "长任务" --model gemini-4-hydrogen --json'
+    probe_cmd = 'sx run "长任务" --model gemini-4-hydrogen --json'
     crewmod._run_streaming = _stub(fake_ok)
     r_match = crewmod.probe_model(probe_cmd, slot_match["model"])
     crewmod._run_streaming = _stub(fake_fallback)
@@ -4394,9 +4396,9 @@ def main():
 
     # (h) 评审席跑在 --mode ask 里必须被拦：没有读/跑工具，只能说「看不到不能判」，
     #     但退出码仍是 0，legacy_all 会把「进程退出了」读成「评审通过了」。
-    ask_cap = crewmod.probe_review_capability('perch run "评审" --mode ask --json')
-    agents_cap = crewmod.probe_review_capability('perch run "评审" --mode agents --json')
-    bare_cap = crewmod.probe_review_capability('perch run "评审" --json')
+    ask_cap = crewmod.probe_review_capability('sx run "评审" --mode ask --json')
+    agents_cap = crewmod.probe_review_capability('sx run "评审" --mode agents --json')
+    bare_cap = crewmod.probe_review_capability('sx run "评审" --json')
     total += 1; passed += test(
         "a reviewer without file or command tools is refused",
         ask_cap.get("ok") is False and "ask" in (ask_cap.get("reason") or "")
@@ -4426,7 +4428,7 @@ def main():
     git(cap_repo, "commit", "-q", "-m", "base")
     cap_card = dict(base, id="capgate", max_attempts=1, approval_policy="legacy_all",
                     allowed_paths=["src/"], protected_paths=[".env"],
-                    review_commands=['perch run "评审" --mode ask --json'])
+                    review_commands=['sx run "评审" --mode ask --json'])
     write(cap_repo / "tasks.json", json.dumps({"tasks": [cap_card]}))
     run(cap_repo, "init", "--file", "tasks.json")
     cap_run = run(cap_repo, "run", "--task", "capgate")
@@ -4502,7 +4504,7 @@ def main():
     )
 
     # (h9) 探活替换要能处理含内嵌引号的任务串（2026-11-25 修）。
-    tricky = ('perch run "读文件，末行输出 JSON：{\\"verdict\\":\\"pass\\"}" '
+    tricky = ('sx run "读文件，末行输出 JSON：{\\"verdict\\":\\"pass\\"}" '
               '--model gemini-4-hydrogen --mode agents --json < /dev/null')
     rebuilt = crewmod._build_probe_command(tricky)
     total += 1; passed += test(
@@ -4513,15 +4515,16 @@ def main():
         and "verdict" not in rebuilt
     )
 
-    # (h10) harness 检测要认出 perch 并给出候选（2026-11-25 加，用户令）。
+    # (h10) harness 检测要认出 sx 并给出候选（2026-11-25 加，用户令）。
     #       ⛔ 只给候选，不判可用——真落档要 crew probe 跑一次回执。
     import crew_harness
     hs = crew_harness.detect_harnesses()
     cur = crew_harness.current_harness()
     if not hs:
         # CI 的 runner 上没有任何 CLI 席位，这条不是回归，是没东西可认——照实跳过。
+        total += 1
         skip_test("harness detection finds at least one harness and names the current one",
-                  "本机没装任何可认的 CLI 席位（perch 等），无候选可验")
+                  "本机没装任何可认的 CLI 席位（sx 等），无候选可验")
     else:
         total += 1; passed += test(
             "harness detection finds at least one harness and names the current one",
@@ -4562,7 +4565,7 @@ def main():
     )
 
     # (h13) 长输出要头尾都留（2026-11-25 加）。
-    #       实测：`perch run --json` 把正文放前、contextSnapshot 放后，
+    #       实测：`sx run --json` 把正文放前、contextSnapshot 放后，
     #       旧版 output[-8000:] 只留尾部 ⇒ 评审说了什么被 token 统计挤掉。
     #       ⛔ 评审的理由比它的 token 数重要。
     _body = "评审结论：verdict: pass\n"
@@ -4635,27 +4638,27 @@ def main():
         and "不该等到这一步" not in _buf3.getvalue()
     )
 
-    _perch_env = os.environ.get("AURORA_PERCH_SILENCE_KILL")
+    _sx_env = os.environ.get("AURORA_SNAPSHOT_SILENCE_KILL")
     try:
-        os.environ.pop("AURORA_PERCH_SILENCE_KILL", None)
+        os.environ.pop("AURORA_SNAPSHOT_SILENCE_KILL", None)
         total += 1; passed += test(
-            "perch 缓冲 JSON 不因 stdout 静默被误杀，只受阶段总超时约束",
-            aurora._silence_kill('perch run "做事" --json') == 0
+            "sx 缓冲 JSON 不因 stdout 静默被误杀，只受阶段总超时约束",
+            aurora._silence_kill('sx run "做事" --json') == 0
             and aurora._silence_kill('python3 worker.py') > 0,
         )
-        os.environ["AURORA_PERCH_SILENCE_KILL"] = "7"
+        os.environ["AURORA_SNAPSHOT_SILENCE_KILL"] = "7"
         total += 1; passed += test(
-            "perch 缓冲 JSON 仍允许显式覆盖静默窗口",
-            aurora._silence_kill('perch run "做事" --json') == 7,
+            "sx 缓冲 JSON 仍允许显式覆盖静默窗口",
+            aurora._silence_kill('sx run "做事" --json') == 7,
         )
     finally:
-        if _perch_env is None:
-            os.environ.pop("AURORA_PERCH_SILENCE_KILL", None)
+        if _sx_env is None:
+            os.environ.pop("AURORA_SNAPSHOT_SILENCE_KILL", None)
         else:
-            os.environ["AURORA_PERCH_SILENCE_KILL"] = _perch_env
+            os.environ["AURORA_SNAPSHOT_SILENCE_KILL"] = _sx_env
 
     # (h24b) 空转判死（2026-12-01 加，用户令「中途角色失效就自动降级，别等空航」）：
-    #   缓冲型通道（perch --json）既不被静默判死、又只受阶段总超时约束，一条挂死的通道
+    #   缓冲型通道（sx --json）既不被静默判死、又只受阶段总超时约束，一条挂死的通道
     #   能把整趟船陪站一小时。现在改看物证：stdout／CPU／落盘三样全静止 ⇒ 判空转收工。
     #   ⛔ 反向用例同样重要：在悄悄落盘的命令**不许**被判死，否则会把真在干活的席砍掉。
     _pk_env = os.environ.get("AURORA_PROGRESS_KILL")
@@ -4663,14 +4666,14 @@ def main():
         os.environ["AURORA_PROGRESS_KILL"] = "3"
         total += 1; passed += test(
             "空转判死：缓冲型通道三样物证全静止即收工，远早于阶段总超时",
-            aurora._stall_kill('perch run "做事" --json') == 3
+            aurora._stall_kill('sx run "做事" --json') == 3
             and aurora._stall_kill("python3 worker.py") == 0,
         )
         _t0 = time.monotonic()
-        _st = aurora.run_command('sleep 30; perch run "做事" --json', "/tmp", 120, echo=False)
+        _st = aurora.run_command('sleep 30; sx run "做事" --json', "/tmp", 120, echo=False)
         _st_elapsed = time.monotonic() - _t0
         total += 1; passed += test(
-            "空转判死：挂死的 perch 通道在阈值后被杀，回执留 stall_timeout",
+            "空转判死：挂死的 sx 通道在阈值后被杀，回执留 stall_timeout",
             _st.get("stall_timeout") is True
             and _st_elapsed < 30
             and "stall_timeout" in (_st.get("output") or ""),
@@ -4679,7 +4682,7 @@ def main():
         _tmp_w.mkdir(exist_ok=True)
         _writer = (f'python3 -c "import time,pathlib\nfor i in range(4):\n'
                    f'    pathlib.Path(\'{_tmp_w}/w.txt\').write_text(str(i))\n'
-                   f'    time.sleep(3)"; : perch run --json')
+                   f'    time.sleep(3)"; : sx run --json')
         _wr = aurora.run_command(_writer, str(_tmp_w), 60, echo=False)
         total += 1; passed += test(
             "空转判死：悄悄落盘的命令不被误杀（有物证就不算空转）",
@@ -4692,13 +4695,13 @@ def main():
             os.environ["AURORA_PROGRESS_KILL"] = _pk_env
 
     _patched_env = aurora._command_env(
-        'perch run "做事" --json',
+        'sx run "做事" --json',
         {"NODE_OPTIONS": "--max-old-space-size=4096", "KEEP": "1"},
     )
     _plain_env = aurora._command_env("python3 worker.py", {"KEEP": "1"})
     total += 1; passed += test(
-        "Perch 子进程注入空闲看门狗补丁且不污染其它命令",
-        "perch_idle_patch.mjs" in _patched_env.get("NODE_OPTIONS", "")
+        "快照型执行器子进程注入空闲看门狗补丁且不污染其它命令",
+        "snapshot_idle_patch.mjs" in _patched_env.get("NODE_OPTIONS", "")
         and "--max-old-space-size=4096" in _patched_env.get("NODE_OPTIONS", "")
         and _patched_env.get("KEEP") == "1"
         and _plain_env == {"KEEP": "1"},
@@ -4721,7 +4724,7 @@ def main():
         and "中间截掉" in _kept            # 明确说了截了多少
     )
 
-    # (h16) 第六层：`perch run --json` 的正文在 assistantText，不在 contextSnapshot
+    # (h16) 第六层：`sx run --json` 的正文在 assistantText，不在 contextSnapshot
     #       （2026-11-25 加）。实测 contextSnapshot 占 96% 体积，只截头尾会把正文整段丢掉。
     _fat = json.dumps({
         "ok": True, "status": "ok", "assistantText": "评审：pass，理由三条。",
@@ -4863,19 +4866,19 @@ def main():
     )
 
     # (h21) 三种 harness 探活（2026-11-25 加，用户令换船员）：
-    #       大副 cli-M3 走 :8994 relay、二副 perch ds-flash、水手 oc spark。
-    #       ⛔ 探活只认各自回执的落档字段，不共用 perch 的 contextSnapshot 假设。
+    #       大副 cli-M3 走 :8994 relay、二副 sx ds-flash、水手 oc spark。
+    #       ⛔ 探活只认各自回执的落档字段，不共用 sx 的 contextSnapshot 假设。
     _relay_ep = json.loads((_CHANNEL_HOME / "channels.json").read_text(encoding="utf-8"))["cli"]["relay"]
     relay_cmd = ('AUR_PROMPT="你是评审席" python3 -c \'import json,urllib.request;'
                  f'urllib.request.urlopen("{_relay_ep}")\'')
     oc_cmd = 'hx run --standalone --model gui/sp-x2 --format json "做事"'
-    perch_cmd = 'perch run "做事" --model ds-v4.1-flash --json'
+    sx_cmd = 'sx run "做事" --model ds-v4.1-flash --json'
     cli_cmd = 'hy exec --model cli/mx-3 "做事"'
     total += 1; passed += test(
         "harness is detected from command content, not role name or declared model",
         crewmod._harness_of(relay_cmd) == "relay"
         and crewmod._harness_of(oc_cmd) == "hx"
-        and crewmod._harness_of(perch_cmd) == "perch"
+        and crewmod._harness_of(sx_cmd) == "sx"
         and crewmod._harness_of(cli_cmd) == "hy"
     )
     # relay 落档标记：只认 __AUR_LANDING__ 行，正文里的 JSON 不算
@@ -4898,12 +4901,12 @@ def main():
         and "无法核落档" in (r_oc.get("reason") or "")
     )
     # 2026-11-28 用户令水手改 wb/gl-5.4：hx 的工作目录由 run_command(cwd=...)
-    # 传入，⛔ 不支持 perch 的 --cwd。探活命令必须保留新模型且不带这个异 harness 参数。
+    # 传入，⛔ 不支持 sx 的 --cwd。探活命令必须保留新模型且不带这个异 harness 参数。
     _wb_cmd = ('hx run "做事" --model wb/gl-5.4 '
                '--standalone --auto --format json < /dev/null')
     _wb_probe = crewmod._build_probe_command(_wb_cmd) or ""
     total += 1; passed += test(
-        "hx 水手探活保留 wb/gl-5.4，且不混用 perch --cwd",
+        "hx 水手探活保留 wb/gl-5.4，且不混用 sx --cwd",
         "--model wb/gl-5.4" in _wb_probe and "--cwd" not in _wb_probe
         and "--standalone --auto" in _wb_probe,
     )
@@ -5535,16 +5538,16 @@ def main():
     # ── 宿主实现模式 + 桥的能力豁免（2026-11-26 加）────────────────────
     # 事故：水手席（桌面脑 + CLI 手）两次 run 都零落盘，最后一次跑满 1800s 超时。
     # 于是加两件：卡可声明 implementer=host（循环等交接单，不假装实现成功）；
-    # 评审桥不再被 --mode 判据误杀（`--provider perch` 里的 perch 是参数值，不是执行器）。
+    # 评审桥不再被 --mode 判据误杀（`--provider snapshot` 里的 snapshot 是参数值，不是执行器）。
     sys.path.insert(0, str(SKILL_ROOT / "scripts"))
     import crew as _crew
     bridge_cmd = ("python3 " + str(SKILL_ROOT / "scripts" / "review_bridge.py")
-                  + " --provider perch --model ds-v4.1-flash --reviewer-id second --evidence auto")
-    total += 1; passed += test("capability: review_bridge.py is not mistaken for perch --mode ask",
+                  + " --provider snapshot --model ds-v4.1-flash --reviewer-id second --evidence auto")
+    total += 1; passed += test("capability: review_bridge.py is not mistaken for a snapshot exe --mode ask",
                                _crew.probe_review_capability(bridge_cmd).get("ok") is True)
-    raw_perch = 'perch run "读一下 diff" --model ds-v4.1-flash --json'
-    total += 1; passed += test("capability: a bare perch run without --mode is still refused",
-                               _crew.probe_review_capability(raw_perch).get("ok") is False)
+    raw_sx = 'sx run "读一下 diff" --model ds-v4.1-flash --json'
+    total += 1; passed += test("capability: a bare sx run without --mode is still refused",
+                               _crew.probe_review_capability(raw_sx).get("ok") is False)
 
     # 宿主模式单独开一个干净仓库：前面的用例故意把主仓库弄成「非 git 目录」验错误路径，
     # 在这里借用主仓库会拿到假红，红的原因跟被测行为无关。
@@ -5890,7 +5893,7 @@ def main():
         and "standard_fp" in ledger_text,
     )
 
-    # 盘上卡内命令换席，索引仍是旧命令 ⇒ 续跑必须读盘，不得再跑旧 Perch。
+    # 盘上卡内命令换席，索引仍是旧命令 ⇒ 续跑必须读盘，不得再跑旧 快照型。
     disk_card = dict(std_card, id="diskcmd", name="Disk command override",
                      test_command="python3 -c \"pass\"")
     diskrepo = Path(tmp) / "diskcmdrepo"
@@ -6762,7 +6765,7 @@ def main():
         _proc, _receipt, _fix_ran = _verdict_contract_run(
             "stop-" + _state + "-" + _fixture.split(".")[0], _fixture)
         total += 1; passed += test(
-            "非实质评审票立即停修并保留停因：" + _fixture_name,
+            "非实质评审票立即停修并保留停因：" + _fixture,
             _proc.returncode != 0 and not _fix_ran
             and _receipt.get("repair_allowed") is False
             and _receipt.get("review_stop_reason") == _state
@@ -7154,13 +7157,13 @@ def main():
             git(r, "config", "user.name", "Selftest")
         write(main_repo / "src" / "main.txt", "base\n")
         write(ext_repo / "README.md", "ext base\n")
-        write(ext_repo / ".gitignore", ".perch/\n.DS_Store\n")
+        write(ext_repo / ".gitignore", ".sx/\n.DS_Store\n")
         git(main_repo, "add", ".")
         git(main_repo, "commit", "-q", "-m", "base")
         git(ext_repo, "add", ".")
         git(ext_repo, "commit", "-q", "-m", "base")
-        # 工具自建目录（.perch/）与 macOS 元数据（.DS_Store）——今天各卡一次
-        write(ext_repo / ".perch" / "PERCH.md", "tool\n")
+        # 工具自建目录（.sx/）与 macOS 元数据（.DS_Store）——今天各卡一次
+        write(ext_repo / ".sx" / "GUIDE.md", "tool\n")
         write(ext_repo / ".DS_Store", "junk\n")
 
         ext_task = main_repo / "ext-task.json"
@@ -7196,8 +7199,8 @@ def main():
             and "README.md" in (git(ext_repo, "log", "-1", "--name-only").stdout or ""),
         )
         total += 1; passed += test(
-            "commit 排除工具自建目录：.perch/ 与 .DS_Store 不判越界、不进提交",
-            ".perch" not in (git(ext_repo, "log", "-1", "--name-only").stdout or "")
+            "commit 排除工具自建目录：.sx/ 与 .DS_Store 不判越界、不进提交",
+            ".sx" not in (git(ext_repo, "log", "-1", "--name-only").stdout or "")
             and ".DS_Store" not in (git(ext_repo, "log", "-1", "--name-only").stdout or ""),
         )
         total += 1; passed += test(
@@ -7314,6 +7317,7 @@ def main():
         if _before != 1:
             # runner 上进程表里认不到这只 GUI（无桌面会话／解释器路径不同），
             # ⛔ 不把它算成「关不掉」，也不假装验过了。
+            total += 1
             skip_test("GUI --stop 真能关：起一只、关掉、进程退出",
                       "本机进程表认不到刚起的 GUI（CI runner 无桌面会话），本条跳过")
         else:
@@ -7766,7 +7770,7 @@ def main():
     try:
         import crew as _crew_mod
         _fb_crew = {"sailor": {
-            "command": "perch run \"x\" --model auto --json",
+            "command": "sx run \"x\" --model auto --json",
             "fallback": [{"command": "hx run \"x\" --model gui2/gl-5.3",
                           "model": {"provider": "gui2", "model": "gl-5.3"}}]}}
         _orig_probe = _crew_mod.probe_role
@@ -7822,24 +7826,24 @@ def main():
 
     # (h27k) 换首选自动降位（2026-11-29 教师令：新模型当首选，旧首选进 fallback[0]）。
     try:
-        _slot = {"command": "perch A", "model": {"provider": "p", "model": "A"},
-                 "fallback": [{"command": "oc B"}, {"command": "perch C"},
+        _slot = {"command": "sx A", "model": {"provider": "p", "model": "A"},
+                 "fallback": [{"command": "oc B"}, {"command": "sx C"},
                               {"command": "m D"}, {"command": "q E"}, {"command": "r F"}]}
-        _r1 = _crew_mod.rotate_on_assign(_slot, "perch NEW",
+        _r1 = _crew_mod.rotate_on_assign(_slot, "sx NEW",
                                          {"provider": "p", "model": "NEW"})
         _fb = [a["command"] for a in _r1["fallback"]]
         total += 1; passed += test(
             "换首选降位：旧首选进 fallback[0]、旧链顺位后移、超 5 从尾部淘汰",
-            _r1["command"] == "perch NEW"
+            _r1["command"] == "sx NEW"
             and (_r1["model"] or {}).get("model") == "NEW"
-            and _fb == ["perch A", "oc B", "perch C", "m D", "q E"],
+            and _fb == ["sx A", "oc B", "sx C", "m D", "q E"],
         )
-        _r2 = _crew_mod.rotate_on_assign({"command": "perch A",
-                                          "fallback": [{"command": "perch A"}]},
-                                         "perch NEW")
+        _r2 = _crew_mod.rotate_on_assign({"command": "sx A",
+                                          "fallback": [{"command": "sx A"}]},
+                                         "sx NEW")
         total += 1; passed += test(
             "换首选降位：同命令不重复收，卡上没有 model 声明就不造 model",
-            [a["command"] for a in _r2["fallback"]] == ["perch A"]
+            [a["command"] for a in _r2["fallback"]] == ["sx A"]
             and not _r2.get("model"),
         )
     except Exception as exc:  # noqa: BLE001
@@ -8289,53 +8293,53 @@ def main():
             and _boundary_fp.startswith("sha256:")
             and _boundary_after["evidence_fingerprint"] != _boundary_fp,
         )
-        _perch_fail_repo = Path(tempfile.mkdtemp(prefix="aurora-review-perch-fail-"))
-        git(_perch_fail_repo, "init", "-q")
+        _sx_fail_repo = Path(tempfile.mkdtemp(prefix="aurora-review-sx-fail-"))
+        git(_sx_fail_repo, "init", "-q")
         for _i in range(320):
-            write(_perch_fail_repo / (
+            write(_sx_fail_repo / (
                 f"skills/demo/over-budget-object-{_i:03d}-" + ("x" * 72) + ".md"
             ), "甲\n")
-        _perch_calls = []
-        def _fake_perch(_model, _prompt, _timeout):
-            _perch_calls.append(_prompt)
+        _sx_calls = []
+        def _fake_snapshot(_model, _prompt, _timeout):
+            _sx_calls.append(_prompt)
             return json.dumps({"reviewer_id": "mate", "verdict": "pass", "reason": "证据齐"}, ensure_ascii=False), ""
         _old_cwd, _old_argv = os.getcwd(), sys.argv
         try:
-            os.chdir(_perch_fail_repo)
-            sys.argv = ["review_bridge.py", "--provider", "perch", "--model", "deepseek-v4.1-flash",
+            os.chdir(_sx_fail_repo)
+            sys.argv = ["review_bridge.py", "--provider", "snapshot", "--model", "deepseek-v4.1-flash",
                         "--reviewer-id", "mate", "--timeout", "300"]
-            with unittest.mock.patch.dict(os.environ, {"AURORA_REPO": str(_perch_fail_repo), "AURORA_TASK_ID": ""}), \
-                    unittest.mock.patch.object(_rb_pack, "ask_perch", side_effect=_fake_perch), \
-                    unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as _perch_out:
+            with unittest.mock.patch.dict(os.environ, {"AURORA_REPO": str(_sx_fail_repo), "AURORA_TASK_ID": ""}), \
+                    unittest.mock.patch.object(_rb_pack, "ask_snapshot", side_effect=_fake_snapshot), \
+                    unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as _sx_out:
                 _rb_pack.main()
         finally:
             os.chdir(_old_cwd)
             sys.argv = _old_argv
-        _perch_abstain = json.loads(_perch_out.getvalue().strip().splitlines()[-1])
+        _sx_abstain = json.loads(_sx_out.getvalue().strip().splitlines()[-1])
         total += 1; passed += test(
-            "perch 预算装不全证据时本地 abstain，不把残缺包送模型",
-            _perch_calls == [] and _perch_abstain["verdict"] == "abstain"
-            and _perch_abstain["coverage"]["ok"] is False,
+            "sx 预算装不全证据时本地 abstain，不把残缺包送模型",
+            _sx_calls == [] and _sx_abstain["verdict"] == "abstain"
+            and _sx_abstain["coverage"]["ok"] is False,
         )
-        _perch_repo = Path(tempfile.mkdtemp(prefix="aurora-review-perch-"))
-        git(_perch_repo, "init", "-q")
-        write(_perch_repo / "small.md", "HEAD\n完整小证据\nTAIL\n")
-        _perch_calls = []
+        _sx_repo = Path(tempfile.mkdtemp(prefix="aurora-review-sx-"))
+        git(_sx_repo, "init", "-q")
+        write(_sx_repo / "small.md", "HEAD\n完整小证据\nTAIL\n")
+        _sx_calls = []
         _old_cwd, _old_argv = os.getcwd(), sys.argv
         try:
-            os.chdir(_perch_repo)
-            sys.argv = ["review_bridge.py", "--provider", "perch", "--model", "deepseek-v4.1-flash",
+            os.chdir(_sx_repo)
+            sys.argv = ["review_bridge.py", "--provider", "snapshot", "--model", "deepseek-v4.1-flash",
                         "--reviewer-id", "mate", "--timeout", "300"]
-            with unittest.mock.patch.dict(os.environ, {"AURORA_REPO": str(_perch_repo), "AURORA_TASK_ID": ""}), \
-                    unittest.mock.patch.object(_rb_pack, "ask_perch", side_effect=_fake_perch):
+            with unittest.mock.patch.dict(os.environ, {"AURORA_REPO": str(_sx_repo), "AURORA_TASK_ID": ""}), \
+                    unittest.mock.patch.object(_rb_pack, "ask_snapshot", side_effect=_fake_snapshot):
                 _rb_pack.main()
         finally:
             os.chdir(_old_cwd)
             sys.argv = _old_argv
         total += 1; passed += test(
-            "perch 证据可完整装下时提示严格不超过 26k 且首尾可见",
-            len(_perch_calls) == 1 and len(_perch_calls[0]) <= 26000
-            and "HEAD" in _perch_calls[0] and "TAIL" in _perch_calls[0],
+            "sx 证据可完整装下时提示严格不超过 26k 且首尾可见",
+            len(_sx_calls) == 1 and len(_sx_calls[0]) <= 26000
+            and "HEAD" in _sx_calls[0] and "TAIL" in _sx_calls[0],
         )
         _resp = unittest.mock.Mock()
         _resp.read.return_value = json.dumps({
@@ -8866,7 +8870,7 @@ def main():
         total += 2; FAILED_NAMES.append("占位 pid 探活不可用：%s" % exc)
 
     # (h27m) 实现器退出码非 0 但四闸全绿＋交接单在 ⇒ 按已交付放行（2026-11-28，61128SA）。
-    #        perch Roost 周额度耗尽时实现器每轮退 1，而 build/test/review/goal 全绿、
+    #        sx Roost 周额度耗尽时实现器每轮退 1，而 build/test/review/goal 全绿、
     #        selftest 436/436、指纹稳定——旧版仍判 step_fail 停卡，人 resume 又重跑一次
     #        必然失败的实现器。判据：退出码是通道状态，四闸是活的状态，冲突时以活为准。
     # 2026-11-29 重写为**行为回归**：旧版只查源码里有没有 `step_exit_ignored` 这个字符串，

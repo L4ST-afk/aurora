@@ -48,7 +48,7 @@ LOCK_NAME = ".events.lock"
 LOG_DIR = "logs"
 KINDS = ("start", "impl", "fix", "build", "test", "goal", "review", "panel", "feedback", "exit")
 # ⛔ 只留尾巴是错的（2026-11-25 实测）：旧值 TAIL_BYTES=4096 只留最后 4096 字节，
-# `perch run --json` 的输出顺序是「正文在前、contextSnapshot 在后」，而 contextSnapshot 有几千字，
+# 快照型执行器（`run --json`）的输出顺序是「正文在前、contextSnapshot 在后」，而 contextSnapshot 有几千字，
 # 只留尾巴 ⇒ 评审席说了什么被整段挤掉，日志里只剩 token 统计。**评审的理由比它的 token 数重要。**
 # 改为头尾都留：头 60%、尾 40%，中间插一行说明截了多少字。
 KEEP_BYTES = 16000
