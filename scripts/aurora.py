@@ -4,22 +4,30 @@ import hashlib
 import json
 import os
 import re
+import socket
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
-VERSION = "1.29.4"
+VERSION = "1.35.0"
 
 # 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import crew
+import improvement
+import review_policy
+import runtime_policy
+import skillchain
 import filelock  # noqa: E402  （必须在 sys.path 调整之后）
 import executor as executor_layer  # noqa: E402  （executor 契约层，2026-11-25 落）
 STATE_STATES = {
@@ -31,7 +39,7 @@ STATE_STATES = {
 # 只能去 grep 中文日志。现在按停因细分，⛔ 不改任何裁决——码只是把既有结论翻译成机器可读的形式。
 #   0  成功（ready_to_commit / committed / 查询类命令正常返回）
 #   2  通用失败（旧口径保留，未细分的错误仍走这里）
-#   3  需要人工签字（commit 缺 --yes 或非交互终端）
+#   3  需要人工签字（commit 缺 --yes 或非交互终端；autocommit 条件不满足也走这里）
 #   4  预检拒（卡本身不成立，还没花钱）
 #   5  重试用尽（attempts_exhausted：测试红／评审红／目标未达成）
 #   6  越界（violations：改动越过 allowed_paths／protected_paths）
@@ -48,6 +56,8 @@ EXIT_LOCKED = 7
 EXIT_STATE_GATE = 8
 EXIT_ACCEPTANCE_CHANGED = 9
 EXIT_CLEAN_DIRTY = 10  # clean 遇到脏 worktree，原样保留（D3）
+EXIT_DELIVERY_PARTIAL = 11  # commit 已成功，但尚未接入正本
+EXIT_WAIT_TIMEOUT = 4  # `wait` 等到超时仍未到终态（与 EXIT_PREFLIGHT 同值：都是「外部条件没到位」）
 
 # 停因 → 退出码。⛔ 未列出的停因落 EXIT_FAIL，不猜。
 REASON_EXIT = {
@@ -63,6 +73,7 @@ REASON_EXIT = {
     "reviews_vote": EXIT_ATTEMPTS,
     "goal": EXIT_ATTEMPTS,
     "cost_ceiling": EXIT_FAIL,
+    "delivery_partial": EXIT_DELIVERY_PARTIAL,
 }
 
 
@@ -91,8 +102,23 @@ def utc_now():
 
 
 def write_json(path, obj):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    payload = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    fd, tmp_name = tempfile.mkstemp(prefix=".%s." % path.name, dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
 
 
 def read_json(path):
@@ -207,6 +233,97 @@ def validate_task(task):
             raise ValueError("review_timeout_seconds must be a positive number")
     if task.get("approval_policy", "legacy_all") not in {"legacy_all", "majority", "none"}:
         raise ValueError("approval_policy must be legacy_all, majority or none")
+    # 技能连锁（1.30.11）：卡上 `skills` 是**建议位**，只递位置，⛔ 不进 ready 合取。
+    # 形状错了当场拒：这条清单会被拼成环境变量递给实现器，糊出来的东西它读不懂。
+    if "skills" in task:
+        chain = task["skills"]
+        if not isinstance(chain, list):
+            raise ValueError("skills must be a list")
+        for idx, item in enumerate(chain, 1):
+            if not isinstance(item, dict):
+                raise ValueError("skills[{}] must be an object".format(idx))
+            for key in ("name", "path"):
+                if not isinstance(item.get(key), str) or not item[key].strip():
+                    raise ValueError("skills[{}].{} must be a non-empty string".format(idx, key))
+            if item.get("relation") not in (None, "applies", "touches"):
+                raise ValueError("skills[{}].relation must be applies or touches".format(idx))
+    # 航道资源画像（1.30.55）：只校验形状与正数；默认值在 aurora_capacity 统一给。
+    resources = task.get("resources")
+    if resources is not None:
+        if not isinstance(resources, dict):
+            raise ValueError("resources must be an object")
+        unknown = set(resources) - {"lanes", "memory_mb", "disk_mb", "exclusive"}
+        if unknown:
+            raise ValueError("resources has unknown fields: " + ", ".join(sorted(unknown)))
+        for key in ("lanes", "memory_mb", "disk_mb"):
+            value = resources.get(key)
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, (int, float)) or value <= 0):
+                raise ValueError(f"resources.{key} must be a positive number")
+        if resources.get("lanes") is not None and int(resources["lanes"]) != resources["lanes"]:
+            raise ValueError("resources.lanes must be an integer")
+        if "exclusive" in resources and not isinstance(resources["exclusive"], bool):
+            raise ValueError("resources.exclusive must be a boolean")
+    if "exclusive" in task and not isinstance(task["exclusive"], bool):
+        raise ValueError("exclusive must be a boolean")
+    # 卡级船员（1.30.9）：为单个航次单独指定船长／大副，⛔ 不动全局 crew.json。
+    if "crew" in task:
+        crew.validate_card_crew(task["crew"], where="crew")
+    # 卡上声明的「没验的」（1.30.6）：人／实现器自己说清哪条边界没验。
+    # ⛔ 只收字符串数组，⛔ 不拿来改判——它只让「没验」从沉默变成一行字。
+    known_gaps = task.get("known_gaps")
+    if known_gaps is not None:
+        if not isinstance(known_gaps, list) or any(
+                not isinstance(item, str) or not item.strip() for item in known_gaps):
+            raise ValueError("known_gaps must be a list of non-empty strings")
+    # 反向用例（falsifier，2026-11-29 教师令「加个简单约束」）：写卡人自答
+    # 「什么情况这张卡应判失败」。只校验形状（非空字符串数组），⛔ 不进 ready 合取、
+    # ⛔ 不改判据、⛔ 不让模型裁决——和 known_gaps 同为显示层自述，价值在逼写卡人把
+    # 隐性假设显性化。旧卡无此字段照常兼容。
+    falsifier = task.get("falsifier")
+    if falsifier is not None:
+        if not isinstance(falsifier, list) or any(
+                not isinstance(item, str) or not item.strip() for item in falsifier):
+            raise ValueError("falsifier must be a list of non-empty strings")
+    # 任务来源／用户元指令／拆并血缘（1.32.x 教师令 2026-11-30）：
+    # 写卡可以朦胧，但「这活哪来的」不能丢。三件都是**显示层自述**，⛔ 不进 ready 合取、
+    # ⛔ 不进裁决；形状错了当场拒（它们会被回执与 GUI 直接读，糊出来的读不懂）。
+    task_source = task.get("source")
+    if task_source is not None:
+        if isinstance(task_source, dict):
+            unknown = set(task_source) - {"kind", "ref", "note"}
+            if unknown:
+                raise ValueError("source has unknown fields: " + ", ".join(sorted(unknown)))
+            if any(not isinstance(task_source.get(k), str) or not task_source.get(k).strip()
+                   for k in ("kind", "ref") if task_source.get(k) is not None):
+                raise ValueError("source.kind / source.ref must be non-empty strings")
+            if not (task_source.get("kind") or task_source.get("ref") or task_source.get("note")):
+                raise ValueError("source must say where the card came from")
+        elif not isinstance(task_source, str) or not task_source.strip():
+            raise ValueError("source must be a non-empty string or {kind, ref, note}")
+    user_intent = task.get("user_intent")
+    if user_intent is not None and (not isinstance(user_intent, str) or not user_intent.strip()):
+        raise ValueError("user_intent must be a non-empty string (用户原话)")
+    lineage = task.get("lineage")
+    if lineage is not None:
+        if not isinstance(lineage, dict):
+            raise ValueError("lineage must be an object")
+        unknown = set(lineage) - {"split_from", "split_into", "note"}
+        if unknown:
+            raise ValueError("lineage has unknown fields: " + ", ".join(sorted(unknown)))
+        for key in ("split_from", "split_into"):
+            ids = lineage.get(key)
+            if ids is None:
+                continue
+            if (not isinstance(ids, list) or any(not isinstance(i, str) or not i.strip() for i in ids)
+                    or len(set(ids)) != len(ids)):
+                raise ValueError(f"lineage.{key} must be a list of unique non-empty card ids")
+        if lineage.get("note") is not None and not isinstance(lineage["note"], str):
+            raise ValueError("lineage.note must be a string")
+    # 自动提交（2026-11-29 教师令折中案）：默认 false，签字闸不动。
+    # 只做形状校验；「能不能真自动」由 autocommit 命令按条件判，⛔ 不在这里预判。
+    if "auto_commit" in task and not isinstance(task["auto_commit"], bool):
+        raise ValueError("auto_commit must be a boolean")
     if task.get("approval_policy") == "majority":
         commands = task.get("review_commands")
         reviewer_ids = task.get("reviewer_ids")
@@ -317,6 +434,65 @@ def validate_task(task):
                 raise ValueError("forbidden entries must be non-empty strings")
 
 
+def cards_on_disk(repo):
+    """盘上有几张卡（`tasks/<id>/task.json` 就是卡本体：定义与状态都在里面）。
+
+    2026-11-27 加。病灶实证：索引 `.aurora/tasks.json` 一度只剩 16 张，而 `tasks/` 下
+    有 19 张——`github-l4st-account-refit-p1`、`github-zojuta-lite-refit-p1`、
+    `sync-zojuta-to-lite` 三张在索引里凭空消失，而盘上定义完完整整。
+    后果不是「少看两行」：发船挑卡读的是索引，这三张会**静默不发**（禅院塔 §2.386）。
+    """
+    records = []
+    for path in sorted((Path(repo) / DEFAULT_STORE / "tasks").glob("*/task.json")):
+        try:
+            record = read_json(path)
+        except (OSError, ValueError):
+            continue  # 坏文件跳过，⛔ 不因一张坏卡挡住整张列表
+        if isinstance(record, dict) and record.get("id"):
+            records.append(record)
+    return records
+
+
+def card_from_disk(repo, task_id):
+    """索引里没有这张卡时，按盘上 `tasks/<id>/task.json` 取（并集口径的下半截）。
+
+    2026-11-27 实测病灶：索引只剩 16 张、盘上 19 张，并行器按并集挑出了落在索引外的
+    三张卡，可子进程 `run --task <id>` 只认索引 ⇒ 当场 exit=2「task not found」，
+    发船日志上看起来像三张卡自己失败了。只把并集修在挑卡那一层是不够的：
+    「挑得出」必须一路到「跑得动」。
+    """
+    path = Path(repo) / DEFAULT_STORE / "tasks" / task_id / "task.json"
+    if not path.exists():
+        return None
+    try:
+        record = read_json(path)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) and record.get("id") == task_id else None
+
+
+def load_all_cards(repo, source=None):
+    """索引 ∪ 盘上，按 id 去重（索引优先，盘上补缺）。
+
+    为什么不是「只信索引」也不是「只信盘」：索引是卡集的正本，但它能被一次半途而废的
+    重写弄丢条目（上面 `cards_on_disk` 记的那次）；盘上的 `task.json` 每条都是完整定义。
+    两边并起来，⛔ 不会因为索引陈旧就静默漏卡，也⛔ 不会因为盘上多一个坏目录就多出一张卡。
+    """
+    index_path = Path(repo) / DEFAULT_STORE / ("tasks.json" if not source else source)
+    by_id = {}
+    if index_path.exists():
+        try:
+            body = read_json(index_path)
+            for item in body.get("tasks") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    by_id[str(item["id"])] = item
+        except (OSError, ValueError):
+            pass
+    for record in cards_on_disk(repo):
+        by_id.setdefault(str(record["id"]), record)
+    return [by_id[key] for key in sorted(by_id)]
+
+
 def load_tasks(repo, source=None):
     store = repo / DEFAULT_STORE
     if source:
@@ -335,9 +511,36 @@ def load_tasks(repo, source=None):
     tasks = data.get("tasks") if isinstance(data, dict) else None
     if not isinstance(tasks, list):
         raise ValueError("task file must contain a tasks list")
-    for task in tasks:
-        validate_task(task)
+    # 逐张校验，⛔ 一张坏卡拖死整库。坏卡保留在列表里并带 `_card_error`，
+    # run 到它本人时明确拒绝；其它好卡照常加载／发船。
+    for index, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            continue
+        try:
+            validate_task(task_with_default_roles(task, repo))
+        except (TypeError, ValueError) as exc:
+            task["_card_error"] = f"{type(exc).__name__}: {exc}"
+            task["_card_error_index"] = index
     return source_path, tasks
+
+
+def find_store_root(start):
+    """从 start 向上找已有的 `.aurora`，返回那个仓库根；一路没有就返回 None。
+
+    2026-11-27 加（D3）。病灶实证：在 `skills/<某技能>/` 目录下跑收卡，`--repo` 缺省是 `.`，
+    于是静默在技能目录里开出一个平行库 `skills/天明渡Aurora/.aurora`，同一张卡被重复收录。
+    人以为在操作主库，其实在操作一个刚生出来的小库——两条真值从此分叉。
+
+    ⛔ 只读：不建目录、不迁移、不改任何既有库。找到就返回，找不到就 None（由调用方决定建不建）。
+    """
+    try:
+        here = Path(start).resolve()
+    except OSError:
+        return None
+    for candidate in [here, *here.parents]:
+        if (candidate / DEFAULT_STORE).is_dir():
+            return candidate
+    return None
 
 
 def task_dir(repo, task_id):
@@ -350,43 +553,1201 @@ def task_dir(repo, task_id):
     return repo / DEFAULT_STORE / "tasks" / task_id
 
 
-def save_task(repo, task, state, evidence=None, worktree=None, branch=None):
+# 终态词表：靠岸后不再有推进，必须留一件可取的货。⛔ 与状态机无关，只决定「写不写 inbox」。
+TERMINAL_STATES = ("ready_to_commit", "committed", "stuck", "failed", "cancelled")
+# 强提醒词表：终态 + 阻塞态。⛔ 推进态（planning／implementing…）只入账不弹窗。
+STRONG_STATES = TERMINAL_STATES + ("blocked",)
+
+
+def _notify_err_summary(stderr_text, limit=200):
+    """把子进程 stderr 压成一行摘要（≤limit 字符）。
+
+    空 stderr 就返回空串——**不编造原因**；调用方在打给人看时自己补「无输出」。
+    """
+    text = " ".join(str(stderr_text or "").split())
+    if not text:
+        return ""
+    return text[:limit]
+
+
+def _run_notify_channel(command, timeout, method):
+    """跑一条通知通道，返回 (method, rc, err, ms)。⛔ 任何异常都换算成 rc≠0，不许静默吞。
+
+    为什么 rc 必须真：2026-12-01 实测 `.aurora/notifications.jsonl` 63 条有状态无结果——
+    osascript 被 `except: pass` 包着，失败与成功在账上一模一样。人只看到「航次结束了但静默」，
+    查账也查不出是「弹了没看见」还是「根本没弹」。
+    """
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(command, timeout=timeout, capture_output=True, text=True)
+    except subprocess.TimeoutExpired as exc:
+        elapsed = int((time.monotonic() - started) * 1000)
+        err = _notify_err_summary(getattr(exc, "stderr", "") or "超时 %ss 未返回" % timeout)
+        return method, 124, err, elapsed          # 124 ＝ coreutils timeout 的惯例码
+    except (OSError, subprocess.SubprocessError) as exc:
+        elapsed = int((time.monotonic() - started) * 1000)
+        return method, 127, _notify_err_summary("%s: %s" % (type(exc).__name__, exc)), elapsed
+    elapsed = int((time.monotonic() - started) * 1000)
+    return method, int(proc.returncode), _notify_err_summary(proc.stderr), elapsed
+
+
+def _notify_channels(task, state, reason, text):
+    """按降级顺序给出要试的通道：osascript 先，AURORA_NOTIFY_CMD 后。
+
+    ⛔ 两条都试、都记账：hook 是用户自己挂的跨设备通道，osascript 失败不代表 hook 也失败。
+    """
+    script_text = (text.replace("\\", "\\\\").replace('"', "'")
+                   .replace("\n", " ").replace("\r", " "))
+    channels = [("osascript", ["osascript", "-e",
+                              'display notification "%s" with title "天明渡航次" sound name "Glass"'
+                              % script_text], 5)]
+    hook = os.environ.get("AURORA_NOTIFY_CMD")
+    if hook:
+        channels.append(("hook", [hook, task["id"], state, str(reason or "")], 10))
+    return channels
+
+
+def notify_result(task, state, reason=None, force=False):
+    """算一次通知的记账结果（纯函数式：只读环境，不写盘）。
+
+    返回 dict：strong／channels（每条 method/rc/err/ms）／method／rc／err／ms。
+    `method` 取第一条 rc=0 的通道；全失败时取最后一条（最接近用户的那条）并保留其 rc/err。
+    """
+    strong = bool(force or state in STRONG_STATES)
+    if not strong:
+        return {"strong": False, "channels": [], "method": None, "rc": None, "err": None, "ms": None}
+    text = "【天明渡 %s】%s%s" % (task.get("id"), state,
+                                  ("｜" + str(reason)[:120]) if reason else "")
+    results = []
+    for method, command, timeout in _notify_channels(task, state, reason, text):
+        name, rc, err, ms = _run_notify_channel(command, timeout, method)
+        results.append({"method": name, "rc": rc, "err": err, "ms": ms})
+    ok = next((item for item in results if item["rc"] == 0), None)
+    chosen = ok or (results[-1] if results else None)
+    return {"strong": True, "channels": results,
+            "method": chosen["method"] if chosen else None,
+            "rc": chosen["rc"] if chosen else None,
+            "err": chosen["err"] if chosen else None,
+            "ms": chosen["ms"] if chosen else None}
+
+
+def strait_notify(repo, task, state, reason=None, force=False, event=None, detail=None):
+    """状态变化走同一咽喉：推进态只入账，阻塞／终态／停滞才强提醒。
+
+    2026-12-01（aurora-notify-p1）改：强提醒的**结果**也入账。旧版 osascript 与
+    `AURORA_NOTIFY_CMD` 都被 `except: pass` 包着，失败与成功在账上一模一样——
+    63 条记录有状态无结果，人只看到「航次结束了但静默」。现在每条记录带 `notify`：
+    `method`／`rc`／`err`（摘要）／`ms`，失败时 rc≠0 且 err 非空。
+    ⛔ 通知失败不阻断航次（显示层红线），但**必须留证据**；⛔ 用「多弹一次窗」代替记账。
+    """
+    result = notify_result(task, state, reason=reason, force=force)
+    try:
+        ledger = Path(repo) / ".aurora" / "notifications.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"ts": utc_now(), "task_id": task["id"], "state": state,
+                 "event": event or ("state_change" if result["strong"] else "progress"),
+                 "reason": reason, "detail": detail, "pid": os.getpid(),
+                 "notify": result}
+        with open(ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as exc:  # 账本写不进去也不能让航次死，但要喊出来
+        print("通知账本写入失败（%s）：%s" % (ledger, exc), file=sys.stderr, flush=True)
+    if result["strong"] and result["rc"] not in (0, None):
+        print("提醒未送达（%s rc=%s）：%s；航次照常，结果见 aurora inbox"
+              % (result["method"], result["rc"], result["err"] or "无输出"),
+              file=sys.stderr, flush=True)
+    return result
+
+
+# ── 降级取件口（2026-12-01，aurora-notify-p1）──────────────────────────────
+# 痛处：航次靠岸后一切正常，但界面静默，只有打开 GUI 才知道完成。通知通道可能失败
+# （见 strait_notify 的 `notify` 记账），GUI 可能没开——所以终态必须另有一件**可取的货**。
+# `.aurora/inbox/<task_id>.json` 就是那个取件口：一卡一份，重复写幂等。
+# ⛔ 只写 `.aurora/inbox/`，⛔ 不写 worktree、⛔ 不进正本 diff。
+INBOX_DIR = "inbox"
+
+
+def inbox_dir(repo):
+    return Path(repo) / DEFAULT_STORE / INBOX_DIR
+
+
+def inbox_path(repo, task_id):
+    # 与 task_dir 同一道 id 校验：⛔ 不让 --task 拼进路径
+    if not isinstance(task_id, str) or not task_id or "/" in task_id or "\\" in task_id or ".." in task_id:
+        raise AuroraError(
+            f"invalid task id: {task_id!r}",
+            fix="id 只能是不含 / \\ 和 .. 的非空字符串，例如 `fix-login-bug`",
+        )
+    return inbox_dir(repo) / (task_id + ".json")
+
+
+def write_inbox(repo, task, state, reason=None, detail=None):
+    """终态落一份取件单；非终态不写。返回写下的记录（没写就返回 None）。
+
+    幂等三条（acceptance 底线二）：
+      ① 同卡重复终态**不产生第二份**——固定路径 `<task_id>.json`，写的是同一份；
+      ② 内容更新为最新 ts／state／reason；
+      ③ `read` 状态保留——已读过的卡再靠岸一次，仍是已读（⛔ 不把读过的货重新标未读）。
+    """
+    if state not in TERMINAL_STATES:
+        return None
+    path = inbox_path(repo, task.get("id"))
+    prior = {}
+    try:
+        if path.is_file():
+            loaded = read_json(path)
+            if isinstance(loaded, dict):
+                prior = loaded
+    except (OSError, ValueError):
+        prior = {}
+    attempts = None
+    evidence = task.get("evidence") if isinstance(task.get("evidence"), dict) else {}
+    if isinstance(evidence.get("attempts"), list):
+        attempts = len(evidence["attempts"])
+    elif isinstance(task.get("attempts"), list):
+        attempts = len(task["attempts"])
+    record = {
+        "task_id": task.get("id"),
+        "name": task.get("name") or prior.get("name"),
+        "state": state,
+        "ts": utc_now(),
+        "reason": reason if reason is not None else (evidence.get("reason") or prior.get("reason")),
+        "detail": detail if detail is not None else prior.get("detail"),
+        "attempts": attempts if attempts is not None else prior.get("attempts"),
+        "voyage_code": task.get("voyage_code") or prior.get("voyage_code"),
+        "read": bool(prior.get("read")),
+        "read_at": prior.get("read_at"),
+        "first_ts": prior.get("first_ts") or utc_now(),
+    }
+    write_json(path, record)
+    return record
+
+
+def read_inbox(repo):
+    """列出全部取件单（含已读）；坏文件跳过并在 stderr 说一声，⛔ 不静默丢。"""
+    directory = inbox_dir(repo)
+    if not directory.is_dir():
+        return []
+    records = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            item = read_json(path)
+        except (OSError, ValueError) as exc:
+            print("取件单读不出（%s）：%s" % (path.name, exc), file=sys.stderr, flush=True)
+            continue
+        if isinstance(item, dict) and item.get("task_id"):
+            records.append(item)
+    records.sort(key=lambda item: str(item.get("ts") or ""), reverse=True)
+    return records
+
+
+def mark_inbox_read(repo, task_id=None):
+    """清读：给了 task_id 只清那一张，否则全清。返回被标已读的卡 id 列表。"""
+    targets = [inbox_path(repo, task_id)] if task_id else sorted(inbox_dir(repo).glob("*.json"))
+    marked = []
+    for path in targets:
+        try:
+            item = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(item, dict) or not item.get("task_id"):
+            continue
+        if item.get("read"):
+            continue
+        item["read"] = True
+        item["read_at"] = utc_now()
+        write_json(path, item)
+        marked.append(item["task_id"])
+    return marked
+
+
+def cmd_inbox(repo, as_json=False, read=False, task_id=None):
+    """`aurora inbox`：列未读；`--read [--task <id>]`：清读。⛔ 只读写 .aurora/inbox/。"""
+    if read:
+        marked = mark_inbox_read(repo, task_id)
+        if as_json:
+            print(json.dumps({"marked": marked, "count": len(marked)}, ensure_ascii=False, indent=2))
+        else:
+            print("已清读 %d 张：%s" % (len(marked), "、".join(marked)) if marked
+                  else "没有未读的取件单")
+        return EXIT_OK
+    records = read_inbox(repo)
+    unread = [item for item in records if not item.get("read")]
+    if as_json:
+        print(json.dumps({"unread": unread, "count": len(unread),
+                          "total": len(records)}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not unread:
+        print("没有未读的取件单（已取件 %d 张；`aurora inbox --read` 可全清）" % len(records)
+              if records else "没有取件单：还没有卡靠岸")
+        return EXIT_OK
+    print("未读取件单 %d 张（`aurora inbox --read --task <id>` 清读）" % len(unread))
+    for item in unread:
+        print("%s\t%s\t%s\t%s" % (item.get("task_id"), item.get("state"), item.get("ts"),
+                                   item.get("reason") or "—"))
+    return EXIT_OK
+
+
+def task_state_now(repo, task_id):
+    """只读地取一张卡现在的 (state, record)；卡不存在返回 (None, {})。⛔ 不建目录不写盘。"""
+    path = task_dir(repo, task_id) / "task.json"
+    try:
+        record = read_json(path)
+    except (OSError, ValueError):
+        return None, {}
+    if not isinstance(record, dict):
+        return None, {}
+    return str(record.get("state") or "pending"), record
+
+
+def cmd_wait(repo, task_id, timeout=3600.0, interval=5.0, as_json=False):
+    """`aurora wait --task <id>`：阻塞到终态。只读——⛔ 不 build、⛔ 不 run、⛔ 不写状态。
+
+    退出码：已是终态立即 0；等到终态 0；超时 4（EXIT_WAIT_TIMEOUT）；卡不存在 2。
+    `--interval` 有下限 1s（acceptance 底线三）：⛔ 忙等。
+    """
+    interval = max(1.0, float(interval))
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    state, record = task_state_now(repo, task_id)
+    if state is None:
+        raise AuroraError(
+            f"task not initialized: {task_id}",
+            fix="先 `aurora status` 看有哪些卡；没跑过 run 的卡没有 task.json",
+        )
+    waited = 0.0
+    while state not in TERMINAL_STATES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+        waited += interval
+        state, record = task_state_now(repo, task_id)
+        if state is None:
+            break
+    if state in TERMINAL_STATES:
+        reason = ((record.get("evidence") or {}).get("reason")
+                  if isinstance(record.get("evidence"), dict) else None)
+        if as_json:
+            print(json.dumps({"task": task_id, "state": state, "reason": reason,
+                              "waited_s": round(waited, 1), "terminal": True},
+                             ensure_ascii=False, indent=2))
+        else:
+            print("状态 %s%s" % (state, ("（%s）" % reason) if reason else ""))
+        return EXIT_OK
+    reason = ((record.get("evidence") or {}).get("reason")
+              if isinstance(record.get("evidence"), dict) else None)
+    if as_json:
+        print(json.dumps({"task": task_id, "state": state, "reason": reason,
+                          "waited_s": round(waited, 1), "terminal": False,
+                          "timeout_s": timeout}, ensure_ascii=False, indent=2))
+        return EXIT_WAIT_TIMEOUT
+    print("状态 %s%s" % (state or "未知", ("（%s）" % reason) if reason else ""))
+    print("未到终态（等了 %ss，上限 %ss）。建议：aurora status --task %s 看卡在哪；"
+          "aurora logs --task %s --tail 20 看最后几行；要接着等就加大 --timeout"
+          % (int(waited), int(timeout), task_id, task_id))
+    return EXIT_WAIT_TIMEOUT
+
+
+def process_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def process_matches(pid, task_id):
+    if not process_alive(pid):
+        return False
+    try:
+        proc = subprocess.run(["ps", "-ww", "-p", str(int(pid)), "-o", "command="],
+                              capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    command = proc.stdout or ""
+    return proc.returncode == 0 and "aurora.py" in command and str(task_id) in command
+
+
+def launch_detached(repo, task_id, cost=None, resume=False, rework=False, as_json=False, no_view=False):
+    """新会话＋脱离 stdio 发船；调用方被杀不带走引擎与监视器。"""
+    directory = task_dir(repo, task_id)
+    if not (directory / "task.json").is_file():
+        raise AuroraError(f"task not initialized: {task_id}")
+    evidence = directory / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    metadata_path = evidence / "launch.json"
+    try:
+        launch_lock = filelock.open_locked(directory / ".launch.lock", blocking=False)
+    except filelock.LockBusy:
+        raise AuroraError(f"{task_id} 已有独立发船器正在登记",
+                          fix="等启动器写完 launch.json 后再看状态", code=EXIT_LOCKED)
+    try:
+        prior = read_json(metadata_path) if metadata_path.is_file() else {}
+        if not isinstance(prior, dict):
+            prior = {}
+        task_live = False
+        try:
+            task_lock = filelock.open_locked(directory / ".lock", blocking=False)
+        except filelock.LockBusy:
+            task_live = True
+        else:
+            filelock.release(task_lock)
+        live_pids = [pid for pid in (prior.get("engine_pid"), prior.get("watcher_pid"))
+                     if process_matches(pid, task_id)]
+        if task_live or live_pids:
+            detail = "PID %s" % live_pids[0] if live_pids else "run 锁"
+            raise AuroraError(f"{task_id} 已有独立引擎在跑（{detail}）",
+                              fix="先看 `aurora logs --task %s`，不要重复发船" % task_id,
+                              code=EXIT_LOCKED)
+        task_path = directory / "task.json"
+        task_record = read_json(task_path)
+        ledger_record = read_json(directory / "ledger.json") if (directory / "ledger.json").is_file() else {}
+        previous_run = task_record.get("current_run") or {}
+        episode = ledger_record.get("episode") or previous_run.get("episode") or 1
+        launch_id = runtime_policy.new_decision_id()
+        resumed_identity = (
+            runtime_policy.resumed_run_identity(
+                task_id, previous_run, episode, launch_id=launch_id)
+            if resume and not rework else None
+        )
+        launch_identity = resumed_identity or runtime_policy.new_run_identity(
+            task_id, episode, run_id=launch_id, launch_id=launch_id)
+        launch_identity["episode"] = launch_identity["episode_id"]
+        metadata = {"task_id": task_id, "engine_pid": None, "watcher_pid": None,
+                    "started_at": utc_now(), "task_mtime_ns": task_path.stat().st_mtime_ns,
+                    "command": None, "log": None, "status": "starting",
+                    **launch_identity}
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        log_path = directory / "logs" / ("launch-%s.log" % stamp)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        script = str(Path(__file__).resolve())
+        command = [sys.executable, script, "--repo", str(Path(repo).resolve()), "run", "--task", task_id]
+        if cost is not None:
+            command += ["--cost", str(cost)]
+        if resume:
+            command.append("--resume")
+        if rework:
+            command.append("--rework")
+        if as_json:
+            command.append("--json")
+        if no_view:
+            command.append("--no-view")
+        env = dict(os.environ)
+        env["AURORA_LAUNCH_FILE"] = str(metadata_path)
+        env["AURORA_LAUNCH_ID"] = launch_id
+        env["AURORA_RUN_ID"] = launch_identity["run_id"]
+        env["AURORA_EPISODE"] = str(episode)
+        env["AURORA_RUN_STARTED_AT"] = str(launch_identity["started_at"])
+        env["AURORA_ATTEMPT_ID"] = str(launch_identity["attempt_id"])
+        env["AURORA_POLICY_VERSION"] = str(launch_identity["policy_version"])
+        metadata["command"] = command
+        metadata["log"] = str(log_path)
+        write_json(metadata_path, metadata)
+        with log_path.open("ab") as output:
+            engine = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                                      stderr=subprocess.STDOUT, start_new_session=True,
+                                      close_fds=True, env=env)
+        metadata["engine_pid"] = engine.pid
+        metadata["status"] = "running"
+        write_json(metadata_path, metadata)
+        watch_command = [sys.executable, script, "--repo", str(Path(repo).resolve()),
+                         "watch", "--task", task_id, "--pid", str(engine.pid)]
+        watch_log = log_path.with_suffix(".watch.log")
+        with watch_log.open("ab") as output:
+            watcher = subprocess.Popen(watch_command, stdin=subprocess.DEVNULL, stdout=output,
+                                       stderr=subprocess.STDOUT, start_new_session=True,
+                                       close_fds=True, env=env)
+        metadata["watcher_pid"] = watcher.pid
+        write_json(metadata_path, metadata)
+    finally:
+        filelock.release(launch_lock)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and engine.poll() is None:
+        try:
+            current_mtime = (directory / "task.json").stat().st_mtime_ns
+        except OSError:
+            current_mtime = metadata["task_mtime_ns"]
+        if current_mtime != metadata["task_mtime_ns"]:
+            break
+        time.sleep(0.05)
+    if engine.poll() is not None:
+        metadata["status"] = "exited"
+        metadata["exit"] = engine.returncode
+        metadata["finished_at"] = utc_now()
+        write_json(metadata_path, metadata)
+        tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+        raise AuroraError("独立引擎启动后立即退出（rc=%s）：%s" % (engine.returncode, " / ".join(tail)),
+                          fix="完整日志：%s" % log_path)
+    payload = dict(metadata, healthy=True)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("%s 已独立发船：engine PID %s，watcher PID %s" % (task_id, engine.pid, watcher.pid))
+        print("日志  %s" % log_path)
+        print("状态  aurora --repo %s status --task %s" % (Path(repo).resolve(), task_id))
+        print("跟踪  aurora --repo %s watch --task %s --follow" % (Path(repo).resolve(), task_id))
+        # 开船打印地址（2026-12-01，aurora-notify-p1）：--detach 也是开船，同样要给人地址。
+        # ⛔ 不静默略过：--no-view 时明确打一行说没启 GUI。
+        # 2026-12-01 补（用户实测「192.168.0.67 失效」）：非 detach 的 run 会 ensure_view，
+        # 唯独 detach 只打印不算起 ⇒ 打印出来的地址背后根本没有服务。这里先真起／复用一页，
+        # 再让 print_view_addresses 判活后报地址；起不来只警告，⛔ 不阻断发船。
+        if no_view:
+            print_view_skipped()
+        else:
+            try:
+                from aurora_view import ensure_view
+                ensure_view(repo, task_id, open_browser=False)
+            except Exception as exc:
+                print("航海日志 GUI 未启动（不影响发船）：%s" % exc, file=sys.stdout, flush=True)
+            print_view_addresses(repo, task_id)
+    return EXIT_OK
+
+
+def print_view_skipped(stream=None):
+    """`--no-view` 时那一行：⛔ 不能静默略过，否则人不知道界面在哪里。"""
+    print("未启动航海日志 GUI（--no-view）：结果看 `aurora inbox`，或 `aurora view --task <id>` 再开",
+          file=stream or sys.stdout, flush=True)
+
+
+def print_view_addresses(repo, task_id=None, stream=None):
+    """开船时打印本机／局域网地址（复用 aurora_view.print_view_links，⛔ 不另算一套）。
+
+    2026-12-01 加（用户实测「192.168.0.67 失效？」）：**先确认真有一只页在监听再报地址**。
+    旧版只算 URL、不查服务，于是 --detach 开船打出一串漂亮地址、实际 8870 早没人监听，
+    人点开是 000／连不上，还以为网络或 IP 坏了（实测：IP 没变，是查看器没起）。
+    口径：起得来 ⇒ 照旧打地址并补一行「存活已确认」；起不来 ⇒ 明说地址不可用＋怎么补开，
+    ⛔ 不再打印一个点不开的地址。显示层失败仍不阻断航次裁决。
+    """
+    out = stream or sys.stdout
+    try:
+        from aurora_view import print_view_links, PREFERRED_PORT, _probe_view
+    except Exception as exc:  # 显示层红线：拿不到就明说，⛔ 不影响 run
+        print("航海日志 GUI 地址不可用（%s）" % exc, file=out, flush=True)
+        return False
+    port = PREFERRED_PORT
+    env_port = os.environ.get("AURORA_VIEW_PORT", "").strip()
+    if env_port.isdigit():
+        port = int(env_port)
+    bind_host = os.environ.get("AURORA_VIEW_HOST", "").strip() or "0.0.0.0"
+    # 判活：健康面带 repo 名，确认「这个口有页、而且是我这个仓的页」，不是别人占的口。
+    alive = False
+    try:
+        alive = _probe_view(Path(repo).expanduser().resolve(), port) is not None
+    except Exception:
+        alive = False
+    if not alive:
+        print("航海日志 GUI 地址此刻不可用：%d 口无人监听（查看器没起或已退出）" % port,
+              file=out, flush=True)
+        print("　补开：aurora --repo %s view --task %s" % (Path(repo).resolve(), task_id or "<id>"),
+              file=out, flush=True)
+        print("　（本轮航次不受影响：GUI 是只读展示层，⛔ 不参与裁决）", file=out, flush=True)
+        return False
+    try:
+        print_view_links(port, task_id, bind_host=bind_host, stream=out)
+    except Exception as exc:
+        print("航海日志 GUI 地址不可用（%s）" % exc, file=out, flush=True)
+        return False
+    print("　存活已确认：/api/health 就绪（%d 口，仓 %s）" % (port, Path(repo).name),
+          file=out, flush=True)
+    return True
+
+
+def watch_task(repo, task_id, pid=None, follow=False, interval=5.0):
+    """监视状态、心跳与引擎死亡；只通知和输出，不替航次裁决。"""
+    directory = task_dir(repo, task_id)
+    notifications = Path(repo) / ".aurora" / "notifications.jsonl"
+    offset = notifications.stat().st_size if follow and notifications.is_file() else 0
+    last_state = None
+    last_activity = 0.0
+    previous_record = {}
+    launch_path = Path(os.environ.get("AURORA_LAUNCH_FILE") or "")
+    launch_baseline = None
+    expected_launch_id = os.environ.get("AURORA_LAUNCH_ID") or None
+    if launch_path.is_file():
+        try:
+            launch = read_json(launch_path)
+            if isinstance(launch, dict):
+                launch_baseline = launch.get("task_mtime_ns")
+                expected_launch_id = expected_launch_id or launch.get("launch_id")
+        except (OSError, ValueError):
+            pass
+    if not expected_launch_id:
+        try:
+            startup_record = read_json(directory / "task.json")
+            startup_run = startup_record.get("current_run") if isinstance(startup_record, dict) else None
+            startup_launch = startup_run.get("launch_id") if isinstance(startup_run, dict) else None
+            startup_state = str(startup_record.get("state") or "pending") if isinstance(startup_record, dict) else "pending"
+            if startup_launch and startup_state not in {"stuck", "ready_to_commit", "committed", "cancelled"}:
+                expected_launch_id = str(startup_launch)
+        except (OSError, ValueError):
+            pass
+    if not expected_launch_id:
+        print("watch 未绑定当前 launch_id；拒绝把旧终态当成本次完成。"
+              "请用 status 查看既有结果，或从本次发船进程启动 watch。", file=sys.stderr)
+        return EXIT_FAIL
+    if launch_baseline is None:
+        try:
+            launch_baseline = (directory / "task.json").stat().st_mtime_ns
+        except OSError:
+            print("watch 无法建立 task.json 写入基线；拒绝把旧终态当成本次完成。", file=sys.stderr)
+            return EXIT_FAIL
+    stall_seconds = max(60.0, float(os.environ.get("AURORA_STALL_NOTIFY_SECONDS", "1800")))
+    stall_reported = False
+    while True:
+        task_path = directory / "task.json"
+        try:
+            current_mtime = task_path.stat().st_mtime_ns
+            record = read_json(task_path)
+            if not isinstance(record, dict):
+                raise ValueError("task.json is not an object")
+        except FileNotFoundError:
+            current_mtime = None
+            record = {}
+        except (OSError, ValueError):
+            current_mtime = None
+            record = previous_record
+        if isinstance(record, dict):
+            previous_record = record
+        state = str(record.get("state") or "pending")
+        activity_paths = [directory / "task.json", directory / "loop.log",
+                          directory / "evidence" / "events.jsonl"]
+        activity = max((p.stat().st_mtime for p in activity_paths if p.is_file()), default=0.0)
+        if activity != last_activity:
+            last_activity = activity
+            stall_reported = False
+        if follow and notifications.is_file():
+            with notifications.open("rb") as stream:
+                stream.seek(offset)
+                for raw in stream:
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if item.get("task_id") == task_id:
+                        print(json.dumps(item, ensure_ascii=False), flush=True)
+                offset = stream.tell()
+        current_run = record.get("current_run")
+        record_launch_id = current_run.get("launch_id") if isinstance(current_run, dict) else None
+        if state != last_state:
+            last_state = state
+            if follow:
+                print(json.dumps({"event": "state", "task_id": task_id, "state": state,
+                                  "launch_id": record_launch_id, "at": utc_now()}, ensure_ascii=False), flush=True)
+        fresh_write = (current_mtime is not None and launch_baseline is not None
+                       and current_mtime != launch_baseline)
+        launch_matches = bool(expected_launch_id and record_launch_id == expected_launch_id)
+        if state in {"stuck", "ready_to_commit", "committed", "cancelled"} and fresh_write and launch_matches:
+            return EXIT_OK
+        if pid is not None and not process_matches(pid, task_id):
+            reason = "engine_interrupted"
+            strait_notify(repo, record or {"id": task_id}, state, reason=reason,
+                          force=True, event=reason,
+                          detail="engine PID %s 已退出，航次仍停在 %s" % (pid, state))
+            if follow:
+                print(json.dumps({"event": reason, "task_id": task_id, "state": state,
+                                  "pid": pid, "at": utc_now()}, ensure_ascii=False), flush=True)
+            return EXIT_FAIL
+        if activity and time.time() - activity > stall_seconds and not stall_reported:
+            reason = "stage_stalled"
+            strait_notify(repo, record or {"id": task_id}, state, reason=reason,
+                          force=True, event=reason,
+                          detail="%ss 无阶段心跳；未判死，请查 logs" % int(stall_seconds))
+            stall_reported = True
+            if follow:
+                print(json.dumps({"event": reason, "task_id": task_id, "state": state,
+                                  "silent_seconds": int(time.time() - activity),
+                                  "at": utc_now()}, ensure_ascii=False), flush=True)
+        time.sleep(interval)
+
+
+def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clear_worktree=False):
     directory = task_dir(repo, task["id"])
     directory.mkdir(parents=True, exist_ok=True)
-    record = dict(task)
+    # ⛔ **盘上 per-task 是真源，索引只补缺**（2026-11-28 实测）：
+    # `record = dict(task)` 直接拿传入的 task 当底，而那个 task 往往是从**索引**
+    # （.aurora/tasks.json）读的旧声明，于是盘上已经推进过的字段被旧值盖回去：
+    #   - worktree/branch 被写成 None ⇒ resume 报 `worktree already exists`；
+    #   - max_attempts 被写回 2 ⇒ 人明明改到 4，仍判「已达上限 2/2」卡死。
+    # 现在先读盘上旧记录当底，再用传入 task 覆盖——索引里没有的字段不会丢，
+    # 盘上推进过的值也不会被索引旧值抹掉。
+    prior = {}
+    prior_path = directory / "task.json"
+    if prior_path.exists():
+        try:
+            prior = read_json(prior_path) or {}
+        except (json.JSONDecodeError, ValueError, OSError):
+            prior = {}
+    record = dict(prior)
+    record.update({k: v for k, v in task.items() if v is not None})
+    # 换席／修命令是盘上卡的人工推进，不是索引声明的覆盖目标。
+    # run_task 已把这三项从盘上并入 task；save_task 再把索引旧值盖回来，
+    # 就会出现「本轮读了新卡，planning 一保存又回旧 Perch」的自覆盖。
+    for _field in ("implement_command", "fix_command", "sailor_model", "voyage_code"):
+        if _field in prior:
+            record[_field] = prior[_field]
+    record["id"] = task["id"]
     record["state"] = state
     record["updated_at"] = utc_now()
     if evidence is not None:
         record["evidence"] = (
             enrich_stuck(dict(evidence), state=state) if isinstance(evidence, dict) else evidence
         )
-    if worktree is not None:
-        record["worktree"] = worktree
-    if branch is not None:
-        record["branch"] = branch
+    # ⛔ 「不覆盖」与「清空」是两件事，必须分开表达（2026-11-28 实测）：
+    # 旧版靠 `worktree=None` 兼作两者，而 `record = dict(task)` 又把 task 里的 None 当值搬进来，
+    # 于是「不覆盖」变成「覆盖成 None」（浮龟卡 worktree 被抹掉）。
+    # 现在：None ＝ 不覆盖；要清空就显式传 `clear_worktree=True`。
+    if clear_worktree:
+        record["worktree"] = None
+        record["branch"] = None
+    else:
+        if worktree is not None:
+            record["worktree"] = worktree
+        if branch is not None:
+            record["branch"] = branch
     write_json(directory / "task.json", record)
+    if not record.get("voyage_code"):
+        record["voyage_code"] = voyage_code(directory)
+        task["voyage_code"] = record["voyage_code"]
+        write_json(directory / "task.json", record)
     if state in ("stuck", "ready_to_commit", "committed", "cancelled"):
         try:
             executor_layer.append_event(
                 directory, "exit", attempt=len((record.get("evidence") or {}).get("attempts") or []) or None,
                 name="state=%s" % state, exit_code=None,
-                tail=(record.get("evidence") or {}).get("reason") or state)
+                tail=(record.get("evidence") or {}).get("reason") or state,
+                task_id=record.get("id"),
+                episode_id=(record.get("current_run") or {}).get("episode_id", (record.get("current_run") or {}).get("episode")),
+                launch_id=(record.get("current_run") or {}).get("launch_id"),
+                run_id=(record.get("current_run") or {}).get("run_id"),
+                attempt_id=(record.get("current_run") or {}).get("attempt_id"),
+                policy_version=(record.get("current_run") or {}).get("policy_version"),
+                evidence_bundle_hash=(record.get("evidence") or {}).get("fingerprint"),
+            )
         except Exception as exc:
             log(directory, "exit event failed: %s" % exc)
+    # 所有状态变化入广播账；阻塞／终态才发系统强提醒。
+    try:
+        changed = state != prior.get("state") or (
+            isinstance(record.get("evidence"), dict)
+            and (record.get("evidence") or {}).get("reason")
+            != (prior.get("evidence") or {}).get("reason"))
+        strait_notify(repo, record, state,
+                      reason=(record.get("evidence") or {}).get("reason") if isinstance(record.get("evidence"), dict) else None,
+                      event="state_change" if changed else "state_refresh")
+    except Exception:
+        pass
+    # 终态落取件单（2026-12-01，aurora-notify-p1）：通知可能失败、GUI 可能没开，
+    # 所以终态必须另有一件可取的货。⛔ 失败不阻断航次（显示层红线），但要说一声。
+    if state in TERMINAL_STATES:
+        try:
+            write_inbox(repo, record, state,
+                        reason=(record.get("evidence") or {}).get("reason")
+                        if isinstance(record.get("evidence"), dict) else None)
+        except Exception as exc:
+            print("取件单写入失败（%s）：%s" % (task["id"], exc), file=sys.stderr, flush=True)
     return directory
 
 
-def init(repo, source):
+def init(repo, source, force=False):
+    """把一份卡集铺进库。
+
+    2026-11-27 加收卡守卫（D1）。病灶实证：2026-11-26 10:48:47Z 一次批量 `init`
+    把 `geo-parity-p0`／`hello-aurora` 从 `ready_to_commit` 重置回 `pending`，
+    并抹掉 `evidence`／`origin`——而 `loop` 历史还留着。卡看着像没跑过，账却对不上。
+
+    现在的规矩（与 `intake` 同一条）：
+      - 已在库的 id：⛔ 不再无条件 `save_task(pending)`；保留 state／evidence／origin／
+        worktree／branch，只把卡定义里的其它字段更新过去。
+      - 确要重收：显式 `--force`，且**仅限 pending**（跑过、签过字的卡连 --force 也不重置）。
+      - 新卡：照旧铺 `pending`。
+      - 校验复用 `validate_task` ＋ `preflight_refusals`，⛔ 不另写第二套。
+
+    ⛔ `init` 不是重置按钮。要重跑一张卡用 `run --rework`；要把卡退回 pending 是改真值，
+    得人自己动手并说清理由，不该由一次批量铺卡顺手做掉。
+    """
     source_path = Path(source)
     if not source_path.is_absolute():
         source_path = repo / source_path
     _, tasks = load_tasks(repo, str(source_path))
+    # init 是显式铺卡动作：坏卡当场拒，⛔ 把 `_card_error` 藏进库。
+    # 与 run 的「只拦坏卡本人」不冲突：入库要干净，运行要隔离。
+    _invalid = [t for t in tasks if isinstance(t, dict) and t.get("_card_error")]
+    if _invalid:
+        raise AuroraError(
+            "；".join(f"{t.get('id')}: {t['_card_error']}" for t in _invalid),
+            fix="先修卡定义再 init；运行期单张坏卡不会拖死其它卡")
     store = repo / DEFAULT_STORE
     store.mkdir(parents=True, exist_ok=True)
-    write_json(store / "tasks.json", {"tasks": tasks})
+
+    # 已在库的卡：以**盘上** `tasks/<id>/task.json` 为准（state／evidence 的真源就在那里），
+    # 索引只用来补「盘上没但索引里有」的条目。⛔ 反过来用索引当 prior，会把 state／evidence
+    # 当成「本来就没有」而静默抹掉——那正是 D1 要防的病，只是换了个入口。
+    existing = {}
+    for record in load_all_cards(repo):
+        if isinstance(record, dict) and record.get("id"):
+            existing[str(record["id"])] = record
+    for record in cards_on_disk(repo):
+        if isinstance(record, dict) and record.get("id"):
+            existing[str(record["id"])] = record
+
+    kept, retaken, fresh, refused, warned_new = [], [], [], [], []
+    merged = []
     for task in tasks:
-        save_task(repo, task, "pending")
+        task_id = str(task.get("id"))
+        prior = existing.get(task_id)
+        if prior is None:
+            # 新卡：复用 intake 的 `preflight_refusals` 算一遍，但**只警告不拒收**。
+            # ⛔ 为什么不在 init 硬拒（与 intake 的一处有意差异）：`init` 是整批铺卡集，
+            # 一张卡预检不过就把整批拦下来，是改坏既有行为（底线二）；而且「预检拒」
+            # 本身就是 `run` 要落成 receipt 的一种停因（`preflight_refused`），
+            # 在 init 就拦掉等于让那条路永远跑不到。收单张卡的硬拒在 `intake`。
+            blocking, _warnings = preflight_refusals(task, repo=repo)
+            if blocking:
+                warned_new.append((task_id, "；".join(
+                    "{}：{}".format(item["code"], item["detail"]) for item in blocking)))
+            fresh.append(task_id)
+            merged.append(task)
+            continue
+        # 已在库：先看它现在到底跑到哪了（以 per-task task.json 为准）。
+        try:
+            prior_state = state_of(repo, task_id)
+        except Exception:
+            prior_state = "unknown"
+        if force and prior_state == "pending":
+            retaken.append(task_id)
+            merged.append(task)
+            continue
+        # 保留航行史，只把卡定义更新过去；⛔ 不碰 state／evidence／origin／worktree／branch。
+        record = dict(task)
+        for field in ("state", "evidence", "origin", "worktree", "branch", "commit",
+                      "updated_at", "vessel", "voyage_code", "current_run"):
+            if field in prior:
+                record[field] = prior[field]
+        kept.append((task_id, prior_state))
+        merged.append(record)
+
+    # 单卡更新保留未参与卡；多卡卡集仍按「这份卡集就是索引」替换。
+    # 两条语义分开：修一张卡不该删其它卡，整批铺卡也不该把旧卡偷偷带回来。
+    if len(tasks) == 1:
+        by_id = {}
+        for prior in existing.values():
+            if isinstance(prior, dict) and prior.get("id"):
+                by_id[str(prior["id"])] = prior
+        for task in merged:
+            by_id[str(task["id"])] = task
+        merged = [by_id[key] for key in sorted(by_id)]
+    write_json(store / "tasks.json", {"tasks": merged})
+    for task in merged:
+        task_id = str(task.get("id"))
+        if task_id in fresh:
+            task["vessel"] = allocate_vessel(repo, task)
+            save_task(repo, task, "pending")
+        elif task_id in retaken:
+            save_task(repo, task, "pending")
+        else:
+            # 已航卡：原样写回（state 从 task.json 读回，evidence 等字段已在 record 里）。
+            directory = task_dir(repo, task_id)
+            if (directory / "task.json").exists():
+                if not task.get("voyage_code"):
+                    task["voyage_code"] = voyage_code(directory)
+                write_json(directory / "task.json", task)
+            else:
+                save_task(repo, task, task.get("state") or "pending")
+
+    if kept:
+        detail = "、".join("{}（{}）".format(tid, st) for tid, st in kept)
+        print("保留 {} 张已在库的卡，未重置：{}".format(len(kept), detail))
+    if retaken:
+        print("重收 {} 张（--force，原本是 pending）：{}".format(len(retaken), "、".join(retaken)))
+    for task_id, why in warned_new:
+        print("⚠️ {} 预检会拒（已铺 pending，run 时才停）：{}".format(task_id, why), file=sys.stderr)
+    for task_id, why in refused:
+        print("拒 {}：{}".format(task_id, why), file=sys.stderr)
+    if refused:
+        print("INIT 铺 {} 张，拒 {} 张".format(len(merged) - len(refused), len(refused)))
+        return 1
     return 0
+
+
+INBOX = Path("cards") / "inbox"
+
+
+SKILLS_ROOT = SKILL_ROOT.parent      # 本技能所在的技能库（`skills/`）
+CHAIN_MODE_DEFAULT = "scan"          # scan＝扫本地库；manifest＝只认清单（发布包）；off＝不挂
+
+
+def skills_root_now():
+    return Path(os.environ.get("AURORA_SKILLS_ROOT") or SKILLS_ROOT)
+
+
+def chain_mode_now():
+    mode = os.environ.get("AURORA_CHAIN_MODE") or CHAIN_MODE_DEFAULT
+    if mode not in ("scan", "manifest", "off"):
+        raise AuroraError("AURORA_CHAIN_MODE={!r} 不认".format(mode),
+                          fix="只认 scan（扫本地库）／manifest（只认发布包清单）／off（不挂）")
+    return mode
+
+
+def chain_for(task, mode=None, root=None):
+    """这张卡该挂哪几件技能。只读索引、只做路径与名字命中，⛔ 不调模型。"""
+    mode = mode or chain_mode_now()
+    if mode == "off" or task.get("skills"):
+        return [], root or skills_root_now()
+    root = Path(root or skills_root_now())
+    return skillchain.match(task, skillchain.index(root, mode)), root
+
+
+def state_of(repo, task_id):
+    """这张卡现在到哪了：以 per-task `task.json` 为准，没有就按索引里的 state，再没有当 pending。"""
+    record = repo / DEFAULT_STORE / "tasks" / str(task_id) / "task.json"
+    if record.exists():
+        try:
+            return json.loads(record.read_text(encoding="utf-8")).get("state") or "pending"
+        except (OSError, json.JSONDecodeError):
+            return "unknown"
+    index = repo / DEFAULT_STORE / "tasks.json"
+    if index.exists():
+        try:
+            for item in json.loads(index.read_text(encoding="utf-8")).get("tasks") or []:
+                if str(item.get("id")) == str(task_id):
+                    return item.get("state") or "pending"
+        except (OSError, json.JSONDecodeError):
+            pass
+    return "pending"
+
+
+def _card_from_text(text, where):
+    """从一张航卡文件里取出卡：Markdown（可带 `> 出处:` 行 + 一个 ```json 围栏）或纯 JSON。
+
+    ⛔ 不做自由文本解析：卡必须是结构化的，人话放 `> 出处：`，机器读的那份放围栏里。
+    """
+    note = ""
+    for line in text.splitlines():
+        stripped = line.strip().lstrip(">").strip()
+        for tag in ("出处", "来自"):
+            if stripped.startswith(tag) and ("：" in stripped or ":" in stripped):
+                note = stripped[len(tag):].lstrip("：: ").strip()
+                break
+        if note:
+            break
+    body = text
+    fenced = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+    if fenced:
+        body = fenced.group(1)
+    try:
+        card = json.loads(body)
+    except json.JSONDecodeError:
+        try:
+            card = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError("{}：读不出卡（要一份 JSON，或 ```json 围栏）—— {}".format(where, exc))
+    if not isinstance(card, dict):
+        raise ValueError("{}：卡必须是一个对象，不是 {}".format(where, type(card).__name__))
+    return card, note
+
+
+def intake(repo, paths, force=False, dry=False, no_chain=False):
+    """收卡入库（1.30.9）：一张一个文件，校验通过才进 `.aurora/tasks/`。
+
+    为什么要有这一层：卡以前只能整批 `init --file tasks.json`，因此「别的会话替我生成一张卡」
+    要么手工改那个大 JSON，要么根本没路。这里把「交卡」变成一条命令，并把出处记进卡里。
+
+    判据（⛔ 都是硬拒，不警告了事）：
+      1. 字段校验（validate_task）——缺什么当场说。
+      2. 预检可行性（preflight_refusals）——「ready 合取永远不可能成立」的卡不进库，
+         ⛔ 不等到花完一轮模型钱才说这张卡本来就不行。
+      3. id 撞了不覆盖：已存在的卡只有在 pending 且给了 --force 时才替。
+    """
+    store_file = repo / DEFAULT_STORE / "tasks.json"
+    existing = {}
+    if store_file.exists():
+        try:
+            data = json.loads(store_file.read_text(encoding="utf-8"))
+            for item in data.get("tasks") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    existing[str(item["id"])] = item
+        except (OSError, json.JSONDecodeError) as exc:
+            raise AuroraError("{} 读不出来：{}".format(store_file, exc),
+                              fix="先修好 .aurora/tasks.json（或从备份恢复），⛔ 不要在半坏的索引上收卡")
+    # 索引 ∪ 盘上（2026-11-27）：收卡时写回的是 `existing`，如果只从索引起手，
+    # 索引里已经掉了的卡会被这次重写**再丢一次**（病灶见 `cards_on_disk` 记的那三张）。
+    orphaned = 0
+    for record in cards_on_disk(repo):
+        if str(record["id"]) not in existing:
+            existing[str(record["id"])] = record
+            orphaned += 1
+    if orphaned:
+        print("索引少 {} 张，已按盘上补回（⛔ 不给理由就丢卡）".format(orphaned), file=sys.stderr)
+    accepted, refused = [], []
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_absolute():
+            path = repo / path
+        label = str(path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            refused.append((label, "读不出文件：{}".format(exc)))
+            continue
+        try:
+            card, note = _card_from_text(text, label)
+            validate_task(task_with_default_roles(card, repo))
+            blocking, warnings = preflight_refusals(card, repo=repo)
+            if blocking:
+                refused.append((label, "；".join("{}：{}".format(item["code"], item["detail"])
+                                                for item in blocking)))
+                continue
+        except ValueError as exc:
+            refused.append((label, str(exc)))
+            continue
+        task_id = card["id"]
+        prior = existing.get(task_id)
+        if prior is not None:
+            try:
+                prior_state = state_of(repo, task_id)
+            except Exception:
+                prior_state = "unknown"
+            if not force or prior_state != "pending":
+                # 非 pending 一律走「已入港／supersede」同一套话术（2026-12-01，aurora-guard-p1）：
+                # 以前只写「已在库」，读起来像「换个 id 就行」，于是有人直接去改已入港卡的卡面。
+                # ⛔ `--force` 对非 pending 卡无效——这条分支就是它无效的证据，别在别处再放行。
+                if prior_state != "pending":
+                    refused.append((label, card_locked_message(task_id, prior_state)))
+                else:
+                    refused.append((label, "id「{}」已在库（state={}）；改 id，或对 pending 卡加 --force 重收"
+                                    .format(task_id, prior_state)))
+                continue
+        chain = []
+        if not no_chain:
+            chain, _root = chain_for(card)
+            if chain:
+                card["skills"] = chain
+        card["vessel"] = allocate_vessel(repo, card)
+        card["origin"] = {
+            "file": str(path.relative_to(repo)) if str(path).startswith(str(repo)) else str(path),
+            "note": note,
+            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+            "ingested_at": utc_now(),
+        }
+        accepted.append((task_id, card, len(warnings)))
+        existing[task_id] = card
+
+    if dry:
+        for task_id, card, warned in accepted:
+            print("DRY 收 {}  ← {}{}".format(
+                task_id, card["origin"]["note"] or card["origin"]["file"],
+                "" if not card.get("skills") else
+                "（连锁 " + "、".join(item["name"] for item in card["skills"]) + "）"))
+        for label, why in refused:
+            print("DRY 拒 {}：{}".format(label, why))
+        return 0 if not refused else 1
+
+    for task_id, card, warned in accepted:
+        save_task(repo, card, "pending")
+        print("收 {}  ← {}{}".format(task_id, card["origin"]["note"] or card["origin"]["file"],
+                                     "" if not warned else "（{} 条预检警告）".format(warned)))
+        for item in card.get("skills") or []:
+            print("   连锁 {}（{}）：{}".format(item["name"], item["relation"], item.get("why") or ""))
+    if accepted:
+        tasks = list(existing.values())
+        store_file.parent.mkdir(parents=True, exist_ok=True)
+        write_json(store_file, {"tasks": tasks})
+    for label, why in refused:
+        print("拒 {}：{}".format(label, why), file=sys.stderr)
+    print("INTAKE 收 {} 张，拒 {} 张".format(len(accepted), len(refused)))
+    return 0 if not refused else 1
+
+
+def queue_tier(task):
+    """排队档位（2026-12-01 教师令）：天明渡自改卡排在其他卡前面，0 档先走，1 档在后。
+
+    为什么单给天明渡一档：这一层的卡改的是**发船装置本身**（航道判定、评审桥、宿主席、
+    序列器）。装置带病时，后面所有卡都在带病跑——先修装置再开工，是唯一不返工的顺序。
+    判据只看卡面声明的落点，⛔ 不看标题里的字：`allowed_paths`／`skills`／`fix_command`／
+    `implement_command` 任一处指向 `skills/天明渡Aurora` 即为 0 档。
+    """
+    probes = []
+    # 只看**卡的落点**（改哪里／挂哪件），⛔ 不看验靶命令：别的卡也会调 aurora.py 做闸，
+    # 那说明它「用」装置，不说明它「改」装置——按命令判会把半个队列都抬成 0 档。
+    for key in ("allowed_paths", "skills"):
+        value = task.get(key)
+        if isinstance(value, list):
+            probes.extend(str(item) for item in value)
+        elif value:
+            probes.append(str(value))
+    for text in probes:
+        if "天明渡Aurora" in text:
+            return 0
+    return 1
+
+
+def queue_order(tasks):
+    """按档位排，再按 id——稳定键，同一批卡跑十次顺序一致（⛔ 不用时间戳）。"""
+    return sorted(tasks, key=lambda item: (queue_tier(item), str(item.get("id") or "")))
+
+
+def hold_cli(repo, scope=None, task_id=None, reason="", release=False, list_only=False,
+             until_hours=None, as_json=False):
+    """临时停航的记账口：设／解／列。⛔ 只改停航簿，⛔ 不动任何卡 state。"""
+    body = read_hold(repo)
+    if task_id and not scope:
+        scope = "task:" + str(task_id)
+    if list_only or (not scope and not release):
+        rows = body.get("holds") or []
+        if as_json:
+            print(json.dumps({"holds": rows}, ensure_ascii=False))
+            return 0
+        if not rows:
+            print("停航簿是空的：全队照常发船")
+            return 0
+        print("── 临时停航（{} 条）──".format(len(rows)))
+        for item in rows:
+            print("{}  {}  {}  {}".format(
+                item.get("scope"), item.get("at") or "-", item.get("by") or "未记",
+                item.get("reason") or ""))
+        return 0
+    if release:
+        keep = [item for item in (body.get("holds") or [])
+                if str(item.get("scope") or "") != str(scope)]
+        dropped = len(body.get("holds") or []) - len(keep)
+        body["holds"] = keep
+        write_hold(repo, body)
+        print("已解禁 {}：撤掉 {} 条".format(scope, dropped) if dropped
+              else "没有这条停航：{}".format(scope))
+        return 0
+    if not reason.strip():
+        raise AuroraError("停航必须写理由", fix='加 --reason "为什么停、等什么再开"')
+    entry = {"scope": str(scope), "reason": str(reason).strip(), "by": "宿主（人 / 主 agent）",
+             "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    if until_hours:
+        entry["until"] = time.time() + float(until_hours) * 3600
+        entry["until_human"] = time.strftime("%Y-%m-%dT%H:%M:%S%z",
+                                            time.localtime(entry["until"]))
+    body["holds"] = [item for item in (body.get("holds") or [])
+                     if str(item.get("scope") or "") != str(scope)] + [entry]
+    path = write_hold(repo, body)
+    print("已停航 {}：{}（簿：{}）".format(scope, entry["reason"], path))
+    return 0
+
+
+def preflight_batch(repo, ids=None, chain_mode=None):
+    """批次预检（1.30.9）：发船前把「这一批能不能一起发」一次问清。
+
+    ⛔ 只读：不改 state、不写回卡、不发船。判据全部复用现成的（单卡 ready 合取、船员形状、
+    撞坞聚簇），本件不新造一条裁决。
+    """
+    tasks = load_all_cards(repo)
+    if ids:
+        wanted = set(ids)
+        tasks = [item for item in tasks if item.get("id") in wanted]
+    # 索引少卡要说出来（2026-11-27）：静默少张卡＝静默少发一趟船。
+    index_ids = set()
+    index_path = Path(repo) / DEFAULT_STORE / "tasks.json"
+    if index_path.exists():
+        try:
+            index_ids = {str(item.get("id")) for item in
+                         (read_json(index_path).get("tasks") or []) if item.get("id")}
+        except (OSError, ValueError):
+            index_ids = set()
+    disk_ids = {str(item.get("id")) for item in cards_on_disk(repo)}
+    drift = sorted(disk_ids - index_ids) if index_ids else []
+    if drift:
+        print("⚠️ 索引少 {} 张（盘上有定义，按盘上补）：{}".format(len(drift), "、".join(drift)),
+              file=sys.stderr)
+    pending = queue_order([item for item in tasks if state_of(repo, item["id"]) == "pending"])
+    _root = skills_root_now()
+    _mode = chain_mode or chain_mode_now()
+    lines = ["── 航卡预检 · 发船前（只读：不改状态、不发船）──"]
+    blocked_total = 0
+    crew_base = crew.load(repo)
+    for task in pending:
+        blocking, warnings = preflight_refusals(task, repo=repo)
+        merged, overridden, _ = crew.merge_card_crew(crew_base, task)
+        missing = crew.missing_roles(merged)
+        probe = crew.probe(merged, deep=False) if merged else {"roles": {}}
+        dead = [role for role, info in (probe.get("roles") or {}).items()
+                if not info.get("ok") and info.get("command")]
+        cost = ceiling_of(task) if "ceiling_of" in globals() else task.get("cost_ceiling")
+        chain = task.get("skills") or []
+        # 卡上没有连锁时，这里算一份**建议**（⛔ 不写卡、⛔ 不进裁决），
+        # 让人在发船前看见「它本来会挂哪几件」。`--skills-mode off` 就不算。
+        suggested = [] if (chain or _mode == "off") else chain_for(task, mode=_mode, root=_root)[0]
+        seats = "全局" if not overridden else "卡上覆盖 " + "、".join(overridden)
+        verdict = "可发" if not blocking else "拒"
+        lines.append("卡 {}  {}  船员 {}  成本上限 {}  完工 {}".format(
+            task["id"], verdict, seats, cost, task.get("state") or "pending"))
+        for item in blocking:
+            blocked_total += 1
+            lines.append("   ✗ {}：{}".format(item["code"], item["detail"]))
+        for item in warnings:
+            lines.append("   ! {}".format(item["code"]))
+        if missing:
+            lines.append("   ✗ 缺角色：{}（发船会在船员闸被拦）".format("、".join(missing)))
+            blocked_total += 1
+        if dead:
+            lines.append("   ✗ 探不通：{}（只查可执行文件；模型落档由发船时深探）".format("、".join(dead)))
+            blocked_total += 1
+        if chain:
+            # 连锁只是建议位：⛔ 不进 ready 合取，所以这里印的是「它会读到什么」，不是裁决。
+            lines.append("   连锁 " + "、".join(
+                "{}（{}）".format(item["name"], item["relation"]) for item in chain))
+            for item in chain + suggested:
+                if item.get("relation") != "touches":
+                    continue
+                skill_dir = Path(item["path"])
+                if not skill_dir.is_absolute():
+                    # 清单／索引里的 path 是相对技能库根（`skills/来雪亭Lesciotia`）；
+                    # 也容忍只写目录名（`来雪亭Lesciotia`）的那种。
+                    skill_dir = (_root.parent / skill_dir
+                                 if (_root.parent / skill_dir).exists() else _root / skill_dir)
+                gates = skillchain.gates_of(skill_dir)
+                if gates:
+                    lines.append("      交船前该跑的自家闸：{} —— ⛔ 本件不代跑".format("、".join(gates)))
+        if suggested:
+            lines.append("   连锁（建议，卡上没有）：" + "、".join(
+                "{}（{}）".format(item["name"], item["relation"]) for item in suggested))
+    if pending:
+        total_cost = sum(float(item.get("cost_ceiling") or 0) for item in pending)
+        _aur = [item for item in pending if queue_tier(item) == 0]
+        if _aur:
+            lines.append("排队档位：天明渡相关 {} 张先走（{}），其余 {} 张按 id".format(
+                len(_aur), "、".join(item["id"] for item in _aur), len(pending) - len(_aur)))
+        lines.append("批次 {} 张待发，成本上限之和 {}".format(len(pending), total_cost))
+        try:
+            sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+            import aurora_parallel as _par
+            clusters = _par.berth_clusters(pending)
+        except Exception as exc:  # 扫不了要出声，⛔ 不许当「没冲突」
+            lines.append("同坞  这轮没扫：{}（⛔ 没扫 ≠ 没冲突）".format(exc))
+        else:
+            for cluster in clusters.get("clusters") or []:
+                lines.append("同坞  {} 被 {} 张卡声明：{}（自动串行组 {}）".format(
+                    cluster["berth"], len(cluster["cards"]), "、".join(cluster["cards"]),
+                    cluster["group"]))
+                for group in cluster["merges"]:
+                    lines.append("      疑似同一件事：{} —— 要并卡跑 `aurora merge`（本件不并）"
+                                 .format("、".join(group)))
+            lines.append("同坞  {} 对撞坞，聚成 {} 处".format(
+                clusters.get("pairs", 0), len(clusters.get("clusters") or [])))
+            # 船坞容量与批次（1.30.14）：把「这一批能不能一起发」从算力问题拉回机器现状。
+            # ⛔ 只出建议：不改批次、不改 state、不发船；读数读不出就按保守档并明说。
+            try:
+                sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+                import aurora_capacity as _cap
+            except Exception as exc:
+                lines.append("容量  这轮没算：{}（⛔ 没算 ≠ 够用）".format(exc))
+            else:
+                facts = _cap.probe(repo)
+                lanes, reasons = _cap.lanes_of(facts, pending)
+                scheme = _cap.plan(repo, pending, lanes, clusters=clusters,
+                                   disk_free_mb=facts.get("disk_free_mb"))
+                lines.append("")
+                lines.extend(_cap.render(facts, scheme, lanes, reasons))
+    else:
+        lines.append("没有 pending 的卡：没什么可发的")
+    lines.append("结论 " + ("PASS" if blocked_total == 0 else "REFUSED（{} 条硬伤）".format(blocked_total)))
+    print("\n".join(lines))
+    return EXIT_PREFLIGHT if blocked_total else 0
 
 
 def dry_run(repo):
@@ -401,7 +1762,7 @@ def dry_run(repo):
             print(f"  · {task['id']}: 未声明 goal（旧卡兼容路径，只按 build/test/review 判）")
         if task.get("model_group"):
             print(f"  · {task['id']}: model_group={task['model_group']}（只经 $AURORA_MODEL_GROUP 传给命令）")
-        blocking, warnings = preflight_refusals(task)
+        blocking, warnings = preflight_refusals(task, repo=repo)
         for item in blocking:
             print(f"  ⛔ {task['id']}: 前置预检会拒（{item['code']}）——run 不建 worktree、不跑实现器")
         for item in warnings:
@@ -469,18 +1830,31 @@ def portability_audit(repo, tasks=None):
     return findings
 
 
-def store_size(repo):
-    """`.aurora` 占多大（字节）——顺手给一个「盘别被它写满」的读数。"""
+def store_size(repo, _memo=None):
+    """`.aurora` 占多大（字节）——顺手给一个「盘别被它写满」的读数。
+
+    性能（aurora-perf-p1，2026-12-01）：一次 `status` 里这个函数会被调两次
+    （打占用行 + 判 2 GB 阈值），每次都是一趟全树 `rglob`——本机实测 12 194 个文件、
+    53 080 次 `posix.stat`，占 `status` 的 90%。
+
+    ⛔ 不引入跨进程缓存（那是第二个真值源，forbidden 第 8 条）：去重只活在
+    **一次调用**的内存里，进程一退就没了，所以「漏」的时间窗是零。
+    传 `_memo`（一个 dict）就在该 dict 里记一次；不传就是老行为，一趟一扫。
+    """
+    key = str(repo)
+    if _memo is not None and key in _memo:
+        return _memo[key]
     root = repo / DEFAULT_STORE
-    if not root.exists():
-        return 0
     total = 0
-    for path in root.rglob("*"):
-        try:
-            if path.is_file():
-                total += path.stat().st_size
-        except OSError:
-            continue
+    if root.exists():
+        for path in root.rglob("*"):
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+    if _memo is not None:
+        _memo[key] = total
     return total
 
 
@@ -507,11 +1881,72 @@ def age_days(stamp):
 _VOYAGE_HOURS = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 
 
-def vessel_name():
-    """执航船舶名：AURORA_VESSEL > git user.name > USER > 民主号（致敬十六铺客轮）。
+_VESSEL_MAX = 14  # 短船名上限（不含「号」）：超过就缩略，短名原样用。
 
-    纯显示层，一个用户一艘船；⛔ 不当主键。末尾统一去掉「号」，免得出现「Zane号号」。
+# 默认短名备选（彩蛋）：十六铺／温州沿海真实老船名 ＋ 用户追加的雅名。
+# 分配概率（用户令 2026-11-30 改）：身份／东十四／其余各 = 14:7:1（票额比），
+# 总票 140+70+83×10=1040 ⇒ 归一后身份≈13.46%、东十四≈6.73%、每条普通≈0.96%。
+# 2026-11-30 追加 24 条温州沿海地名与神祇名（南麂…天光晓），与其余普通船同权。
+# 新卡用持久加权洗牌袋；旧显示回退仍用 hostname 确定性掷骰（比例同步）。
+# 已写入 task.vessel 的卡不再重抽，⛔ 不会因换算法改变历史航次。
+_VESSEL_SHARE_UNIT = 10           # 「1 份」的票额：身份 14 份、东十四 7 份、普通各 1 份
+_VESSEL_ID_SHARE = 14 / 104          # 身份在总空间：14 份 ≈13.46%（与权重 140/1040 一致）
+_VESSEL_DONGSHI_SHARE = 7 / 104      # 东十四在总空间：7 份 ≈6.73%（权重 70/1040）
+_VESSEL_DONGSHI_IN_EGG = 7 / 90      # 身份之外（彩蛋空间）：东十四 7/(83+7)=7/90≈7.78%
+_VESSEL_EGGS = (
+    "东十四", "民主", "民主4", "民主18", "民主19", "工农兵10", "工农兵19",
+    "太平", "广济", "百灵", "喜鹊", "新上海", "温州", "永宁", "繁新", "荣新",
+    "昌新", "盛新", "展新", "望新", "茂新", "鸿新", "长自", "长力", "长松",
+    "长柏", "长更", "长生", "长锦", "长绣", "长山", "长河", "海晏", "康克斯特",
+    "穿山", "大华", "海平",
+    # 2026-11-28 追加的雅名（与普通船同权）
+    "蜜柑", "禅院", "教院", "茶院", "中川", "磁石", "流形", "欧式", "丰多",
+    "翡冷翠", "普拉托", "华盖", "墨池", "七虹桥", "谢池", "安澜", "来雪",
+    "照月", "太玉", "鸡尾酒", "水滴", "乌塞拉", "蝶花",
+    # 2026-11-30 追加：温州沿海地名与神祇名（与普通船同权，各 1 份）
+    "南麂", "北麂", "蓝色空间", "王希天", "高昌", "楼兰", "于阗", "葱岭",
+    "东瓯王", "杨府", "平水", "三港", "忠靖", "临水夫人", "马夫人", "天后",
+    "日头佛", "月光佛", "响佛", "闪龙", "蓝冲", "横河", "龙星", "天光晓",
+)
+
+
+def _vessel_roll():
+    """本机 hostname → [0,1) 确定性概率值。⛔ 不读时钟、不用随机数。"""
+    host = ""
+    try:
+        host = socket.gethostname() or ""
+    except OSError:
+        pass
+    digest = int(hashlib.sha256(("vessel-egg|" + host).encode("utf-8")).hexdigest()[:8], 16)
+    return digest / 0xFFFFFFFF
+
+
+def _default_vessel_egg(p=None):
+    """按概率选一条彩蛋船名：东十四 7/90（彩蛋空间内），其余 83 条均分余下（各 1/90）。
+
+    p 是 [0,1) 的本机概率值；调用方若已掷过就传进来，避免重复 hash。
+    比例随 _VESSEL_DONGSHI_SHARE／_VESSEL_EGGS 走，⛔ 不在这里写死数字。
     """
+    q = _vessel_roll() if p is None else p
+    if q < _VESSEL_DONGSHI_IN_EGG:
+        return "东十四"
+    others = _VESSEL_EGGS[1:]        # 83 条（池里第一条就是东十四）
+    idx = int((q - _VESSEL_DONGSHI_IN_EGG) / (1 - _VESSEL_DONGSHI_IN_EGG) * len(others))
+    return others[min(idx, len(others) - 1)]
+
+
+_VESSEL_IDENTITY_CACHE = {}
+
+
+def _vessel_identity():
+    """身份名（未做概率选择）：AURORA_VESSEL > git user.name > USER；取不到返回空。
+
+    结果按环境变量缓存：GUI 每 1.8s 轮询一次，⛔ 不为一个显示名反复起 git 子进程。
+    """
+    cache_key = ((os.environ.get("AURORA_VESSEL") or "").strip(),
+                 os.environ.get("USER") or os.environ.get("USERNAME") or "")
+    if cache_key in _VESSEL_IDENTITY_CACHE:
+        return _VESSEL_IDENTITY_CACHE[cache_key]
     raw = ""
     env = (os.environ.get("AURORA_VESSEL") or "").strip()
     if env:
@@ -526,30 +1961,281 @@ def vessel_name():
     if not raw:
         raw = (os.environ.get("USER") or os.environ.get("USERNAME") or "").strip()
     if not raw or raw.lower() in {"root", "none", "unknown"}:
-        raw = "民主"
-    return raw[:-1] if raw.endswith("号") else raw
+        _VESSEL_IDENTITY_CACHE[cache_key] = ""
+        return ""
+    resolved = raw[:-1] if raw.endswith("号") else raw
+    _VESSEL_IDENTITY_CACHE[cache_key] = resolved
+    return resolved
 
 
-def voyage_code(directory):
-    """航次号：年末位+月日+小时字母+序号字母，如 61126XA。
+def _vessel_raw():
+    """最终船名核心（不含「号」）：33.33% 用身份名，66.67% 走彩蛋池。
 
-    时间源用 task.json 的 st_birthtime（建卡时刻，稳定）；⛔ 不用 updated_at——
-    它每次 save_task 都刷新，拿它算会让航次号随任务推进漂移。序号位按同小时
-    （同年月日+小时字母）已有航次的 id 排序推导，A 起顺延，避免撞号。
-    取不到建卡时间返回 None——显示层就不写，⛔ 不编造。
+    AURORA_VESSEL 显式指定时是硬覆盖，永远用它（调试／用户主动认领船名）。
+    其余情况按 hostname 确定性掷骰：落在身份份额用身份名，否则走彩蛋池。
+    ⛔ 同一台机器反复 status 结果一致。
     """
-    path = Path(directory) / "task.json"
+    env = (os.environ.get("AURORA_VESSEL") or "").strip()
+    if env:                            # 显式认领：硬覆盖，不走概率
+        return env[:-1] if env.endswith("号") else env
+    p = _vessel_roll()
+    if p < _VESSEL_ID_SHARE:
+        identity = _vessel_identity()  # 只在需要时才跑 git，省一次子进程
+        if identity:
+            return identity
+    # 彩蛋份额：把 p 从 [ID_SHARE,1) 归一化到 [0,1) 再按 14/86 分
+    q = (p - _VESSEL_ID_SHARE) / (1 - _VESSEL_ID_SHARE)
+    return _default_vessel_egg(q)
+
+
+def _vessel_short(raw):
+    """身份源 → 短核心名（不含「号」）：短名原样，长 ID 缩成可辨识短名。
+
+    长 ID 的常见形态逐个拆：邮箱取 local part；GitHub noreply 的数字前缀去掉；
+    仍过长的在自然断点取前段，实在没断点就截前 12 位 + 2 位确定性校验（防歧义）。
+    ⛔ 不掷骰、不读时钟：同一身份每次缩略结果必须一致。
+    """
+    s = (raw or "").strip()
+    if "@" in s:                       # 邮箱：336877330+L4ST-afk@users.noreply.github.com
+        s = s.split("@", 1)[0]
+    s = re.sub(r"^\d+[+._-]", "", s).strip("+._-")  # 去 GitHub noreply 的数字前缀
+    if not s:
+        s = _default_vessel_egg()
+    if len(s) <= _VESSEL_MAX:
+        return s
+    parts = re.split(r"[+._]", s)      # 自然断点优先，⛔ 不从连字符中间砍（dia-shadow 是完整词）
+    head = parts[0] if len(parts[0]) >= 3 else s
+    if len(head) > _VESSEL_MAX:
+        tail = hashlib.sha256(s.encode("utf-8")).hexdigest()[:2]
+        head = head[:12] + tail
+    return head
+
+
+def vessel_name():
+    """执航船舶名（显示层短名，统一带「号」）：Zane号／dia-shadow号。
+
+    纯显示层，一个用户一艘船；⛔ 不当主键。短名原样，长 ID 经 _vessel_short 缩略；
+    中文环境下裸名看着像用户本人就是那条船，故一律带「号」。完整身份见 vessel_full_name。
+    """
+    # 2026-11-28 用户令：「执航的'{船名}'和'号'中间给一个空格」。
+    # 拉丁船名与「号」之间补一个空格（dia-shadow 号），中西文混排不贴字；
+    # 已是中文船名（如「北辰」）也统一补，保持同一写法。
+    return _vessel_short(_vessel_raw()) + " 号"
+
+
+def vessel_full_name():
+    """完整船名（未缩略，带「号」）：给 title 核对用，确认短名对应谁。"""
+    return _vessel_raw() + "号"
+
+
+def vessel_pool():
+    """真实船名去重池（显示层短名，含「 号」），供建卡与翻页共用。
+
+    2026-11-28 修：旧版用 `_vessel_raw()`（**掷骰结果**）当池首项，而掷骰落在彩蛋上时
+    身份名根本不进池——于是 `vessel_weights` 给身份留的 140 票无处安放，
+    `assert sum(...) == 2880` 当场炸。
+    判据：池是**候选全集**，不是「本机这次抽到的那一条」；身份名只要存在就必须在池里，
+    ⛔ 不因本机这次没抽到它就把它从候选里删掉（那会让权重表与池对不上）。
+    """
+    out = []
+    identity = _vessel_identity()
+    if identity:
+        out.append(_vessel_short(identity) + " 号")
+    for name in _VESSEL_EGGS:
+        label = _vessel_short(name) + " 号"
+        if label not in out:
+            out.append(label)
+    return out
+
+
+def vessel_weights():
+    """船号的精确整数票份额：身份 140／东十四 70／其余各 10，共 1040。
+
+    票额比 14:7:1（用户令 2026-11-30）；池 = 身份 1 条 ＋ 彩蛋 84 条 = 85 条，
+    彩蛋里东十四 70 票、其余 83 条各 10 票 ⇒ 140 + 70 + 83×10 = 1040。
+    归一概率：身份 140/1040≈13.46%、东十四 70/1040≈6.73%、其余各 10/1040≈0.96%。
+    ⛔ 不写死总数：池大小会随彩蛋增减变，总数必须由池现算，加一条船名就断言炸。
+    身份缺失时把 140 票按原比例分给彩蛋池，⛔ 不把缺失身份变成零概率空项。
+    """
+    pool = vessel_pool()
+    identity = _vessel_identity()
+    identity_label = (_vessel_short(identity) + " 号") if identity else None
+    weights = {}
+    for name in pool:
+        if identity_label and name == identity_label:
+            weights[name] = 14 * _VESSEL_SHARE_UNIT
+        elif name == "东十四 号":
+            weights[name] = 7 * _VESSEL_SHARE_UNIT
+        else:
+            weights[name] = _VESSEL_SHARE_UNIT
+    if not identity_label:
+        # 无身份时仍保留东十四 7 份；其余船均分余下票数。
+        others = [name for name in pool if name != "东十四 号"]
+        base, extra = divmod(14 * _VESSEL_SHARE_UNIT + 7 * _VESSEL_SHARE_UNIT
+                             + _VESSEL_SHARE_UNIT * (len(pool) - 2), len(others))
+        for index, name in enumerate(others):
+            weights[name] = base + (1 if index < extra else 0)
+    # 总数由池现算：身份 140 + 东十四 70 + 其余各 10。
+    expected = (14 * _VESSEL_SHARE_UNIT + 7 * _VESSEL_SHARE_UNIT
+                + _VESSEL_SHARE_UNIT * (len(pool) - 2)) if identity_label else sum(weights.values())
+    assert sum(weights.values()) == expected, (
+        "vessel weights must sum to %d, got %d" % (expected, sum(weights.values())))
+    return weights
+
+
+VESSEL_SHUFFLE_FILE = "vessel-shuffle.json"
+
+
+def _shuffle_bag(pool, last=None, weights=None, rng=None):
+    """加权洗牌袋：每轮精确兑现票额，且相邻（含跨轮）不重复。
+
+    每次按剩余票额抽候选，但先检查「抽完后剩余序列仍可无相邻重名」。
+    这样不会走到末尾只剩同一种船而死循环；均匀池仍等价于 Fisher–Yates。
+    """
+    import random
+    rng = rng or random.SystemRandom()
+    left = {name: int((weights or {}).get(name, 1)) for name in pool}
+    if any(count <= 0 for count in left.values()):
+        raise ValueError("shuffle weights must be positive integers")
+    total = sum(left.values())
+    previous = last if last in left else None
+    bag = []
+    while total:
+        feasible = []
+        for name, count in left.items():
+            if not count or name == previous:
+                continue
+            left[name] -= 1
+            remaining = total - 1
+            if remaining:
+                max_name, max_count = max(left.items(), key=lambda item: item[1])
+                limit = remaining // 2 if max_name == name else (remaining + 1) // 2
+                valid = max_count <= limit
+            else:
+                valid = True
+            left[name] += 1
+            if valid:
+                feasible.append((name, count))
+        if not feasible:
+            raise ValueError("weighted bag has no non-repeating arrangement")
+        pick = rng.randrange(sum(count for _, count in feasible))
+        for name, count in feasible:
+            if pick < count:
+                break
+            pick -= count
+        bag.append(name)
+        left[name] -= 1
+        total -= 1
+        previous = name
+    return bag
+
+
+def allocate_vessel(repo, task):
+    """新卡建卡时从持久洗牌袋抽一条真实船名，写进 task.vessel。
+
+    状态在 `.aurora/vessel-shuffle.json`，跨命令、跨重启连续；每轮精确兑现权重票额。
+    显式 AURORA_VESSEL 是用户指定身份，不覆盖；已有 vessel 的旧卡也不重抽。
+    """
+    if task.get("vessel") or os.environ.get("AURORA_VESSEL", "").strip():
+        return task.get("vessel") or vessel_name()
+    weights = vessel_weights()
+    pool = list(weights)
+    if not pool:
+        raise AuroraError("真实船号池为空", fix="检查 _VESSEL_EGGS 与 AURORA_VESSEL")
+    store = Path(repo) / DEFAULT_STORE
+    store.mkdir(parents=True, exist_ok=True)
+    handle = filelock.open_locked(store / "vessel-shuffle.lock", blocking=True)
     try:
-        st = path.stat()
-        born = getattr(st, "st_birthtime", None)
-        if born is None:
-            born = st.st_mtime
-        dt = datetime.fromtimestamp(born)
-    except OSError:
-        return None
-    prefix = "{}{:02d}{:02d}{}".format(
+        path = store / VESSEL_SHUFFLE_FILE
+        try:
+            state = read_json(path)
+        except (OSError, ValueError):
+            state = {}
+        signature = json.dumps(weights, ensure_ascii=False, sort_keys=True)
+        # 权重或船池变更时作废旧袋，⛔ 不拿旧概率继续分新卡。
+        same_pool = state.get("weights") == signature
+        bag = [x for x in (state.get("bag") or []) if x in pool] if same_pool else []
+        last = state.get("last") if same_pool else None
+        if not bag:
+            bag = _shuffle_bag(pool, last=last, weights=weights)
+        chosen = bag.pop(0)
+        write_json(path, {"version": 2, "weights": signature, "bag": bag, "last": chosen})
+        return chosen
+    finally:
+        filelock.release(handle)
+
+
+def _voyage_prefix(dt):
+    """航次码前缀：年末位 + 月 + 日 + 小时字母（如 61128V）。"""
+    return "{}{:02d}{:02d}{}".format(
         dt.year % 10, dt.month, dt.day, _VOYAGE_HOURS[dt.hour])
-    # 同小时已有航次：扫同级 tasks 目录，按各自建卡时间排序定序号。
+
+
+def _voyage_seq(idx):
+    """同小时序号：A→B→…→Z→AA→AB…（超过 26 进位成两位，防批量建卡撞号）。"""
+    if idx < 26:
+        return chr(ord("A") + idx)
+    return chr(ord("A") + idx // 26 - 1) + chr(ord("A") + idx % 26)
+
+
+# 航次码形状：5 位数字（年末位／月／日）＋ 小时字母 ＋ 1–2 位序号字母。
+_VOYAGE_CODE_RE = re.compile(r"^(\d)(\d{2})(\d{2})([A-Z])([A-Z]{1,2})$")
+
+
+def voyage_code_format_ok(code):
+    """航次码形状对不对（`codes` 用它判「格式异常」）。⛔ 不判唯一性，那是另一件事。"""
+    match = _VOYAGE_CODE_RE.match(str(code or "").strip())
+    if not match:
+        return False
+    _year, month, day, hour, _seq = match.groups()
+    if not 1 <= int(month) <= 12 or not 1 <= int(day) <= 31:
+        return False
+    return hour in _VOYAGE_HOURS
+
+
+def voyage_code_prefix_of(code):
+    """从一枚合法航次码里取出「同小时桶」前缀（5 位数字 ＋ 小时字母）。"""
+    match = _VOYAGE_CODE_RE.match(str(code or "").strip())
+    if not match:
+        return None
+    year, month, day, hour, _seq = match.groups()
+    return year + month + day + hour
+
+
+def voyage_taken_codes(directory, skip=None):
+    """全库（同级 tasks 目录）已 pin 的航次码 → {code: task_id}。
+
+    2026-12-01 加（aurora-guard-p1）。病灶：旧 `voyage_code()` 定序号只看「同小时兄弟卡
+    的建卡时间排序」，**不查已被 pin 的码**——`mutual-learning-operations-p1` 与
+    `mutual-learning-visual-p1` 于是都拿到 61128VF，`status` 照常显示，没人报错。
+    现在把「已经发出去的号」当成占用表，新号必须绕开它。⛔ 只读，不改任何卡。
+    """
+    taken = {}
+    parent = Path(directory).parent
+    try:
+        entries = sorted(parent.iterdir())
+    except OSError:
+        return taken
+    for entry in entries:
+        if not entry.is_dir() or (skip and entry.name in skip):
+            continue
+        record_path = entry / "task.json"
+        if not record_path.exists():
+            continue
+        try:
+            record = read_json(record_path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        code = str(record.get("voyage_code") or "").strip()
+        if code:
+            taken.setdefault(code, str(record.get("id") or entry.name))
+    return taken
+
+
+def _voyage_base_index(directory, dt):
+    """同小时兄弟卡按建卡时间排序，本卡排第几位（老口径，只作**起点**，不是结论）。"""
     siblings = []
     parent = Path(directory).parent
     try:
@@ -565,14 +2251,65 @@ def voyage_code(directory):
             if (bdt.year, bdt.month, bdt.day, bdt.hour) == (dt.year, dt.month, dt.day, dt.hour):
                 siblings.append((b, d.name))
     except OSError:
-        pass
+        return 0
     siblings.sort()
-    idx = next((i for i, (_, name) in enumerate(siblings) if name == Path(directory).name), 0)
-    if idx < 26:
-        seq = chr(ord("A") + idx)
-    else:  # 超过 26 进位成两位，防批量建卡撞号
-        seq = chr(ord("A") + idx // 26 - 1) + chr(ord("A") + idx % 26)
-    return prefix + seq
+    return next((i for i, (_, name) in enumerate(siblings) if name == Path(directory).name), 0)
+
+
+def voyage_code(directory, taken=None):
+    """航次号：年末位+月日+小时字母+序号字母，如 61126XA。
+
+    首次建卡按 task.json 的 st_birthtime 计算并持久化；之后只读 voyage_code，
+    避免文件重写刷新 birthtime 后漂移。取不到建卡时间且尚未固定时返回 None。
+
+    **pin 前必查全库**（2026-12-01，aurora-guard-p1）：基准序号只是起点；若
+    `前缀+序号` 已被别的卡 pin 走，就在**同一小时桶内顺延**（A→B→…→Z→AA），
+    ⛔ 不再出现两张卡同号而没人报错。用户手给的 `voyage_code` 视为权威，原样返回、
+    ⛔ 不改写（要改由人显式改，或对 pending 卡跑 `codes --fix`）。
+
+    `taken` 可传入调用方**已经扫好**的占用表（`codes` 逐卡循环时避免 O(n²) 重扫）。
+    """
+    path = Path(directory) / "task.json"
+    try:
+        record = read_json(path)
+    except (json.JSONDecodeError, ValueError, OSError):
+        record = {}
+    pinned = str(record.get("voyage_code") or "").strip()
+    if pinned:
+        return pinned
+    try:
+        st = path.stat()
+        born = getattr(st, "st_birthtime", None)
+        if born is None:
+            born = st.st_mtime
+        dt = datetime.fromtimestamp(born)
+    except OSError:
+        return None
+    prefix = _voyage_prefix(dt)
+    if taken is None:
+        taken = voyage_taken_codes(directory)
+    idx = _voyage_base_index(directory, dt)
+    code = prefix + _voyage_seq(idx)
+    # 顺延上限：同小时桶最多 26×27 个号；撞满就是异常，⛔ 不无限循环。
+    for _ in range(26 * 27):
+        if code not in taken:
+            return code
+        idx += 1
+        code = prefix + _voyage_seq(idx)
+    return code
+
+def task_label(directory, task_id=None, code=None):
+    """人读船卡标签：航次只作显示前缀，task_id 仍是唯一主键。
+
+    `code` 可传入调用方**已经读到**的 `voyage_code`（aurora-perf-p1，2026-12-01）：
+    `status` 逐卡循环里 `record` 已经是一份 `task.json`，再让本函数去 `read_json`
+    同一份文件就是白读一遍（本机实测 40 张卡 × 1 次重复读）。
+    不传就是老行为，自己去读。
+    """
+    if code is None:
+        code = voyage_code(directory)
+    ident = str(task_id) if task_id is not None else Path(directory).name
+    return "【航次】{} {}".format(code, ident) if code else ident
 
 
 def group_peers(repo, task, probe_lock=False):
@@ -640,38 +2377,85 @@ NAUTICAL_HAZARD = {
     "goal": "目的港的灯不认这趟货",
 }
 NAUTICAL_UNKNOWN = "海图上没画这一带，先抛锚测深"
+# 危害行的**标签**（1.33.1，2026-11-30 用户指出的逻辑错）：以前不管什么缘故，
+# 这一行一律叫「触礁」——于是「出港文书没齐，拦门沙外只能候着」被记成了触礁。
+# 船没撞上东西、只是等在拦门沙外，那不是触礁。标签按缘故给，⛔ 不再一个词盖全：
+#   触礁／触浅＝真撞上了底；候潮＝等条件；缺煤＝钱不够；越界＝越权；候裁＝等人判。
+NAUTICAL_HAZARD_LABEL = {
+    "preflight_refused": "候潮",
+    "attempts_exhausted": "触浅",
+    "cost_ceiling": "缺煤",
+    "violations": "越界",
+    "tests_fail": "测浅",
+    "acceptance_vote": "候裁",
+    "reviews_vote": "候裁",
+    "goal": "错港",
+}
+NAUTICAL_HAZARD_LABEL_FALLBACK = "受阻"
+
 # ── 时代带（1.19.0）───────────────────────────────────────────────────────
-# 本船的时代不钉死：一条船漂在 1912–1999 之间，船型／动力／设备都随这一段走。
+# 本船的时代不钉死：一条船漂在 1877–1999 之间，船型／动力／设备都随这一段走。
 # 规矩：**同一次任务内必须自洽**（呼号、助航设备、术语都按这一段的说法），
 # 任务之间可以不同——换一张卡就是换一条船。时代由卡上的 `era`（可选）指定，
 # 不给就按 task_id 确定性抽一段，所以同一张卡反复 status 永远是同一个时代。
 ERA_BANDS = {
+    "qing_late": {
+        "range": "1877–1911", "ship": "木壳或铁壳沿海帆汽船，靠风也靠煤，水砣测深",
+        "ship_en": "wooden or iron coastal sailing-steamer, wind and coal, hand-lead soundings",
+        "nav": "磁罗经配灯浮与山头叠标，手抛水砣测深，旗语与号灯",
+        "nav_en": "magnetic compass, lighted buoys and transit marks, hand lead for soundings, signal flags and lamps",
+        "signal": "旗语与号灯，汽笛少见",
+        "knows": "磁罗经、水砣、灯浮、叠标、旗语、号灯、蒸汽机、煤仓、帆索",
+        "unknows": "雷达、测深仪、无线电、GPS、柴油、VHF、卫星",
+        "knows_en": "the magnetic compass, the hand lead, lighted buoys, transit marks, signal flags, lamps, steam engines, coal bunkers, cordage",
+        "unknows_en": "radar, echo sounders, wireless, GPS, diesel, VHF, satellites",
+    },
     "republic_early": {
         "range": "1912–1937", "ship": "铁壳沿海汽船，烧煤，单螺旋桨",
+        "ship_en": "iron coastal steamer, coal-fired, single screw",
         "nav": "回声测深仪每隔一阵打一次，磁罗经配灯浮与山头叠标",
         "nav_en": "echo sounder at intervals, magnetic compass, lighted buoys and transit marks",
         "signal": "旗语与汽笛",
+        "knows": "回声测深仪、磁罗经、灯浮、叠标、汽笛、蒸汽机、煤仓",
+        "unknows": "雷达、无线电、GPS、柴油、VHF、卫星",
+        "knows_en": "the echo sounder, magnetic compass, lighted buoys, transit marks, steam whistles, steam engines, coal bunkers",
+        "unknows_en": "radar, wireless, GPS, diesel, VHF, satellites",
     },
     "republic_late": {
         "range": "1937–1949", "ship": "沿海汽船，烧煤，机器老旧常要停机",
+        "ship_en": "coastal steamer, coal-fired, old machinery often stopping",
         "nav": "贴着灯浮走，测深仪不离手，无线电时断时续",
         "nav_en": "hugging the lighted buoys, echo sounder always in hand, wireless often failing",
         "signal": "汽笛为主，灯语为辅",
+        "knows": "测深仪、灯浮、无线电（时断时续）、汽笛、灯语、蒸汽机",
+        "unknows": "雷达、GPS、柴油、VHF、卫星",
+        "knows_en": "the echo sounder, lighted buoys, wireless (when it works), steam whistles, signal lamps, steam engines",
+        "unknows_en": "radar, GPS, diesel, VHF, satellites",
     },
     "postwar": {
         "range": "1950–1979", "ship": "汽船与早期柴油机船混着用，铁壳，舱面刷得雪白",
+        "ship_en": "steamers and early diesel ships mixed, iron hulls, decks scrubbed white",
         "nav": "雷达扫浮标，认左红右绿与尾灯，天文定位备份",
         "nav_en": "radar sweeping for buoys, red-right-green and stern lights, celestial fix as backup",
         "signal": "汽笛与无线电话",
+        "knows": "雷达、测深仪、无线电话、天文定位、柴油机、汽笛",
+        "unknows": "GPS、卫星、VHF 数字呼号、电子海图",
+        "knows_en": "radar, the echo sounder, radiotelephone, celestial fixes, diesel engines, steam whistles",
+        "unknows_en": "GPS, satellites, digital VHF calls, electronic charts",
     },
     "late": {
         "range": "1980–1999", "ship": "柴油机货轮，驾驶台有雷达与卫导",
+        "ship_en": "diesel freighter, radar and satnav on the bridge",
         "nav": "雷达＋GPS，浮标与叠标照旧看一眼",
         "nav_en": "radar and GPS, buoys and transit marks still checked by eye",
         "signal": "VHF 与汽笛",
+        "knows": "雷达、GPS、卫导、VHF、柴油机、电子海图",
+        "unknows": "（本段已是终点，无后世设备；仍不点断然船型名）",
+        "knows_en": "radar, GPS, satellite navigation, VHF, diesel engines, electronic charts",
+        "unknows_en": "(this is the last band; no later devices — still never name a hull type outright)",
     },
 }
-ERA_ORDER = ("republic_early", "republic_late", "postwar", "late")
+ERA_ORDER = ("qing_late", "republic_early", "republic_late", "postwar", "late")
 
 
 def era_for(record):
@@ -778,8 +2562,25 @@ SHUOMEN_LINES = (
     "水下有一排木桩，整齐得不像自然长的，拴船用的那种，绳子早没了。",
     "一条老船斜插在泥里，船板一层压一层钉着，缝里塞着瓷，看不出船头船尾。",
     "退潮露出一段石砌的岸，石缝里嵌着碎瓷，抠出来一片，底上有个墨字。",
-    "江心那两座塔今天特别清楚，老辈人说，船上就靠它对船位。",
     "一条载满瓷器的老船在浅滩上搁住了，船身斜着，舱口的碗一只没碎，像刚装上去。",
+)
+# 江心双塔层（1.30.1，用户令 2026-11-27）：晚清段温州出发专属。
+# 双塔自宋至清光绪塔顶常年燃灯，是瓯江千年航标，兼祈福；两塔重合即进入正确航道。
+# ⛔ 只在本船是晚清段、且还在温州出港阶段（pending/planning）时写；其余时代／航段不写。
+# 口吻仍是维护员「只写看见＋老辈人说」，⛔ 不写成考据文章；史实揉进见闻里。
+# 触发确定性（seed 按 task_id＋state），同一张卡反复 status 同一句；概率约 45%。
+PAGODA_CHANCE = 450
+PAGODA_LINES = (
+    "开船前望江心那两座塔，老辈人说，宋时候就在塔顶点灯了，一直点到光绪，夜里给进出港的船照路。",
+    "江心双塔今天叠在一处了。跑船的都认这个：两座重成一座，就是进了瓯江的正道，不会走岔。",
+    "塔顶的灯据说点了上千年，宋朝点的，清朝还在点。我不懂那些年月，只知道看见两塔重合，舵就稳了。",
+    "老水手教我认瓯江口：江心两塔一前一后，等它们叠成一个影子，航道就对了，塔下还供着祈福的灯。",
+)
+PAGODA_LINES_EN = (
+    "Before casting off I looked at the two pagodas on the river islet. The old hands say their lamps have burned since the Song, right through to the Guangxu years, guiding ships in and out.",
+    "The twin pagodas line up today. Every pilot here knows it: when the two become one, you are in the right channel of the Ou river, and cannot go wrong.",
+    "They say those tower lamps burned a thousand years, lit in the Song, still lit in the Qing. I know nothing of those dates; I only know that when the two towers overlap, the helm steadies.",
+    "The old sailor taught me the river mouth: watch the two pagodas on the islet; when one hides the other, the channel is right, and there are lamps there for blessing as well as for guiding.",
 )
 # 阻塞期日志（1.22.0，用户令 2026-11-25）：**长阶段静默时屏幕不能是死的**。
 # 实测：评审席跑 300 秒，屏幕上 300 秒一个字都没有，人以为卡死了。
@@ -792,7 +2593,13 @@ SHUOMEN_LINES = (
 #      ⛔ 这一层只写「船此刻的样子」，⛔ 不写「任务失败」「判据不过」——那是裁决层的事，
 #      日志层抢着下结论就会变成假信号（§2.385 同族）。
 # ⛔ 不进回执、不参与裁决、不影响任何判据。纯显示层。
-SILENCE_TICK = 45          # 静默多少秒吐一条（可用 AURORA_SILENCE_TICK 覆盖）
+SILENCE_TICK = 30          # 静默多少秒吐一条心跳（可用 AURORA_SILENCE_TICK 覆盖）
+# 静默多久判「这一席不干活了」（2026-11-27 晚加，用户令）：
+# 实测 perch 水手 30 分钟零输出、零改动，只能等到 timeout_seconds=1800 才收场——
+# 半小时里日志只有心跳风景，人无法判断是慢还是死。现在超时前先因静默收工：
+# 只静默不再等满总超时，把「它是不是在干活」的判断提前到 10 分钟。
+# ⛔ 0 或负数＝关掉这层（老行为：只等总超时）。
+SILENCE_KILL = 600
 BLOCKED_LINES = (
     "雾从东南上来，压得很低，桅顶都看不见了。船在原地打转，罗经晃得厉害，先记一笔。",
     "桨叶被海带缠住了，缠得紧，得停一会儿才能清。海面平得像块布，一点风都没有。",
@@ -861,40 +2668,124 @@ def _record_getter(directory):
 
 
 def _silence_tick():
-    """静默阈值（秒）。⛔ 下限 1 秒而不是 10 秒：自检要能在几秒内验到它真的会吐。"""
+    """心跳间隔（秒）。⛔ 下限 1 秒而不是 10 秒：自检要能在几秒内验到它真的会吐。"""
     try:
         return max(1, int(os.environ.get("AURORA_SILENCE_TICK") or SILENCE_TICK))
     except (TypeError, ValueError):
         return SILENCE_TICK
 
 
-def _heartbeat(state_ref, stage, record_getter):
-    """心跳线程：主线程静默超过阈值就吐一条日志。
+def _silence_kill(command=None):
+    """静默多久判「这一席不干活了」并终止（秒）。0 或负数＝关掉这层。
 
-    `state_ref` 是个 dict，主线程每次有输出就更新 `state_ref["last"] = time.monotonic()`。
+    `perch run --json` 默认在结束时一次性给完整 JSON，stdout 静默不等于没在干活。
+    这类缓冲回执默认不按静默判死，只受阶段总超时约束；其它流式命令仍 10 分钟。
+    可用 AURORA_SILENCE_KILL（全局）或 AURORA_PERCH_SILENCE_KILL（只调缓冲席）覆盖。
+    """
+    try:
+        if command and re.search(r"(^|[\s;&|/])perch(\.exe)?\s", str(command) + " ") \
+                and "--json" in str(command):
+            return int(os.environ.get("AURORA_PERCH_SILENCE_KILL") or 0)
+        return int(os.environ.get("AURORA_SILENCE_KILL") or SILENCE_KILL)
+    except (TypeError, ValueError):
+        return SILENCE_KILL
+
+
+def _command_env(command, env=None):
+    # Perch hardcodes a 20-minute idle stop; buffered runs should use the stage timeout.
+    child_env = dict(os.environ if env is None else env)
+    if not re.search(r"(^|[\s;&|/])perch(\.exe|\.cmd)?\s+run\b", str(command)):
+        return child_env
+    patch = Path(__file__).with_name("perch_idle_patch.mjs")
+    if not patch.is_file():
+        return child_env
+    flag = f'--import="{patch}"' if any(c.isspace() for c in str(patch)) else f"--import={patch}"
+    options = child_env.get("NODE_OPTIONS", "").strip()
+    if flag not in options:
+        child_env["NODE_OPTIONS"] = f"{options} {flag}".strip()
+    return child_env
+
+
+def _human_dur(seconds: float) -> str:
+    """秒数说成人话：45s / 3m20s / 1h02m。⛔ 不印裸秒数（1800 要人自己算）。"""
+    total = int(max(0, seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m{total % 60:02d}s"
+    return f"{total // 3600}h{(total % 3600) // 60:02d}m"
+
+
+def _heartbeat(state_ref, stage, record_getter):
+    """心跳线程：子进程静默就报**硬数据**，气氛句只偶尔陪一句。
+
+    2026-11-27 晚改（用户令）：以前每条心跳都是一句风景（「浅滩的水色变了…」），
+    半小时里看不出「等了多久／还剩多少上限／子进程多久没吐字」。实测一艘船
+    implement 跑 15 分钟零可读进度，人只能干等。现在每条先给时间账：
+
+        ⏳ implement 已等 3m20s / 上限 30m（子进程静默 1m05s）
+
+    氛围句保留但不占主位（每 4 条里 1 条），⛔ 不改任何判据。
+
+    `state_ref`：`last`＝最近一次有输出的时刻；`done`＝主线程收工；
+    `started`＝本阶段起跑时刻；`timeout`＝本阶段上限；`lines`＝已回显行数。
     ⛔ 用 daemon 线程：主线程一结束它就跟着死，不会拖住进程。
     """
     tick = _silence_tick()
+    beated = 0
+    last_beat_idle = 0.0
     while not state_ref.get("done"):
-        time.sleep(min(5, tick / 3))
+        time.sleep(min(1, tick / 3))
         if state_ref.get("done"):
             return
+        # ⛔ 心跳**不许**回写 state_ref["last"]：那是「最后一次有输出」的时刻，
+        # 心跳自己重置它，静默计时就永远是 0，静默看门狗一辈子不触发（2026-11-27 实测踩到）。
         idle = time.monotonic() - state_ref.get("last", time.monotonic())
-        if idle < tick:
+        if idle - last_beat_idle < tick:
             continue
-        state_ref["last"] = time.monotonic()
+        last_beat_idle = idle
+        beated += 1
+        started = state_ref.get("started") or time.monotonic()
+        elapsed = time.monotonic() - started
+        budget = state_ref.get("timeout")
+        budget_txt = f" / 上限 {_human_dur(budget)}" if budget else ""
+        quip = ""
+        if beated % 4 == 0:
+            try:
+                record = record_getter() or {}
+                quip = "　" + (blocked_line(record, None, directory=state_ref.get("dir")) or "")
+            except Exception:  # noqa: BLE001
+                quip = ""
+        line = (f"⏳ {stage} 已等 {_human_dur(elapsed)}{budget_txt}"
+                f"（子进程静默 {_human_dur(idle)}，已回显 {state_ref.get('lines', 0)} 行）{quip}")
         try:
-            record = record_getter() or {}
-            line = blocked_line(record, None, directory=state_ref.get("dir"))
-        except Exception:  # noqa: BLE001
-            line = None
-        if not line:
-            continue
-        try:
-            sys.stderr.write(f"    │ ~ {line}\n")
+            sys.stderr.write("    │ " + line + "\n")
             sys.stderr.flush()
         except (BrokenPipeError, ValueError):
             return
+        # GUI 读的是 loop.log（2026-11-29 教师令改）：心跳**逐条**落盘——
+        # 以前每 5 条落 1 条（30s 心跳 ⇒ 150s 才一条日志），400s 只剩 2 条，
+        # 航海日志颗粒度粗到没法看。心跳只占一行且是硬数据，不刷屏；子进程
+        # 输出已由 _pump 单独镜像，这里不再叠「不逐条灌日志」的旧顾虑。
+        if state_ref.get("dir"):
+            try:
+                log(Path(state_ref["dir"]), line)
+            except Exception:  # noqa: BLE001
+                pass
+        # 航海现场句复述（1.32.x 教师令）：每 10 条心跳（30s×10＝约 5 分钟）把 agent
+        # 写的船位/星位/天光/旁白/呼号回声复述进 loop.log——以前这些演绎只在 status 与
+        # run 靠岸才出现，过程日志里一行都没有。⛔ 只取现场句行、真值锚点照旧带在行尾，
+        # 不取来源账/投递账这类已在别处有的真值行；取不到 record 就静默跳过。
+        if beated % 10 == 0 and state_ref.get("dir"):
+            try:
+                _rec = record_getter() or {}
+                _block = nautical_block(_rec, {}, {}, {},
+                                        directory=Path(state_ref["dir"]), label="loop")
+                for _ln in _block:
+                    if _ln.startswith(("船位", "星位", "天光", "旁白", "呼号回声")):
+                        log(Path(state_ref["dir"]), "⚓ " + _ln)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # 浙南沿海口气（1.19.2）：温州一带的说法，仅供中文日志。每千次约 500 —— 一半的卡带家乡味。
@@ -962,14 +2853,17 @@ SEASON_EN = {"初春": "early spring", "梅雨": "the plum rains", "盛夏": "hi
              "秋汛": "the autumn run", "冬汛": "the winter run", "隆冬": "deep winter"}
 
 
-# 可写的显示层槽位：flavor/anomaly 是老两名，place/star/light 是 1.29.5 扩的航海三行。
-# ⛔ 呼号/hail、触礁、来源账、投递账是真值，不在此列，agent 写不了。
+# 可写的显示层槽位：flavor/anomaly 是老两名，place/star/light 是 1.29.5 扩的航海三行，
+# hail_echo 是 1.32.x 加的呼号回声（⛔ 真值呼号仍由状态机出，agent 只写显示层附言）。
+# ⛔ 呼号真值、危害行（标签＋缘故）、来源账、投递账不在此列，agent 写不了。
 _SLOT_FILES = {
     "flavor": "atmosphere", "anomaly": "anomaly",
     "place": "place", "star": "star", "light": "light",
+    "hail_echo": "hail_echo",
 }
-# 各槽字数上限：航海三行比旁白更短，逼它写所见、不写感想。
-SLOT_MAX = {"flavor": 48, "anomaly": 60, "place": 32, "star": 32, "light": 40}
+# 各槽字数上限：航海三行比旁白短，逼它写所见、不写感想（1.32.x 放宽到 48 给演绎留空间）。
+SLOT_MAX = {"flavor": 48, "anomaly": 60, "place": 48, "star": 48, "light": 48,
+            "hail_echo": 48}
 
 
 def _slot_name(slot, lang="zh"):
@@ -1073,6 +2967,13 @@ def atmosphere_line(record, evidence, voice=None, directory=None):
     if voice_mode(voice) == "plain" or mode in {"off", "never", "0", "no"}:
         return None
     state = record.get("state", "pending")
+    # 江心双塔（晚清专属，温州出港）：在通用 state 门槛之前判，让 pending/planning 也有旁白。
+    if era_for(record) == "qing_late" and state in {"pending", "planning"}:
+        pagoda_seed, pagoda_roll = _roll(record, evidence, "pagoda", PAGODA_CHANCE)
+        if pagoda_roll < PAGODA_CHANCE:
+            return PAGODA_LINES[
+                int(hashlib.sha256((pagoda_seed + "|pick").encode("utf-8")).hexdigest()[:8], 16)
+                % len(PAGODA_LINES)], "zh"
     if state == "committed":
         chance = ATMOSPHERE_CHANCE["committed"]
     elif state in {"implementing", "fixing", "testing", "reviewing"}:
@@ -1126,9 +3027,12 @@ def _atmosphere_prompt_en(record, place, lat, state, light, entry):
         + f"; season {SEASON_EN.get(_season(time.localtime().tm_mon), 'the season')}; {light_en}."
         + f" Present state: {state}.",
         "",
-        f"This passage the ship is a {era['range']} vessel: {era['ship']}; aids: {era['nav_en']}.",
+        f"This passage the ship is a {era['range']} vessel: {era['ship_en']}; aids: {era['nav_en']}.",
         "Within one task nothing may change: era, hull, aids and vocabulary stay of that band.",
         "Changing cards is changing ships; changing ships inside one card is an error.",
+        f"Your knowledge stops at this era: you know {era['knows_en']} — but {era['unknows_en']} are beyond you,",
+        "names you have never heard. If a ship you meet carries such a thing, describe only the shape you",
+        "see (a dark disc that never turns, a mast that gives off no smoke): never name the later device.",
         "",
         "· scenery: landfalls, day and night light, the stars overhead",
         "One source you may use fairly often: the old harbour of Shuo-men, outside the north gate of",
@@ -1138,6 +3042,11 @@ def _atmosphere_prompt_en(record, place, lat, state, light, entry):
         "Write the wooden piles and stone revetment at low water, bowls stacked in a broken hull, a",
         "celadon-laden ship aground on a shoal. Only that it was seen: no dates explained, no injuries,",
         "no rescue, no salvage, and it never alters the ship's course.",
+        "If this passage is of the late Qing and still leaving Wenchow: the twin pagodas on the islet are",
+        "the Ou river's thousand-year beacon — lamps burned on their tops from the Song through the",
+        "Guangxu years, guiding ships in and out, blessing as well as guiding. Old hands say that when",
+        "the two towers overlap into one, you are in the right channel. Write it in the keeper's own",
+        "voice ('the old hands say', 'lit for a thousand years they say'): never a historian's essay.",
         "",
         "When you write a ship, put the keeper's own reaction in it — surprise, disbelief, confusion,",
         "losing track of the time — carried by one small act of the hand: rubbing the eyes, the pencil",
@@ -1208,25 +3117,32 @@ def atmosphere_prompt(record, directory=None, lang="zh", slot="flavor"):
     entry = (read_slot(directory, slot, lang) if directory else None)
     if lang == "en":
         return _atmosphere_prompt_en(record, place, lat, state, light, entry)
-    # 航海三行（船位/星位/天光）：短提示词，各给各的限制，⛔ 不灌旁白那套船史考据素材。
+    # 航海四行（船位/星位/天光/呼号回声）：短提示词，各给各的限制，⛔ 不灌旁白那套船史考据素材。
+    # 1.32.x 教师令放开演绎：多给现场锚点与口气提示，字数 32/40→48，⛔ 真值锚点仍由代码出。
     _nav_prompts = {
         "place": [
             f"维护日志记录员写船位这一行：此刻船在 {place}。",
-            "只写你眼睛看得见的定位凭据：山头、岙口、滩涂、灯浮、叠标、岸线，至多 32 字一句。",
+            "只写你眼睛看得见的定位凭据：山头、岙口、滩涂、灯浮、叠标、岸线、水的颜色、潮的走向，一句、48 字内。",
             "⛔ 不写经纬度数字（那是状态真值，代码里已有）；⛔ 不写故障、天气危害、怪物、状态名；",
-            "⛔ 不点断然船型名；写所见即可，像随手记的一笔。",
+            "⛔ 不点断然船型名；写所见即可，像随手记的一笔——可以带一点犹豫（`像到了…`／`还没看见…`），比干报地名活。",
         ],
         "star": [
             "维护日志记录员写星位这一行：夜里靠北极星认向。",
-            "只写你抬头看见的认向凭据与心里的把握，至多 32 字一句。",
+            "只写你抬头看见的认向凭据与心里的把握：北极星、北斗、云缝里露出的星、地平线的光，一句、48 字内。",
             "⛔ 不写度数数字（天文常识代码里已有）；⛔ 不写故障、怪物、状态名；",
-            "⛔ 不故作考据；写「看着像在正北」这种带一点不确定的口气最好。",
+            "⛔ 不故作考据；写「看着像在正北」「云厚了，星只露一点」这种带一点不确定的口气最好。",
         ],
         "light": [
             f"维护日志记录员写天光这一行：此刻是{light}。",
-            "只写正常能见度下你看见的光：天色、日头、灯浮亮起来、水面反光，至多 40 字一句。",
+            "只写正常能见度下你看见的光：天色、日头、灯浮亮起来、水面反光、云边、岸上的灯火，一句、48 字内。",
             "⛔ 不写妨航的能见度（看不清／看不见／白茫茫／漆黑一片）；⛔ 不写天气危害、故障、状态名；",
-            "⛔ 不写风暴台风大浪暴雨浓雾；只写看得见的光，带一点笨和好看。",
+            "⛔ 不写风暴台风大浪暴雨浓雾；只写看得见的光，带一点笨和好看，别写成气象报告。",
+        ],
+        "hail_echo": [
+            f"维护日志记录员听见了对方的呼号：{NAUTICAL_STATE.get(state, (state, None, ''))[2] or '（静默）'}。",
+            "把那句听来的话在心里过一遍，写你的回声：听清了什么、没听清什么、这一句让你想起什么，一句、48 字内。",
+            "⛔ 不改写、不引用呼号原文里的英文（那是真值，另一行已有）；⛔ 不写故障、怪物、状态名；",
+            "写「听是听见了，没大听清，像在说稳住」这种带一点迟钝的回声最好，别写成翻译。",
         ],
     }
     if slot in _nav_prompts:
@@ -1243,6 +3159,8 @@ def atmosphere_prompt(record, directory=None, lang="zh", slot="flavor"):
         "",
         f"本船这一趟是 {era['range']} 的船：{era['ship']}；助航：{era['nav']}；联络：{era['signal']}。",
         "⛔ 同一次任务里不许换船：时代、船型、助航设备、术语都按这一段说，换卡才是换船。",
+        f"你的认知只到这个年代：认得 {era['knows']}；{era['unknows']} 这些东西你听都没听过——",
+        "就算遇见的船上真有，也只写你看见的形状（一个不亮的圆盘、一根不冒烟的杆子），⛔ 不叫出后世的名字。",
         "",
         "只写一件小事，一句到两句，不超过 48 字，从下面四个方向里挑一个：",
     ]
@@ -1267,6 +3185,9 @@ def atmosphere_prompt(record, directory=None, lang="zh", slot="flavor"):
         "宋代福船沉船（龙骨、水密隔舱）、几十吨龙泉窑瓷片，成堆的碗大多没使过，有的被拿去填路；",
         "还有木石组合的船锚、写着墨字的碗底。可以写退潮露出的木桩与石岸、舱里压着的青碗、",
         "搁在浅滩上的载瓷老船。⛔ 只写看见：⛔ 不解释年代、⛔ 不写伤亡、求救、打捞，⛔ 不改变本船航向。",
+        "若本卡是晚清段、还在温州出港：江心屿双塔是瓯江千年航标——自宋至清光绪，塔顶常年燃灯，",
+        "引导船只进出港，兼祈福；老辈人说两塔重合（叠成一个影子）就是进了瓯江正确航道。",
+        "写它仍用记录员的口气（「老辈人说」「据说点了上千年」），⛔ 不写成考据文章。",
         "",
         "更低的概率会出现不属于这一段的东西：贴水滑行、没有桅没有烟、形状说不出道理——",
         "那是彩蛋，不是考据错误。遇见它时，先别断定那是船：写「我不确定那算不算船」「不知道该记在天气还是船」，",
@@ -1399,6 +3320,47 @@ def cthulhu_line(record, evidence, voice=None, directory=None):
     return pool[pick]
 
 
+def occurrence_record(record, evidence=None, directory=None):
+    """异象／风物「出现记录」（A·#3，2026-11-27 加）：日期＋槽位＋触发状态。
+
+    为什么要有：彩蛋是确定性掷骰，人看到一句「旁白」时想知道「这是抽中的，还是写死的」，
+    以及「下次还会不会见」。这里把「当前状态下会不会出现、按什么条件」摆成一行。
+
+    ⛔ 只读显示层：不进回执、不进 --json、不进 task.json、不参与裁决。
+    ⛔ 不制造数据里没有的数：日期取 `updated_at`（没有就写不可考），概率取代码里的常量。
+    """
+    evidence = evidence or {}
+    state = record.get("state", "pending")
+    stamp = record.get("updated_at") or ""
+    day = stamp[:10] if len(stamp) >= 10 else "不可考"
+    out = []
+    # 异象：只有 stuck 与中途四态会掷
+    if state == "stuck":
+        anomaly_chance = CTHULHU_CHANCE["stuck"]
+        anomaly_on = cthulhu_line(record, evidence, directory=directory) is not None
+    elif state in {"implementing", "fixing", "testing", "reviewing"}:
+        anomaly_chance = CTHULHU_CHANCE["mid"]
+        anomaly_on = cthulhu_line(record, evidence, directory=directory) is not None
+    else:
+        anomaly_chance = 0
+        anomaly_on = False
+    out.append({"slot": "anomaly", "day": day, "state": state,
+                "chance_per_mille": anomaly_chance, "present": anomaly_on,
+                "condition": "state=stuck 约 22%；中途四态约 4%；其余状态不掷"})
+    # 风物：中途与靠泊会掷
+    if state == "committed":
+        flavor_chance = ATMOSPHERE_CHANCE["committed"]
+    elif state in {"implementing", "fixing", "testing", "reviewing"}:
+        flavor_chance = ATMOSPHERE_CHANCE["mid"]
+    else:
+        flavor_chance = 0
+    flavor_on = atmosphere_line(record, evidence, directory=directory) is not None if flavor_chance else False
+    out.append({"slot": "flavor", "day": day, "state": state,
+                "chance_per_mille": flavor_chance, "present": flavor_on,
+                "condition": "中途四态约 12%；committed 约 8%；搁浅不放（那时该出现的是异象）"})
+    return out
+
+
 def voice_mode(explicit=None):
     """nautical（默认）或 plain。`--voice` 优先，其次 AURORA_VOICE；⛔ 不认得的值按默认。"""
     mode = (explicit or os.environ.get("AURORA_VOICE") or "nautical").strip().lower()
@@ -1407,7 +3369,7 @@ def voice_mode(explicit=None):
 
 def nautical_block(record, evidence, resolved, delivery_records, voice=None, directory=None,
                    label="status"):
-    """摘要下面那块「航海日志」：船位／星位／天光／触礁／测深／信旗。
+    """摘要下面那块「航海日志」：船位／星位／天光／受阻（按缘故分标签）／测深／信旗。
 
     status 与 run 靠岸都调用它；`label` 只改标题里的来源标记（[status]／[run]），
     内容一律只读 caller 已经算好的数字，不另算、不猜；plain 模式返回空列表。
@@ -1424,7 +3386,7 @@ def nautical_block(record, evidence, resolved, delivery_records, voice=None, dir
     # 修辞看不懂时照它读即可。⛔ 锚点里不许出现正经行里没有的值。
     # 航海三行：agent 现场写的那句只替换「所见」那半句；⛔ 真值锚点仍由代码生成，agent 碰不到。
     place_text = (read_slot(directory, "place") if directory else None) or place
-    star_text = (read_slot(directory, "star") if directory else None) or "北极星在正北，靠它认向"
+    star_text = (read_slot(directory, "star") if directory else None) or "北极星偏了一点，看着像在正北，先照它认向"
     if lat is not None:
         lines.append(f"船位  {lat:.1f}°N  {place_text}  [state={state} era={era['range']}]")
         lines.append(f"星位  {star_text}  [lat={lat:.1f}]")
@@ -1433,7 +3395,10 @@ def nautical_block(record, evidence, resolved, delivery_records, voice=None, dir
     hour = time.localtime().tm_hour
     night = hour >= 19 or hour < 5
     lights = "夜航：雷达扫浮标，认左红右绿与尾灯" if night else "昼航：雷达＋目视，认浮标、山头叠标与浑水线"
-    if era_key in ("republic_early", "republic_late"):
+    if era_key == "qing_late":
+        lights = ("夜航：认灯浮与号灯，水砣探深，罗经不离眼" if night
+                  else "昼航：目视叠标与岸线，手抛水砣探深")
+    elif era_key in ("republic_early", "republic_late"):
         lights = ("夜航：认灯浮与尾灯，测深仪不离手" if night
                   else "昼航：目视浮标与山头叠标，测深仪每隔一阵打一次")
     elif era_key == "postwar":
@@ -1451,9 +3416,16 @@ def nautical_block(record, evidence, resolved, delivery_records, voice=None, dir
         lines.append(f"旁白  {text}  [{'atmosphere.en' if lang == 'en' else 'atmosphere'}]")
     if hail:
         lines.append(f"呼号  {hail}  [hail]")
+        # 呼号回声（1.32.x）：真值行照旧由状态机出；agent 另写一句听来的回声，⛔ 两个来源分锚点。
+        echo = (read_slot(directory, "hail_echo") if directory else None)
+        if echo:
+            lines.append(f"呼号回声  {echo}  [hail_echo]")
     if state == "stuck":
         reason = evidence.get("reason") or "unknown"
-        lines.append("触礁  " + NAUTICAL_HAZARD.get(reason, NAUTICAL_UNKNOWN) + f"  [reason={reason}]")
+        # 标签与缘故同画面（1.33.1）：候着就是候潮，别写成触礁（[reason=…] 真值锚点不变）。
+        hazard_label = NAUTICAL_HAZARD_LABEL.get(reason, NAUTICAL_HAZARD_LABEL_FALLBACK)
+        lines.append(hazard_label + "  " + NAUTICAL_HAZARD.get(reason, NAUTICAL_UNKNOWN)
+                     + f"  [reason={reason}]")
         if evidence.get("blocking_stage"):
             lines.append(f"停点  {evidence['blocking_stage']}  [stage={evidence['blocking_stage']}]")
     oddity = cthulhu_line(record, evidence, voice=voice, directory=directory)
@@ -1475,7 +3447,162 @@ def nautical_block(record, evidence, resolved, delivery_records, voice=None, dir
     return lines
 
 
-def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None):
+def voyage_history(repo, task_id):
+    """从 loop 历史现算这张卡「航过没有」（D2，2026-11-27 加）。
+
+    为什么需要：`pending` 有两种读法——「从来没过水」与「跑过但被重置回 pending」。
+    后者就是 D1 那个病灶留下的痕迹（state 被抹、loop 历史却还在）。人看列表时
+    两种都只写 pending，分不清该不该重发。
+
+    ⛔ 只读派生：不新增真值字段、不回写 task.json、不进 ready 合取、不参与裁决。
+    数据源只两处：`loop.jsonl` 与 `events.jsonl`（都是既有账本）。
+    """
+    directory = Path(repo) / DEFAULT_STORE / "tasks" / str(task_id)
+    rounds = 0
+    last_stop = None
+    loop_jsonl = directory / "loop.jsonl"
+    if loop_jsonl.exists():
+        try:
+            for line in loop_jsonl.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                event = rec.get("event")
+                if event == "attempt":
+                    rounds += 1
+                elif event == "stop":
+                    last_stop = rec.get("reason") or last_stop
+                elif event == "result":
+                    last_stop = "state=" + str(rec.get("state") or "")
+        except OSError:
+            pass
+    if rounds == 0:
+        events_jsonl = directory / "events.jsonl"
+        if events_jsonl.exists():
+            try:
+                for line in events_jsonl.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("kind") == "exit":
+                        rounds += 1
+                        name = str(ev.get("name") or "")
+                        if name.startswith("state="):
+                            last_stop = name
+            except OSError:
+                pass
+    return {"sailed": rounds > 0, "rounds": rounds, "last_stop": last_stop}
+
+
+def worktree_registry(repo):
+    """`git worktree list --porcelain` 的登记条目（B5，2026-11-27 加）。⛔ 只读。
+
+    返回 [{"path": ..., "branch": ..., "exists": bool}]，只含 `.aurora/worktrees/` 下的。
+    """
+    result = run_git(repo, "worktree", "list", "--porcelain")
+    if result.returncode != 0:
+        return []
+    entries = []
+    current = {}
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            if current.get("path"):
+                entries.append(current)
+            current = {}
+            continue
+        if line.startswith("worktree "):
+            current["path"] = line[len("worktree "):].strip()
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch "):].strip()
+    if current.get("path"):
+        entries.append(current)
+    marker = "/" + DEFAULT_STORE + "/worktrees/"
+    out = []
+    for item in entries:
+        path = item.get("path") or ""
+        if marker not in path.replace(os.sep, "/"):
+            continue
+        out.append({"path": path, "branch": item.get("branch") or "",
+                    "exists": Path(path).exists()})
+    return out
+
+
+def orphan_worktrees(repo):
+    """登记在册但路径已不存在的 worktree 条目（B5 第一步，⛔ 只列不 prune）。"""
+    return [item for item in worktree_registry(repo) if not item["exists"]]
+
+
+def worktree_count(repo):
+    """盘上实际存在的 worktree 目录数（⛔ 从盘上现算，不另存计数当真相）。"""
+    root = repo / DEFAULT_STORE / "worktrees"
+    if not root.is_dir():
+        return 0
+    return sum(1 for item in root.iterdir() if item.is_dir())
+
+
+# 体量闸阈值（B2，2026-11-27 加）：只提示，⛔ 不自动删。
+WORKTREE_COUNT_WARN = 8
+STORE_SIZE_WARN_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def store_threshold_hint(repo, _memo=None):
+    """体量超阈值时给一行红字提示 + 可直接复制的下一步命令（B2）。
+
+    ⛔ 只提示：本件不删任何东西，跑不跑由人定。
+    返回提示行列表（未超阈值为空）。
+    `_memo` 透传给 `store_size`：同一次 `status` 里占用行与阈值判共用一趟扫描。
+    """
+    lines = []
+    count = worktree_count(repo)
+    size = store_size(repo, _memo)
+    if count > WORKTREE_COUNT_WARN:
+        lines.append("⚠️ worktree {} 个（阈值 {}）——先干跑看哪些可收：`aurora clean --all-clean --dry-run`"
+                     .format(count, WORKTREE_COUNT_WARN))
+    if size > STORE_SIZE_WARN_BYTES:
+        lines.append("⚠️ .aurora 占用 {}（阈值 {}）——先干跑看哪些可收：`aurora clean --all-clean --dry-run`"
+                     .format(human_size(size), human_size(STORE_SIZE_WARN_BYTES)))
+    return lines
+
+
+def quiet_first_screen(repo, records):
+    """`--quiet` 首屏：1 行状态 + ≤3 个下一步选项（A·B5，2026-11-27 加）。
+
+    为什么要有：首次接入时 `status` 一屏几十行，人看不出「我现在该敲什么」。
+    细节不删，只是搬进 `.aurora/FIRST_RUN.md`；首屏只留能直接粘的命令。
+    ⛔ 不改任何真值：只读 task.json，不写回。
+    """
+    counts = {}
+    for record in records:
+        state = record.get("state", "pending")
+        counts[state] = counts.get(state, 0) + 1
+    parts = ["{} {}".format(state, n) for state, n in sorted(counts.items())]
+    print("{} 张卡：{}".format(len(records), "，".join(parts)) if parts else "0 张卡")
+    options = []
+    if counts.get("pending"):
+        options.append("发船：`aurora run --task <id>`（或 `aurora preflight` 先看这一批）")
+    if counts.get("stuck"):
+        options.append("看停因：`aurora status --task <id>`（停住的卡）")
+    if counts.get("ready_to_commit"):
+        options.append("签字：`aurora commit --task <id> --yes`（必须在交互终端）")
+    if not options:
+        options.append("看详情：`aurora status`（不加 --quiet）")
+    options.append("体检：`aurora doctor`（哪里没接好 + 怎么修）")
+    for item in options[:3]:
+        print("  · " + item)
+    print("细节：.aurora/FIRST_RUN.md")
+    return 0
+
+
+def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None, quiet=False):
     """列出所有卡的一行摘要（2026-11-24 加，Mac/Linux 体验批）。
 
     以前 `status` 必须给 `--task`，人想知道「我这儿有几张卡、各跑到哪了」得先 `ls` 目录
@@ -1487,6 +3614,9 @@ def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None):
             "还没有任何卡",
             fix="先跑 `init --file <你的卡集.json>`；想先看流程用 `init --file tasks.example.json`",
         )
+    # 一次 `status` 只扫一趟 `.aurora`（aurora-perf-p1）：占用行与阈值判共用这份记忆。
+    # ⛔ 不跨进程：出函数即丢，所以不构成第二个真值源。
+    _size_memo = {}
     records = []
     for directory in sorted(tasks_root.iterdir()):
         record_path = directory / "task.json"
@@ -1497,7 +3627,12 @@ def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None):
         except (json.JSONDecodeError, OSError):
             continue  # 坏文件跳过，⛔ 不因一张坏卡挡住整张列表
     if as_json:
-        payload = {"tasks": records, "store_size_bytes": store_size(repo)}
+        payload = {"tasks": records, "store_size_bytes": store_size(repo, _size_memo)}
+        # 已航／未航派生（D2）：独立只读键，⛔ 不混入 state／evidence。
+        payload["voyage_history"] = {
+            str(record.get("id")): voyage_history(repo, record.get("id"))
+            for record in records if record.get("state") == "pending"
+        }
         if portable:
             payload["portability"] = portability_audit(repo)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1516,22 +3651,41 @@ def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None):
     if not records:
         print("还没有任何卡（.aurora/tasks/ 是空的）")
         return 0
+    # --quiet 首屏（A·B5）：1 行状态 + ≤3 个下一步选项，细节进 FIRST_RUN.md。
+    # ⛔ --json 时无条件安静（上面已经 return），这里只管人读视图。
+    if quiet:
+        return quiet_first_screen(repo, records)
     if voice_mode(voice) != "plain":
         stuck_count = sum(1 for record in records if record.get("state") == "stuck")
         print("—— 航海日志 [status] ——")
+        # 汇总也别替所有停住的船扣一顶「触礁」帽子（1.33.1）：有的在候潮、有的缺煤、有的候裁。
         print("{:d} 张卡散在瓯江口—长江口（28.0°N—31.2°N）".format(len(records))
-              + ("，{:d} 张触礁抛锚".format(stuck_count) if stuck_count else "，没有船搁浅"))
+              + ("，{:d} 张抛锚待援".format(stuck_count) if stuck_count else "，没有船抛锚"))
     else:
         print(f"{len(records)} 张卡")
     groups = {}
     for record in records:
         state = record.get("state", "pending")
         evidence = record.get("evidence") or {}
-        line = f"  {record.get('id'):<24} {state}"
+        label = (record.get("id") if voice_mode(voice) == "plain"
+                 else task_label(tasks_root / str(record.get("id")), record.get("id"),
+                                 code=record.get("voyage_code")))
+        line = f"  {label:<46} {state}"
         if state == "stuck":
             reason = evidence.get("reason") or "unknown"
             blocking = evidence.get("blocking_stage")
             line += f"  ({reason}" + (f" @ {blocking}" if blocking else "") + ")"
+        # 已航／未航派生标记（D2，2026-11-27 加）：`pending` 有两种读法——从没过水，
+        # 还是跑过但被重置回 pending（D1 病灶的痕迹）。⛔ 只进只读显示，
+        # 不回写 task.json、不进 ready 合取、不参与裁决。
+        if state == "pending":
+            hist = voyage_history(repo, record.get("id"))
+            if hist["sailed"]:
+                line += "  · 已航 {} 轮".format(hist["rounds"])
+                if hist["last_stop"]:
+                    line += "·末停 {}".format(hist["last_stop"])
+            else:
+                line += "  · 未航"
         attempts = evidence.get("attempts") or []
         if attempts:
             line += f"  {len(attempts)} 轮"
@@ -1548,8 +3702,66 @@ def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None):
         if len(ids) > 1:
             print(f"  · resource_group={group} 有 {len(ids)} 张卡（{', '.join(ids)}）——同组不并发，别一起 run")
     print(f"\n看某一张：status --task <id>    详情：.aurora/tasks/<id>/evidence/result.md")
-    print(f"占用  .aurora {human_size(store_size(repo))}（clean 只回收 worktree，⛔ 不删 evidence）")
+    print(f"占用  .aurora {human_size(store_size(repo, _size_memo))}（clean 只回收 worktree，⛔ 不删 evidence）")
+    # 体量闸提示（B2）：只提示，⛔ 不自动删。
+    for hint in store_threshold_hint(repo, _size_memo):
+        print(hint)
+    # 自动回收开关状态（B1b）：⛔ 不许做成隐式默认且无从查证。
+    auto = autoclean_enabled(repo)
+    print("回收  终态自动回收 {}{}".format(
+        "开" if auto else "关",
+        "" if auto else "（AURORA_NO_AUTOCLEAN=1 或 crew.json 的 autoclean:false）"))
+    orphans = orphan_worktrees(repo)
+    if orphans:
+        print("⚠️ worktree 登记 {} 条路径已不在盘上——先看再清：`aurora clean --orphans`"
+              .format(len(orphans)))
     return 0
+
+
+def last_stuck_history(repo, task_id):
+    """同卡上次 stuck 是几天前、停因是什么（A·#4，2026-11-27 加）。
+
+    来源只用 loop 历史（`loop.jsonl` 的 `stop` 事件、`events.jsonl` 的 exit 事件），
+    ⛔ 不改真值、⛔ 不写回 task.json。
+    为什么要有：一张卡反复停在同一处时，人需要知道「这是新的，还是老毛病又犯了」。
+    返回 {"days": 浮点或 None, "reason": str 或 None, "at": 时间戳或 None}。
+    """
+    directory = Path(repo) / DEFAULT_STORE / "tasks" / str(task_id)
+    stops = []
+    loop_jsonl = directory / "loop.jsonl"
+    if loop_jsonl.exists():
+        try:
+            for line in loop_jsonl.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("event") == "stop":
+                    stops.append((rec.get("ts") or "", rec.get("reason") or "unknown"))
+        except OSError:
+            pass
+    if not stops:
+        events_jsonl = directory / "events.jsonl"
+        if events_jsonl.exists():
+            try:
+                for line in events_jsonl.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("kind") == "exit" \
+                            and str(ev.get("name") or "") == "state=stuck":
+                        stops.append((ev.get("t") or "", ev.get("tail") or "unknown"))
+            except OSError:
+                pass
+    if not stops:
+        return {"days": None, "reason": None, "at": None}
+    at, reason = stops[-1]
+    return {"days": age_days(at), "reason": reason, "at": at or None}
 
 
 def status(repo, task_id, as_json=False, voice=None):
@@ -1588,13 +3800,18 @@ def status(repo, task_id, as_json=False, voice=None):
     }
     label, next_cmd = NEXT_STEP.get(state, (state, None))
 
-    print(f"任务  {task_id}")
+    card_display = task_id if voice_mode(voice) == "plain" else task_label(directory, task_id)
+    print(f"任务  {card_display}")
     # 船名与航次号（显示层仪式感）：⛔ --json／--voice plain 不打，task_id 仍是唯一主键。
     if voice_mode(voice) != "plain":
         code = voyage_code(directory)
-        print("执航  ⚓ {}号 · 航次 {}".format(vessel_name(), code) if code
-              else "执航  ⚓ {}号 · 航次号不可考（无建卡时间）".format(vessel_name()))
+        vessel = record.get("vessel") or vessel_name()
+        print("执航  {} · 航次 {}".format(vessel, code) if code
+              else "执航  {} · 航次号不可考（无建卡时间）".format(vessel))
     print(f"状态  {state}  —— {label}")
+    if state == "ready_to_commit":
+        for line in quarantine_notice(directory):
+            print(line)
 
     if state == "stuck":
         reason = evidence.get("reason") or "unknown"
@@ -1602,6 +3819,10 @@ def status(repo, task_id, as_json=False, voice=None):
         waiting = evidence.get("waiting_on")
         kind = evidence.get("resume_kind")
         print(f"停因  {reason}" + (f"（卡在 {blocking}）" if blocking else ""))
+        # 同卡上次 stuck 回溯（A·#4）：只读，来源 loop 历史。⛔ 不改真值。
+        hist = last_stuck_history(repo, task_id)
+        if hist["days"] is not None:
+            print("回溯  同卡上次 stuck 是 {:.1f} 天前，停因 {}".format(hist["days"], hist["reason"]))
         # 第九层补漏：判定者没跑要直说，⛔ 别让人对着 review=fail 去改产物。
         unavailable = evidence.get("review_unavailable") or []
         if unavailable:
@@ -1669,12 +3890,158 @@ def status(repo, task_id, as_json=False, voice=None):
     return 0
 
 
+# ── 执航号简报（2026-11-29 教师令）─────────────────────────────────────────
+# 用户用自然语言沟通 agent 时，常用「船号＋航次号」（如 61128VF／荣新号）当调用
+# 天明渡的入口。本组函数把这种说法解析成「哪张卡＋什么状态＋该干什么」，让任何
+# 会话（含非宿主会话）一条命令接上上下文。
+# ⛔ 判据只认唯一命中：解析出多张卡时不猜，列候选让人挑（「轻微重复」的航次号
+#    在不同仓库同时存在是预期内的，跨仓解析不是本件的活）。
+
+# 航次号形状：5-7 位，年份末位+月日+小时字母+序号字母，如 61128VF／61126XA。
+_VOYAGE_REF_RE = re.compile(r"\b(\d{5,6}[A-Z]{1,2})\b")
+# 船号形状：以「号」结尾的短名（荣新号／dia-shadow 号／北辰 号），容忍中间空格。
+_VESSEL_REF_RE = re.compile(r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z\-]{0,11}?)\s*号")
+
+
+def parse_sailing_refs(text: str) -> dict:
+    """从一句话里提取执航线索：{'voyages':[...], 'vessels':[...]}。
+
+    去重保序；⛔ 不判真假——「61128VF 在哪」也命中，交给 resolve_sailing_refs 去对卡。
+    """
+    text = text or ""
+    voyages: list = []
+    for m in _VOYAGE_REF_RE.finditer(text):
+        ref = m.group(1)
+        if ref not in voyages:
+            voyages.append(ref)
+    vessels: list = []
+    for m in _VESSEL_REF_RE.finditer(text):
+        name = m.group(1).strip()
+        # ⛔ 排除量词误命中：「一张卡」「这个号」这类不是船名——只收 ≥2 字符
+        #    且不以常见指示词结尾的。宁漏勿错：漏了走卡 id 入口，错了会指错船。
+        if len(name) >= 2 and name not in vessels and name not in (
+                "这个", "那个", "一张", "几个", "哪条", "什么"):
+            vessels.append(name)
+    return {"voyages": voyages, "vessels": vessels}
+
+
+def resolve_sailing_refs(repo: Path, refs: dict) -> list:
+    """把船号/航次号对到仓库里的卡，返回 [{task_id, matched_by, record}, ...]。
+
+    判据：
+      - 航次号：对每张卡读固定 voyage_code；未固定的旧卡才按建卡时间计算。
+      - 船号：对 task.vessel（建卡时写定的，不重抽）。
+    同一 ref 命中多张卡 ⇒ 全部列出（不猜）；跨仓库的 ref 本件不管。
+    """
+    tasks_root = Path(repo) / DEFAULT_STORE / "tasks"
+    if not tasks_root.exists():
+        return []
+    wanted_voyages = set(refs.get("voyages") or [])
+    wanted_vessels = set(refs.get("vessels") or [])
+    records = []
+    for d in sorted(tasks_root.iterdir()):
+        record_path = d / "task.json"
+        if not d.is_dir() or not record_path.exists():
+            continue
+        try:
+            record = read_json(record_path)
+        except (OSError, ValueError):
+            continue
+        records.append((d, record))
+    pinned_codes = {
+        str(record.get("voyage_code") or "").strip()
+        for _d, record in records if str(record.get("voyage_code") or "").strip()
+    }
+    out = []
+    for d, record in records:
+        matched_by = None
+        pinned = str(record.get("voyage_code") or "").strip()
+        code = pinned or voyage_code(d)
+        # 旧卡推算号不得抢已固定卡的同号；有歧义就不拿它指航。
+        if code and code in wanted_voyages and (pinned or code not in pinned_codes):
+            matched_by = f"航次 {code}"
+        if not matched_by:
+            vessel = record.get("vessel") or ""
+            for w in wanted_vessels:
+                # 船号对短名：task.vessel 是「荣新 号」形短名，用户可能写「荣新号」
+                if vessel.replace(" ", "") and w in vessel.replace(" ", ""):
+                    matched_by = f"船号 {vessel}"
+                    break
+        if matched_by:
+            out.append({"task_id": d.name, "matched_by": matched_by, "record": record})
+    return out
+
+
+def cmd_brief(repo: Path, args) -> int:
+    """brief：执航号入口——把船号/航次号翻成一张卡的完整上下文简报。
+
+    非宿主会话也能用：`aurora.py brief --ref 61128VF` 与宿主钩子注入的是同一条
+    输出，上下文不分会话出身。多命中列候选不猜；零命中明说并给搜法。
+    """
+    text = (args.ref or "").strip()
+    if not text:
+        print("brief 要给 --ref（航次号／船号／卡 id，可混写多条）", file=sys.stderr)
+        return 2
+    # 卡 id 直查最便宜：与 status 的路径一致
+    direct = None
+    directory = repo / DEFAULT_STORE / "tasks" / text
+    if directory.exists() and (directory / "task.json").exists():
+        direct = text
+    refs = parse_sailing_refs(text)
+    hits = resolve_sailing_refs(repo, refs)
+    if direct and not any(h["task_id"] == direct for h in hits):
+        hits.insert(0, {"task_id": direct, "matched_by": f"卡 id {direct}",
+                        "record": read_json(directory / "task.json")})
+    if not hits:
+        print(f"没有卡对得上「{text}」。")
+        print("  可试：① 全量看卡 `aurora.py status`；② 航次号按首次建卡时间固定，"
+              "旧卡未固定时按建卡时间推算——核对月份日；③ 跨仓库的卡要用那张仓的路径 --repo。")
+        return 1
+    if len(hits) > 1:
+        print(f"「{text}」对上 {len(hits)} 张卡，⛔ 不猜——挑一条再问：")
+        for h in hits:
+            rec = h["record"]
+            candidate = (h["task_id"] if getattr(args, "json", False)
+                         else task_label(task_dir(repo, h["task_id"]), h["task_id"]))
+            print("  · {}  [{}]  {}（{}）".format(
+                candidate, rec.get("state") or "pending",
+                h["matched_by"], (rec.get("vessel") or "?").strip()))
+        return 2
+    hit = hits[0]
+    task_id = hit["task_id"]
+    # 复用 status 的人读摘要（⛔ 不复制它的逻辑——状态语义只此一份）
+    brief_label = (task_id if getattr(args, "json", False)
+                   else task_label(task_dir(repo, task_id), task_id))
+    print("── 执航简报 ── {}（{}）".format(brief_label, hit["matched_by"]))
+    return status(repo, task_id, as_json=bool(getattr(args, "json", False)),
+                  voice=None if getattr(args, "voice", "nautical") == "nautical" else "plain")
+
+
 def is_within(path, allowed_roots):
-    path = path.replace(os.sep, "/")
+    """路径是否落在任一白名单根下（纯字符串前缀比，⛔ 不碰文件系统）。
+
+    2026-11-28 补符号链接兜底：macOS 上 `/var` 是 `/private/var` 的符号链接，
+    同一个文件可能以两种写法出现（`/var/x` 与 `/private/var/x`）。
+    纯前缀比会把它们判成两个地方 ⇒ 明明在白名单内却报 `outside allowlist`。
+    兜底：两种写法都试一次（⛔ 只做字符串替换，不调 realpath——那会引入 IO 与更多分支）。
+    """
+    def _norm(p):
+        return p.replace(os.sep, "/")
+
+    def _variants(p):
+        p = _norm(p)
+        yield p
+        if p.startswith("/private/var/"):
+            yield p[len("/private"):]
+        elif p.startswith("/var/"):
+            yield "/private" + p
+
     for root in allowed_roots:
-        root = root.replace(os.sep, "/").rstrip("/")
-        if path == root or path.startswith(root + "/"):
-            return True
+        for r in _variants(root):
+            r = r.rstrip("/")
+            for p in _variants(path):
+                if p == r or p.startswith(r + "/"):
+                    return True
     return False
 
 
@@ -1690,7 +4057,104 @@ def changed_paths(repo):
     return sorted(names)
 
 
-def create_worktree(repo, task_id):
+def _sparse_scope(task, root=None):
+    """从 `allowed_paths`（＋ `skills[].path`）取稀疏检出的目录（B4，2026-11-27 加）。
+
+    ⚠️ 2026-11-27 晚修订（原版在生产上等于没生效）：
+      原版只取**顶层目录**，且遇到绝对路径直接 `continue`。而本库的卡几乎全写绝对路径
+      （`/Users/nath/dia-skills/skills/天明渡Aurora/scripts/aurora.py`），于是 scope 恒为空、
+      每条都退回全量。实测当刻：7 个 worktree 全是「not sparse」，每个 274–280 MB，
+      `.aurora` 1.9 GB；而顶层目录只有 `skills` 一个（258 MB），就算折成相对也只省 22 MB。
+    所以按两件事修行：
+      ① 绝对路径先按仓库根折成相对；折不成的（仓外路径）才算「猜不到」跳过；
+      ② 取**文件所在目录**而不是顶层目录。cone 模式本来就会带上各级父目录里的文件，
+         所以 `skills/天明渡Aurora/scripts` 既保住了 SKILL.md／README（父目录文件），
+         又把别的 skill 与 `_archive` 排除在外。实测天明渡自己只有 7.3 MB，280 MB → 数 MB。
+    ⛔ 仍然不猜路径：只认卡上写的路径与其所在目录，外加卡声明的 skill 根（保守放大一档，
+       因为 implement 常常要读同 skill 的 references／assets）。
+    ⛔ 折不成就退回全量（由调用方处理），不硬撑。
+    """
+    roots = []
+    root_real = None
+    if root is not None:
+        try:
+            root_real = Path(root).resolve()
+        except Exception:
+            root_real = None
+
+    def _rel_of(text):
+        """把一条路径折成相对仓库根的 posix 路径；仓外或折不成返回 None。"""
+        text = text.strip().replace("\\", "/")
+        path = Path(text)
+        if path.is_absolute():
+            if root_real is None:
+                return None
+            try:
+                return path.resolve().relative_to(root_real).as_posix()
+            except Exception:
+                return None
+        return text.lstrip("./") if text not in (".", "./") else None
+
+    def _add(cand):
+        if not cand or cand in (".", "..", "/"):
+            return
+        if cand not in roots:
+            roots.append(cand)
+
+    for raw in (task.get("allowed_paths") or []):
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        rel = _rel_of(raw)
+        if rel is None:
+            continue
+        if raw.strip().endswith("/") or Path(rel).suffix == "":
+            _add(rel.rstrip("/"))          # 目录条目：原样收
+        else:
+            parent = str(PurePosixPath(rel).parent)
+            _add("" if parent in (".", "") else parent)   # 文件条目：收它所在目录
+
+    # 2026-12-01：天明渡自己的脚本目录**无条件**纳入 scope（实测只 7 MB 级）。
+    # 理由：评审席／自检命令都指向 `skills/天明渡Aurora/scripts/*.py`；稀疏 worktree 里要是
+    # 没有它，那些命令要么被 rebase 成不存在的路径原地 exit 2，要么验错棵树。
+    try:
+        _self_root = Path(__file__).resolve().parents[1]      # …/skills/天明渡Aurora
+        _rel_self = _rel_of(str(_self_root))
+        if _rel_self and root_real is not None and (_self_root / "scripts").is_dir():
+            _add(_rel_self.rstrip("/"))
+    except Exception:
+        pass
+
+    # 保守放大一档：卡上声明的 skill 根也进 scope（同 skill 的 references／assets 常被读到）。
+    for item in (task.get("skills") or []):
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        if not isinstance(path, str) or not path.strip():
+            continue
+        rel = _rel_of(path)
+        if rel is None:
+            continue
+        # 只要它确实是仓内目录（存在即收；⛔ 不存在的路径不猜）
+        if root_real is not None and not (root_real / rel).is_dir():
+            continue
+        _add(rel.rstrip("/"))
+    return roots
+
+
+def create_worktree(repo, task_id, task=None, whole_repo=False):
+    """开一个 worktree。
+
+    稀疏检出（B4，2026-11-27 加）：默认 `--no-checkout` ＋ `sparse-checkout set --cone`，
+    范围取该卡 `allowed_paths` 的顶层目录。实测参照：来雪亭那个 worktree 里目标 skill
+    子树 56 MB，根级散文件仅 188 KB——大部分卡只动一两个子树，全量检出是在白花磁盘。
+
+    两条硬约束：
+      - **整仓开关**：卡要求读子树外文件（`implement_command` 等）时能退回全量 checkout，
+        且该选择记进 `task.json` 可回读（`worktree_mode: "full"`／`"sparse"`）。
+      - **猜不到就退回全量**：`allowed_paths` 取不出顶层目录（空、全是绝对路径）时
+        不硬撑稀疏，直接全量并记明原因。
+    ⛔ 不改 worktree 路径与分支命名——回收逻辑（clean_task）靠它们。
+    """
     parent = run_git(repo, "rev-parse", "--show-toplevel")
     if parent.returncode != 0:
         raise RuntimeError("repository root is not a git worktree")
@@ -1700,14 +4164,34 @@ def create_worktree(repo, task_id):
     worktree.parent.mkdir(parents=True, exist_ok=True)
     if worktree.exists():
         raise RuntimeError(f"worktree already exists: {worktree}")
+    scope = [] if whole_repo else _sparse_scope(task or {}, root)
+    mode = "sparse" if scope else "full"
     lock = repo_lock(root)
     try:
-        result = run_git(repo, "worktree", "add", "-b", branch, str(worktree), "HEAD")
+        if mode == "sparse":
+            result = run_git(repo, "worktree", "add", "--no-checkout", "-b", branch,
+                             str(worktree), "HEAD")
+            if result.returncode == 0:
+                sparse = run_git(worktree, "sparse-checkout", "set", "--cone", *scope)
+                # ⛔ `--no-checkout` 之后**必须**再 checkout 一次：只设 sparse 规则不填工作区，
+                # 实测（2026-11-27）`git status` 会把整棵树报成 D（已删除）——
+                # 那样 worktree_dirty_files 永远非空，脏保护会永久卡住回收。
+                if sparse.returncode == 0:
+                    sparse = run_git(worktree, "checkout")
+                if sparse.returncode != 0:
+                    # 稀疏没设上就退回全量：⛔ 不把一个空 worktree 当成功交出去。
+                    run_git(repo, "worktree", "remove", "--force", str(worktree))
+                    run_git(repo, "branch", "-D", branch)
+                    result = run_git(repo, "worktree", "add", "-b", branch, str(worktree), "HEAD")
+                    mode = "full"
+                    scope = []
+        else:
+            result = run_git(repo, "worktree", "add", "-b", branch, str(worktree), "HEAD")
     finally:
         release_lock(lock)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip())
-    return worktree, branch
+    return worktree, branch, mode, scope
 
 
 def backup_dirty_worktree(worktree: Path, task_dir: Path) -> Path | None:
@@ -1755,7 +4239,200 @@ def release_lock(handle):
     filelock.release(handle)
 
 
-def preflight_refusals(task):
+def _python_c_payload(command):
+    """取出 `python -c '<代码>'` 里的代码；取不出返回 None（⛔ 不猜、⛔ 不执行命令）。"""
+    if not command:
+        return None
+    try:
+        tokens = shlex.split(str(command), posix=True)
+    except ValueError:
+        return None
+    for idx, token in enumerate(tokens):
+        if os.path.basename(token).startswith("python") and idx + 1 < len(tokens) \
+                and tokens[idx + 1] == "-c" and idx + 2 < len(tokens):
+            return tokens[idx + 2]
+    return None
+
+
+def card_command_syntax_issues(task):
+    """卡内命令的 python 代码编不过 ⇒ 返回 [(字段, 错误)]。
+
+    只编译、不执行：`compile()` 不产生任何副作用。取不出代码形态的命令一律跳过，
+    所以这条闸的覆盖范围写在脸上——它管不了 heredoc、管不了 `sh -c` 拼出来的东西。
+    """
+    fields = [f for f in ("implement_command", "fix_command", "build_command", "test_command",
+                          "goal_check", "feedback_command") if task.get(f)]
+    for name in ("review_commands", "panel_commands"):
+        if task.get(name):
+            fields.extend(f"{name}[{i}]" for i, _ in enumerate(task.get(name) or [], 1))
+    issues = []
+    for field in fields:
+        raw = task.get(field.split("[")[0])
+        command = raw[int(field[field.index("[") + 1:-1]) - 1] if field.endswith("]") else raw
+        payload = _python_c_payload(command)
+        if payload is None:
+            continue
+        try:
+            compile(payload, f"<card:{field}>", "exec")
+        except SyntaxError as exc:
+            issues.append((field, f"{exc.msg}（第 {exc.lineno} 行）"))
+    return issues
+
+
+# ── 快道分级（2026-11-29 教师令「全批，适当激进」；四方会诊收敛版）──────────
+# 站 B：低风险卡 test 先跑 smoke 子集就放行，全量 test 后台补跑；红线区永不快道。
+# ⚠️ 教师明令「适当激进」——快道只改「测哪些子集」，⛔ 不改「要不要放行」的判据链：
+#    smoke 红了照旧判本轮红、照旧重试；放行走的是原有 ready 合取，只是拿 smoke 代 test。
+# 红线（qwen3.8／nemotron 共识）：公共接口／Schema／构建与 CI 配置／安全路径，无论多小都全量。
+FAST_LANE_BLACKLIST = (
+    "ci/", ".github/", "dockerfile", "docker-compose", "Makefile", "CMakeLists.txt",
+    "package.json", "go.mod", "cargo.toml", "pyproject.toml", "requirements",
+    "schema", "migration", "alembic", ".sql", "security", "auth", "secret", "credential",
+    "build_command", "test_command",
+)
+FAST_LANE_PATH_HINT = (".md", "docs/", "doc/", "examples/", "example/", "README", "CHANGELOG")
+FAST_LANE_MAX_LINES = 30
+FAST_LANE_MAX_FILES = 3
+
+
+def fast_lane_assess(task, changes):
+    """机器判定一张卡能否走快道。返回 (ok, reason, signals)。
+
+    ⚠️ 不靠卡上 `risk: low` 一句嘴说——分级由脚本按改动实据判。卡可写 `risk: low`
+    表达「我想试快道」，但脚本另判，任一信号缺失或撞红线即升全量。
+    这是四方共识里「取交集、任一缺失升全量」的落地。
+    """
+    if str(task.get("risk") or "high").lower() != "low":
+        return False, "risk 未显式声明 low", {"risk": "high"}
+    if task.get("smoke_command"):
+        signals = {"risk": "low", "has_smoke": True}
+    else:
+        return False, "无 smoke_command：没有快道可跑的子集", {"risk": "low", "has_smoke": False}
+    if not changes:
+        return False, "改动为空，无从分级", {"has_smoke": True, "changes": 0}
+    reasons = []
+    hit_blacklist = []
+    outside_hint = []
+    for path in changes:
+        low = str(path).lower()
+        if any(b.lower() in low for b in FAST_LANE_BLACKLIST):
+            hit_blacklist.append(path)
+        if not any(h.lower() in low for h in FAST_LANE_PATH_HINT):
+            outside_hint.append(path)
+    signals = {"risk": "low", "has_smoke": True, "files": len(changes),
+               "blacklist": hit_blacklist, "outside_hint": outside_hint}
+    if hit_blacklist:
+        return False, "撞红线路径（%s）⇒ 无论多小都全量" % ", ".join(hit_blacklist[:3]), signals
+    if outside_hint:
+        return False, "有改动不在低风险路径白名单（%s）" % ", ".join(outside_hint[:3]), signals
+    if len(changes) > FAST_LANE_MAX_FILES:
+        return False, "改动文件 %d 个 > %d" % (len(changes), FAST_LANE_MAX_FILES), signals
+    return True, "低风险交集全过：白名单内、无红线、≤%d 文件、有 smoke" % FAST_LANE_MAX_FILES, signals
+
+
+def paths_outside_repo(repo, paths):
+    """返回落在 repo 之外的绝对路径（相对路径一律算在内：它们按约定指仓内）。"""
+    root = os.path.realpath(str(repo))
+    outside = []
+    for item in paths or []:
+        text = str(item or "").strip()
+        if not text or not os.path.isabs(os.path.expanduser(text)):
+            continue
+        real = os.path.realpath(os.path.expanduser(text))
+        if real != root and not real.startswith(root + os.sep):
+            outside.append(text)
+    return outside
+
+
+def task_with_default_roles(task, repo=None):
+    """仅供解析／预检的卡：角色空缺由全局默认补齐，原卡不被修改。
+
+    写卡默认只描述工作与验收；只有用户明确要求本卡使用某席时，
+    才写 implement_command、review_commands、sailor_model 或 crew 等覆盖字段。
+    """
+    if repo is None:
+        return dict(task)
+    effective = dict(task)
+    try:
+        default_crew = crew.load(repo)
+        if default_crew:
+            merged, _overridden, _is_card = crew.merge_card_crew(default_crew, task)
+            crew.apply_to_task(merged, effective)
+    except (OSError, ValueError, TypeError, AttributeError):
+        # 配置读取失败仍由原预检报缺项；⛔ 不虚构角色、⛔ 把异常写成可用。
+        pass
+    return effective
+
+
+# 验收里出现的绝对路径（1.32.x）：只认「至少两段」的路径，且排除系统目录。
+# ⛔ 不从自由文本里猜文件名：这条只用来发现「落点不在自家 allowed_paths 里」。
+_ABS_PATH_RE = re.compile(r"(?<![\w.])(/[\w.\-]+(?:/[\w.\-]+)+)")
+
+
+HOLD_FILE = "hold.json"
+
+
+def hold_path(repo):
+    return Path(repo) / DEFAULT_STORE / HOLD_FILE
+
+
+def read_hold(repo):
+    """临时停航簿：`{holds: [{scope, reason, by, at, until}]}`。
+
+    为什么要有这一层（2026-12-01 教师令）：卡上的 state 是「这张卡走到哪」，
+    停航是「这一族卡现在别发」——两件事，⛔ 不拿改 state 冒充停航
+    （改了 state 就丢了航次的可恢复性，解禁时也没处还原）。
+    """
+    path = hold_path(repo)
+    try:
+        body = read_json(path)
+    except (OSError, ValueError):
+        return {"holds": []}
+    holds = body.get("holds") if isinstance(body, dict) else None
+    return {"holds": [item for item in (holds or []) if isinstance(item, dict)]}
+
+
+def write_hold(repo, body):
+    path = hold_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def _hold_probe_text(task):
+    parts = []
+    for key in ("allowed_paths", "skills"):
+        value = task.get(key)
+        if isinstance(value, list):
+            parts.extend(json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else str(item)
+                         for item in value)
+        elif value:
+            parts.append(str(value))
+    return " ".join(parts)
+
+
+def hold_for(task, hold=None, repo=None, now=None):
+    """这张卡是否在停航里；命中返回那条 hold 记录，否则 None。"""
+    body = hold if hold is not None else read_hold(repo)
+    stamps = time.time() if now is None else now
+    probe = _hold_probe_text(task)
+    for item in body.get("holds") or []:
+        until = item.get("until")
+        if isinstance(until, (int, float)) and until and until < stamps:
+            continue  # 到点自动解禁，⛔ 不靠人去记着撤
+        scope = str(item.get("scope") or "")
+        if scope.startswith("task:") and scope[5:] == str(task.get("id")):
+            return item
+        if scope.startswith("skill:"):
+            name = scope[6:].strip()
+            if name and name in probe:
+                return item
+    return None
+
+
+def preflight_refusals(task, repo=None):
     """甲批（2026-11-23 加）：在花钱之前就拒掉「按真值表永远不可能 ready」的卡。
 
     这些缺项以前都在实现+测试跑完之后才被发现（`goal` 无症状缺 `goal_check` 要等到 review 之后、
@@ -1766,7 +4443,16 @@ def preflight_refusals(task):
     放宽（2026-11-23 晚）：`goal` 缺 `goal_check` 从阻断降为警告——goal 本来就不进裁决，
     缺验证手段不该让整张卡在夜间报废；`approval_policy=none` 是显式豁免，不再要求 review_commands。
     """
+    task = task_with_default_roles(task, repo)
     blocking, warnings = [], []
+    # 临时停航（2026-12-01）：命中就拒发，并说清用哪条解的禁。
+    _hold = hold_for(task, repo=repo) if repo else None
+    if _hold:
+        blocking.append({"code": "sailing_hold",
+                         "detail": "停航中：{}（{}）".format(
+                             _hold.get("reason") or "未写理由", _hold.get("scope")),
+                         "fix": "解禁：aurora.py hold --release --scope {} ；或等 until 到点".format(
+                             _hold.get("scope"))})
     if not task.get("implement_command") and task.get("implementer") != "host":
         blocking.append({"code": "adapter_missing", "detail": "没有 implement_command",
                          "fix": '补 implement_command，例如 --implement "你的实现器命令"；'
@@ -1829,17 +4515,121 @@ def preflight_refusals(task):
                              "detail": f"实现器是外部慢脑（每回合约 2 分钟），timeout_seconds={budget}s 偏短："
                                        f"实测 1800s 跑不完一个改文件的任务",
                              "fix": "把 timeout_seconds 提到 5400 以上，或声明 implementer: host 由宿主代实现"})
+    # 豆包 GUI 席的起手前提（2026-11-28 实测，三次复现）：`cli-anything-doubao ask` 起手要点侧栏
+    # 「新工作任务」回首页；App 不在「工作」首页时它**不会自己导航**，直接 `EXIT=2`。这不是席位坏了，
+    # 也不是档位问题，只能靠接管（人切过去或宿主点一次）⇒ 只警告，不拦，但必须在花钱之前说清。
+    _cmd = str(task.get("implement_command") or "")
+    if "cli-anything-doubao" in _cmd:
+        warnings.append({"code": "doubao_gui_needs_home",
+                         "detail": "实现器走豆包 GUI 通道：起手要求 App 已停在「工作」首页，否则 CLI 找不到"
+                                   "「新工作任务」入口、直接 EXIT=2（它不会自己开新会话）",
+                         "fix": "发船前把豆包 App 切到「工作」首页并保持不动；用户正占着窗口时用 "
+                                "general_computer_use 接管点一次「新工作任务」（会被 USER_CONTROL_ACTIVE 挡），"
+                                "在航期间别切走这一页"})
+    # 豆包 CLI 席进「本地电脑」的唯一门道（2026-11-28 作者口径 + 实测）：网页形态点不进本地电脑，
+    # 必须先开会话的「云电脑」，再在对话里明写「切到本地电脑，然后<要做的事>」触发豆包自带的
+    # 云→本地自动切换。命令里写清这句之后，CLI 不再报错、也确实落到本地电脑；**但工作档 agent
+    # 一轮只回一句规划（「现在读取任务定义并进入 worktree」）就结束，不落盘**——
+    # 所以它仍然不能当实现器，能当的是「宿主接管时的桌面手」。不拦，只把这两条说清。
+    if "cli-anything-doubao" in str(task.get("implement_command") or "") \
+            and task.get("implementer") != "host":
+        warnings.append({"code": "doubao_no_local_computer",
+                         "detail": "实现器是豆包 CLI 席：得在命令里写「切到本地电脑，然后…」才会落到本地电脑；"
+                                   "而且工作档 agent 一轮只回一句规划就收尾，实测不落盘 ⇒ 这一轮不会有改动",
+                         "fix": "要豆包真改文件只能走宿主接管（实现器改 host，人在桌面 App 会话里派活、"
+                                "落 evidence/implement.done.json）；否则换有手的席（perch／qoder 桥／opencode）"})
+    # shell 变量是硬坑（2026-11-28 定位）：implement_command 经 /bin/sh -c 展开，多字节字符紧邻
+    # `$VAR` 时 sh 会把它切坏，CLI 拿到孤立代理码位，落盘时抛
+    # `'utf-8' codec can't encode ... surrogates not allowed`（位置恒在 996 附近），整条实现器秒挂。
+    # 判据：命令里出现 `$` 就报；给的字面路径是唯一稳妥写法。
+    _raw = str(task.get("implement_command") or "")
+    if "$" in _raw:
+        warnings.append({"code": "implement_command_shell_var",
+                         "detail": "implement_command 里有 `$`：它经 /bin/sh -c 展开，多字节字符贴着变量时"
+                                   "会被切坏，CLI 直接抛 surrogates not allowed（本次实测三次复现）",
+                         "fix": "把变量换成字面值（绝对路径、卡号都写死）；确实要传参就落到文件里让实现器去读"})
     if int(task.get("max_attempts", 1)) > 1 and not task.get("fix_command"):
         warnings.append({"code": "attempts_without_fix",
                          "detail": "max_attempts>1 但没有 fix_command ⇒ 实际只跑 1 次（不浪费钱，只是别指望自愈）"})
     # 成本上限缺失（D1，2026-11-24 加）：⛔ 别把「没写上限」当成「无限」。
     # 以前 `cost_ceiling=0` 等于成本闸开着——并行器一律传 0，闸就永远不响。
     # 现在没有上限＝不成立：要么写一个数，要么别跑。
+    # 卡内命令先编译（1.30.40，2026-11-27 真事故）：一张卡自带的 test_command 括号从生下来
+    # 就配不上（`[... for ... if ...)]`），跑到测试阶段必红，而失败正文里全是命令原文——
+    # 红的是语法，读起来像实现坏了。⛔ 预检只看字段在不在（`validate_task`）从来不看编不编得起来。
+    # 这里只编译 `python3 -c '<代码>'` 这一种能机械取的形态：取不出就不猜（⛔ 不执行命令）。
+    for _field, _err in card_command_syntax_issues(task):
+        blocking.append({
+            "code": "card_command_syntax_error",
+            "detail": f"{_field} 的 python 代码编不过：{_err}",
+            "fix": f"改 {_field}：先本地单跑一遍（`python3 -c '<代码>'`）确认 rc=0 再发船；"
+                   "多行代码改写成 heredoc 或独立脚本更稳",
+        })
+    # 改动落在 worktree 之外（1.30.40，2026-11-27 真事故）：卡的 allowed_paths 指向**另一个仓**时，
+    # worktree 永远是空的 ⇒ 回执写「改动 0 个文件」、指纹是空集，diff 范围与保护路径这两类证据对它全瞎。
+    # 不拦（这类卡确实存在，且 build/test/goal 读绝对路径照样真验），但必须在花钱前说清「哪几类证据不覆盖」。
+    if repo is not None:
+        _out = paths_outside_repo(repo, task.get("allowed_paths") or [])
+        if _out:
+            warnings.append({
+                "code": "allowed_paths_outside_repo",
+                "detail": f"allowed_paths 有 {len(_out)} 条落在 --repo 之外（{', '.join(_out[:3])}"
+                          f"{'…' if len(_out) > 3 else ''}）⇒ 这些改动永远不进 worktree，"
+                          f"「只改了允许路径」与「被测指纹」两类证据对它们无效",
+                "fix": "把卡拆成两张（改哪个仓就在哪个仓开卡）；确实要跨仓，就在卡上写清本卡只由 "
+                       "build/test/评审裁决，diff 与指纹不覆盖外部仓",
+            })
     ceiling = task.get("cost_ceiling")
     if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) or ceiling <= 0:
         blocking.append({"code": "cost_ceiling_unset",
                          "detail": f"cost_ceiling={ceiling!r} ⇒ 没有成本上限（等于成本闸一直开着）",
                          "fix": "给卡写一个大于 0 的 cost_ceiling：这张卡允许花的上限（单位随你的计价口径）"})
+    # 验收落点越界（1.32.x，2026-11-30 拆卡实测）：acceptance 里点名要改的绝对路径，
+    # 若不在本卡 allowed_paths 里，这卡管的是别人家的事——拆卡/并卡后最常见的残留形态。
+    # ⛔ 只警告：路径还可能写在命令里、或落点靠目录推导，机器判不准；说清哪几条、去改哪。
+    allowed = [str(p).rstrip("/") for p in (task.get("allowed_paths") or []) if isinstance(p, str)]
+    stray = []
+    for idx, item in enumerate(task.get("acceptance") or [], 1):
+        if not isinstance(item, str):
+            continue
+        for path in _ABS_PATH_RE.findall(item):
+            hit = [p for p in allowed if path == p or path.startswith(p + "/")]
+            if not hit:
+                # 只报「像落点」的路径：仓外系统目录（/usr、/tmp、/bin）不算验收落点。
+                if path.startswith(("/usr/", "/bin/", "/tmp/", "/etc/", "/opt/", "/var/", "/dev/", "/proc/")):
+                    continue
+                stray.append((idx, path))
+    if stray:
+        shown = "、".join(f"第{idx}条:{path}" for idx, path in stray[:3])
+        warnings.append({
+            "code": "acceptance_outside_allowlist",
+            "detail": f"acceptance 有 {len(stray)} 处落点不在 allowed_paths 里（{shown}"
+                      f"{'…' if len(stray) > 3 else ''}）⇒ 改到那儿会判 outside_allowlist，或这卡管了别人家的事",
+            "fix": "把落点补进 allowed_paths，或把这条验收拆到管那处目录的卡上（拆卡记 lineage.split_from）",
+        })
+    # 拆并血缘（1.32.x）：split_from 的来源卡必须还在、且仍 pending——
+    # 已 committed 的卡拆不动（验收项搬过去没人执行），当场提醒别白写一遍。
+    lineage = task.get("lineage") or {}
+    if repo is not None and isinstance(lineage, dict):
+        for key, want in (("split_from", "来源卡"), ("split_into", "承接卡")):
+            for other in lineage.get(key) or []:
+                try:
+                    path = task_dir(Path(repo), other) / "task.json"
+                    state = json.loads(path.read_text(encoding="utf-8")).get("state") if path.is_file() else None
+                except (OSError, ValueError):
+                    state = None
+                if state is None:
+                    warnings.append({
+                        "code": "lineage_card_missing",
+                        "detail": f"lineage.{key} 点了 {other}，但库里的 {want}读不到",
+                        "fix": f"核对卡名拼写；还没建就先建卡再写 lineage，或把这一项删掉",
+                    })
+                elif state != "pending":
+                    warnings.append({
+                        "code": "lineage_card_not_pending",
+                        "detail": f"lineage.{key} 点了 {other}，但它已是 {state} ⇒ 拆/并不过去（{want}不再执行）",
+                        "fix": f"改成拆进一张 pending 卡；{other} 若确要重开，走 intake --force 得先把它收回 pending",
+                    })
     return blocking, warnings
 
 
@@ -1857,10 +4647,32 @@ STUCK_META = {
                                        "--rework 丢弃 worktree 重来）"),
     "violations": ("rework", "人接手：改动越过 allowed_paths／protected_paths，先决定这些路径该不该动"),
     "tests_fail": ("rework", "人接手：build/test 没过，看 ledger 定位哪一步红"),
+    # 2026-11-27 加（航次 61127LD）：实现器自己挂了，而下游碰巧过。以前落 unknown。
+    "step_fail": ("rework", "实现器没跑起来（exit≠0）：先看实现席通道（GUI 后端／登录／探活），"
+                             "⛔ 别去改代码——活可能上一轮就落好了，本轮只是实现器起不来"),
+    # 2026-11-28 加：实现器挂了，但交接单已在 ⇒ 活已交付，只差走闸门。
+    "step_fail_but_delivered": ("rework", "活已交付（evidence/implement.done.json 在）："
+                                          "实现器这一轮没跑起来，但改动已落盘。"
+                                          "直接 run --resume 走闸门，⛔ 别重跑实现器"),
+    # 2026-11-28 加：首选与全部 fallback 通道都不可用。与 step_fail 分开——
+    # 两者修法完全不同：no_channel 修通道/补 fallback，step_fail 查实现器为什么退出非零。
+    "no_channel": ("awaiting_agent", "通道全断：首选与全部 fallback 都探活失败。"
+                                     "① 修首选（豆包开 js_toggle／MiniMax 打开 App 刷新 token）；"
+                                     "② 或给该席补 fallback 链；③ 或临时 crew assign 换一席。"
+                                     "⛔ 别去改代码——代码没问题，是通道起不来"),
+    # 2026-11-27 加：闸红但属登记/编码类琐碎事项。活没干错，是手续没走完。
+    # 与 tests_fail 分开记，是为了让「搁浅」这个词不再误导人以为活没干完。
+    "tests_fail_trivial": ("rework", "琐碎失败：活没干错，是登记手续没走完"
+                                       "（新件没进 CI/README/授权，或 subprocess 缺 encoding）。"
+                                       "看回执 trivial_failure 字段拿逐条修法；补完 run --resume"),
     "acceptance_vote": ("awaiting_panel", "等合议：看 evidence/escalation.json 定夺"),
     "host_implement_required": ("awaiting_agent", "等宿主实现：改完代码写 evidence/implement.done.json，再 run --resume"),
     "host_handoff_invalid": ("awaiting_agent", "宿主交接单不是合法 JSON：改 evidence/implement.done.json 后 --resume"),
     "reviews_vote": ("awaiting_panel", "等合议：看 evidence/escalation.json 定夺"),
+    "waiting_host_signature": ("awaiting_host", "等宿主逐条核验收款并签字；签字只对本轮 run_id／episode 有效"),
+    "reviewer_unavailable": ("awaiting_agent", "等评审通道恢复或换席；这是通道未形成判断，⛔ 不触发实现器修复"),
+    "review_invalid": ("awaiting_panel", "评审票无效：看 evidence/receipt.json 的票面与身份，补齐有效票后再 --resume"),
+    "review_substantive_fail": ("fix", "评审给出有效实质失败：按票面 reason 修复后 --resume"),
     "goal": ("rework", "人接手：goal_check 未过或缺证据，缺证据不补判"),
     "unknown": ("unknown", "未分类停因：先看 evidence/ 与 result.md 再定"),
 }
@@ -1886,6 +4698,28 @@ def enrich_stuck(payload, reason=None, state=None):
     for key, value in stuck_meta(reason).items():
         payload.setdefault(key, value)
     return payload
+
+
+def lane_unavailable_receipt(task_id, prior_receipt, detail, reasons):
+    receipt = dict(prior_receipt or {})
+    previous_reason = receipt.get("reason")
+    previous_stage = receipt.pop("blocking_stage", None)
+    if previous_reason and previous_reason != "lane_unavailable":
+        receipt["previous_reason"] = previous_reason
+    if previous_stage:
+        receipt["previous_blocking_stage"] = previous_stage
+    receipt.update({
+        "task_id": task_id,
+        "state": "stuck",
+        "reason": "lane_unavailable",
+        "blocked_reason": "lane_unavailable",
+        "waiting_on": "等航道释放后 run --resume",
+        "resume_kind": "awaiting_agent",
+        "lane_reason": detail,
+        "lane_reasons": list(reasons),
+        "updated_at": utc_now(),
+    })
+    return receipt
 
 
 def write_receipt(path, receipt, reason=None):
@@ -2245,6 +5079,8 @@ def review_outputs(reviews):
     outputs = []
     if isinstance(reviews, dict):
         for vote in reviews.get("votes") or []:
+            if isinstance(vote, dict) and vote.get("reused_from"):
+                continue
             result = vote.get("result") if isinstance(vote, dict) else None
             outputs.append((result or {}).get("output"))
     elif isinstance(reviews, list):
@@ -2286,13 +5122,46 @@ def ignored_paths(repo):
 
     `changed_paths` 走 `ls-files --others --exclude-standard`，看不见这些文件；
     于是命令在被忽略的路径外写文件，路径闸也不会报。这里只取名字供提交闸复核。
+
+    2026-11-28 修（l4st-account 卡实测）：`.perch/` 是 **Perch 运行时目录**
+    （`PERCH.md` / `mcp.json` / `rules`），工具一开就自动生成，且仓主早已把它写进
+    `.gitignore`。旧版把它当「命令在被忽略路径外写文件」⇒ commit 直接
+    `ignored_path_outside_allowlist: .perch/` 卡死。
+    判据：**工具自建的运行时目录不是实现器的改动**，⛔ 不该进提交闸的白名单复核。
     """
+    TOOL_DIRS = (".perch/", ".claude/", ".cursor/", ".idea/", ".vscode/")
+    # 2026-11-28 补：macOS / 编辑器 / 测试缓存的元数据，同样不是实现器的改动。
+    # 现场：zojuta-lite 卡因 `.DS_Store` 卡在 commit 闸（仓主早写进 .gitignore 了）。
     result = run_git(repo, "status", "--porcelain", "--ignored")
     names = []
     for line in result.stdout.splitlines():
         if line.startswith("!! "):
-            names.append(line[3:].strip())
+            name = line[3:].strip()
+            if any(name == d.rstrip("/") or name.startswith(d) for d in TOOL_DIRS):
+                continue
+            # ⛔ 缓存／依赖／构建产物用模块级 `_is_tool_cache`，不在这里再写一套。
+            if _is_tool_cache(name):
+                continue
+            # 61128QA：worktree 根部的 loop.jsonl 是引擎自己的结构化日志，
+            # 与 scan_violations 同一判据；⛔ 把运行证据当无证渔货，也⛔ 顺手提交。
+            if _is_engine_artifact(name):
+                continue
+            names.append(name)
     return sorted(names)
+
+
+# ── 缓存／构建产物：唯一权威定义（2026-11-28 合并三处重复）────────────────
+# 为什么要合并：同一件事（「这条路径算不算跑命令的副产物」）曾经在三个地方各写一套：
+#   ① ignored_paths 的缓存目录表（4 项）
+#   ② worktree_fingerprint 的产物目录表（15 项）
+#   ③ scan_violations 的缓存目录表（9 项）
+# 三套集合不同 ⇒ 同一份改动在三处得出不同结论：commit 说「不算改动」、越界扫描说「越界」、
+# 指纹说「树变了」。实测：`scripts/__pycache__/old.pyc` 被 outside_allowlist 拦下，
+# 而它只是跑过一次 Python 的副产物。
+# 判据：**凡是「这个算不算 X」的判断，只允许一个函数**。⛔ 别为了「局部顺手」再写第二套。
+_is_tool_cache = runtime_policy.is_tool_runtime
+_is_engine_artifact = runtime_policy.is_engine_artifact
+_ENGINE_ARTIFACTS = runtime_policy.ENGINE_ARTIFACTS
 
 
 def worktree_fingerprint(path):
@@ -2309,12 +5178,16 @@ def worktree_fingerprint(path):
     """
     path = Path(path)
     diff = run_git(path, "diff", "HEAD")
-    status = run_git(path, "status", "--porcelain=v1", "-uall")
-    untracked = run_git(path, "ls-files", "--others", "--exclude-standard")
+    status = run_git(path, "status", "--porcelain=v1", "-uall", "-z")
+    untracked = run_git(path, "ls-files", "--others", "--exclude-standard", "-z")
     digest = hashlib.sha256()
     digest.update((diff.stdout or "").encode("utf-8", "ignore"))
-    digest.update((status.stdout or "").encode("utf-8", "ignore"))
-    for name in sorted(filter(None, (untracked.stdout or "").splitlines())):
+    status_paths = runtime_policy.normalize_fingerprint_entries(
+        runtime_policy.parse_porcelain_z(status.stdout), repo_base=str(path))
+    digest.update("\0".join(status_paths).encode("utf-8", "surrogateescape"))
+    untracked_paths = runtime_policy.normalize_fingerprint_entries(
+        (name for name in (untracked.stdout or "").split("\0") if name), repo_base=str(path))
+    for name in untracked_paths:
         digest.update(name.encode("utf-8", "ignore"))
         candidate = path / name
         try:
@@ -2333,9 +5206,62 @@ def worktree_fingerprint(path):
     return "sha256:" + digest.hexdigest()[:32]
 
 
-EVENT_KIND_BY_STAGE = {"impl": "impl", "build": "build", "test": "test",
-                       "goal": "goal", "review": "review", "panel": "review",
-                       "feedback": "review"}
+def validate_host_handoff(marker, worktree_path=None, prior_receipt=None):
+    """返回 (交接单, 错误, 指纹是否已核)。旧交接可无指纹，但不得冒充已核。"""
+    marker = Path(marker)
+    try:
+        handoff = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"交接单不可读或不是合法 JSON：{exc}", False
+    if not isinstance(handoff, dict):
+        return None, "交接单顶层必须是 JSON 对象", False
+    files = handoff.get("files_changed")
+    file_list = lambda value: (isinstance(value, list)
+                               and all(isinstance(item, str) and item.strip() for item in value))
+    if not (file_list(files)
+            or (isinstance(files, dict)
+                and all(isinstance(name, str) and name.strip() and file_list(items)
+                        for name, items in files.items()))):
+        return None, ("files_changed 必须是文件名字符串数组，或仓名→文件名字符串数组的对象"
+                      "（允许空数组／空对象）"), False
+    if not isinstance(handoff.get("gates"), dict):
+        return None, "gates 必须是 JSON 对象", False
+    if not isinstance(handoff.get("why_host"), str) or not handoff["why_host"].strip():
+        return None, "why_host 必须是非空字符串", False
+    declared = handoff.get("worktree_fingerprint") or handoff.get("fingerprint")
+    if declared is not None and not isinstance(declared, str):
+        return None, "worktree_fingerprint 必须是字符串", False
+    if not worktree_path or not Path(worktree_path).exists():
+        return handoff, ("声明了指纹但 worktree 不存在" if declared else None), False
+    expected = declared or (prior_receipt or {}).get("fingerprint")
+    if not expected:
+        return handoff, None, False
+    current = worktree_fingerprint(worktree_path)
+    if current != expected:
+        return None, f"worktree 指纹不一致：交接声明 {expected}，当前 {current}", False
+    return handoff, None, True
+
+
+# stage → events.jsonl kind 的唯一映射（2026-11-28 用户令「全批」统一词表）。
+# ⛔ 此前三套词互不一致，且有两个静默丢事件的洞：
+#   ① `EVENT_KIND_BY_STAGE` 的键写的是 `impl`，主循环却传 `implement`/`fix` ⇒ 实现/修复
+#      两阶段的事件从没落进 events.jsonl（映射 miss，返回 None 静默跳过）。
+#   ② `panel`/`feedback` 都塌成 `review`，账本上看不出「分歧闸面板」「反馈命令」与
+#      「评审票」的区别——这是视频《流式输出》教的「event 要有 type、按 type 分发」的反面。
+# 现在定死一份：AURORA_STAGE / ledger.stage 走「阶段名」（implement/fix/build/…，外部契约，
+# 命令侧拿它做网关路由，⛔ 不改名以免破坏 `[ "$AURORA_STAGE" = review ]` 这类判断）；
+# events.jsonl 的 kind 是「账本事件类型」（机器侧），由这里一对一桥接，⛔ 谁也别再自己造词。
+EVENT_KIND_BY_STAGE = {
+    "implement": "impl",            # 首轮实现（kind 沿用历史值 impl）
+    "fix": "fix",                   # 修复轮：独立 kind，⛔ 不再混进 impl
+    "build": "build",
+    "test": "test",
+    "goal": "goal",
+    "review": "review",             # 代码审查票
+    "acceptance_review": "review",  # 验收票：与代码审查票同 kind（都是评审，靠 reviewer_id 区分）
+    "feedback": "feedback",         # 反馈命令：独立 kind（说明性、不进裁决，⛔ 不再塌成 review）
+    "panel": "panel",               # 分歧闸面板：独立 kind（当前不走 run_stage_command，映射留作全表）
+}
 
 
 def _attempt_no(directory):
@@ -2347,7 +5273,7 @@ def _attempt_no(directory):
         return None
 
 
-def record_stage_event(directory, stage, command, result):
+def record_stage_event(directory, stage, command, result, task=None, decision_id=None):
     """把一次阶段执行写成一条本地事件（旁路，⛔ 不参与裁决）。
 
     为什么要有：控制面（DeskFleet/ssh）消失后，执行机本地仍要能回答「跑到哪一步、
@@ -2356,9 +5282,57 @@ def record_stage_event(directory, stage, command, result):
     kind = EVENT_KIND_BY_STAGE.get(stage)
     if kind is None:
         return None
+    identity = (task or {}).get("current_run") or {}
     return executor_layer.append_event(
         directory, kind, attempt=_attempt_no(directory), name=command,
-        exit_code=result.get("exit"), tail=result.get("output") or "")
+        exit_code=result.get("exit"), tail=result.get("output") or "",
+        task_id=(task or {}).get("id"),
+        episode_id=identity.get("episode_id", identity.get("episode")),
+        launch_id=identity.get("launch_id"),
+        run_id=identity.get("run_id"),
+        attempt_id=identity.get("attempt_id"),
+        policy_version=identity.get("policy_version"),
+        evidence_bundle_hash=result.get("tested_fingerprint_after"),
+        decision_id=decision_id,
+    )
+
+
+# ── 席位与网关账（1.30.39，禅院塔 §2.365「派单先要一句复述」/§2.391「额度不是否决」）──
+# 两件小事，都是为了让「这一轮是谁在跑、花了多少」不再只活在人的记忆里：
+#   ① seat_of()：从命令里读出席位标记，落进账本与回执——换席是事实，不是传言。
+#   ② gateway_cost()：卡声明 cost_mode=gateway 时，钱以网关的计数为准（引擎那本软账照记）。
+# ⛔ 都不当身份证明：seat 只是标记，网关读数读不到就明说降级，⛔ 不填 0 装成没花钱。
+_SEAT_PATTERNS = (r"AUR_SEAT=([^\s\"']+)", r"AUR_TIER=([^\s\"']+)", r"--model[=\s]+([^\s\"']+)")
+
+
+def seat_of(command):
+    """从命令里读席位线索：`SEAT/TIER` 这种朴素串，读不到返回 None。"""
+    text = str(command or "")
+    got = []
+    for pattern in _SEAT_PATTERNS:
+        hit = re.search(pattern, text)
+        if hit and hit.group(1) not in got:
+            got.append(hit.group(1))
+    return "/".join(got) if got else None
+
+
+def gateway_cost(key):
+    """读网关（magpie）那把钥匙已花的钱：`(cost, why)`。读不到 cost 为 None，why 说清原因。"""
+    if not key:
+        return None, "成本口径是 gateway，但卡上没写 gateway_key"
+    exe = shutil.which("magpie") or "/Users/nath/.local/bin/magpie"
+    if not os.path.exists(exe):
+        return None, "本机没有 magpie ⇒ 网关账读不到"
+    try:
+        done = subprocess.run([exe, "gateway-key", "limit", str(key), "list"],
+                              capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"magpie gateway-key 跑不起来：{exc}"
+    text = (done.stdout or "") + (done.stderr or "")
+    hit = re.search(r"(?:cost|USD|\\$)\D{0,4}([0-9]+(?:\.[0-9]+)?)", text, re.I)
+    if not hit:
+        return None, "网关输出里没有 cost 数字（钥匙没设预算，或 magpie 没在跑）"
+    return float(hit.group(1)), "来自 magpie gateway-key"
 
 
 def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
@@ -2377,11 +5351,15 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
         if remaining <= 0:
             result = {
                 "ok": False, "exit": None, "timeout": True,
-                "output": "total_timeout_exceeded",
+                "total_timeout": True,
+                "output": "total_timeout_exceeded：航次总预算已耗尽，本阶段未启动（不是阶段 timeout=0）",
                 "elapsed_seconds": 0.0,
             }
         else:
             timeout = min(timeout, remaining)
+            if timeout < base_timeout:
+                log(directory, "%s 阶段预算 %.0fs ⇒ 受航次总预算约束，实际 %.0fs"
+                    % (stage, base_timeout, timeout))
     if result is None and task.get("approval_required"):
         gate = executor_layer.consume_approval(directory, command,
                                                paths=task.get("approval_paths"), attempt=_attempt_no(directory))
@@ -2393,9 +5371,43 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
         env = stage_env(task, stage, directory)
         if extra_env:
             env.update(extra_env)
+        # 验靶命令里写死的主仓绝对路径改指向 worktree；实现器仍读主仓任务真源，不重写。
+        if (stage in ("build", "test", "goal", "review", "acceptance_review", "panel", "feedback")
+                and env.get("AURORA_WORKTREE")):
+            _REBASE_SKIPS.clear()
+            _REBASE_MISSING_TARGETS.clear()
+            _rebased = _rebase_to_worktree(command, env.get("AURORA_REPO"), env["AURORA_WORKTREE"])
+            if _rebased != command:
+                log(directory, "%s 命令里的主仓路径已改指向 worktree（测的与改的是同一棵树）" % stage,
+                    event="rebase_to_worktree")
+                command = _rebased
+            if _REBASE_MISSING_TARGETS:
+                log(directory, ("%s 有 %d 条路径改向 worktree、但该文件此刻还不存在（父目录在＝这块子树已检出，"
+                                "缺＝本卡尚未交付，红得诚实）：%s")
+                    % (stage, len(_REBASE_MISSING_TARGETS), "、".join(_REBASE_MISSING_TARGETS[:3])),
+                    event="rebase_target_not_yet_produced")
+                _REBASE_MISSING_TARGETS.clear()
+            if _REBASE_SKIPS:
+                log(directory, ("%s 有 %d 条主仓路径不在本卡 worktree（稀疏检出），**保持主仓**：%s"
+                                "——不回退会 exit 2 变 unknown，见 2026-12-01 订正")
+                    % (stage, len(_REBASE_SKIPS), "、".join(_REBASE_SKIPS[:3])),
+                    event="rebase_skipped_missing_in_worktree")
+                _REBASE_SKIPS.clear()
+        # build/test 的证据必须钉在被验版本上（61128SA）：长测试跑着时 worktree
+        # 被 rebase／修补，旧进程的 rc=0 不能冒充新树结论。启动与完成各量一次；
+        # 不一致只标 drift，由 run_task 统一判红，⛔ 不在这里篡改进程退出码。
+        _fp_before = worktree_fingerprint(cwd) if stage in ("build", "test") else None
         # 回显前缀带上阶段名（2026-11-25）：长阶段里一眼看出这行是评审席说的
         # 还是实现器说的。⛔ 不带阶段名的话，300 秒滚动里全是「│ xxx」，分不清谁在说。
         result = run_command(command, cwd, timeout, env=env, label=stage, directory=directory)
+        if _fp_before is not None:
+            _fp_after = worktree_fingerprint(cwd)
+            result["tested_fingerprint_before"] = _fp_before
+            result["tested_fingerprint_after"] = _fp_after
+            result["tested_fingerprint_drift"] = _fp_before != _fp_after
+            if result["tested_fingerprint_drift"]:
+                log(directory, "%s fingerprint drift：启动与完成的被验树不同，本轮结论作废" % stage,
+                    event="test_fp_drift", before=_fp_before, after=_fp_after)
         # 正文抽取已在 `run_command` 的 `finish_output()` 里做过（第七层）：
         # ⛔ 抽取必须在截断之前，否则拿到的是残片。这里只兜底「跑完才发现是信封」
         # 的情形（比如 `result` 是外部注入的），⛔ 不重复抽第二次。
@@ -2409,10 +5421,24 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
         how = result.get("output_source")
         if how and how != "assistant_text":
             log(directory, "output 抽取：%s（正文缺失，原始 JSON 已另存）" % how)
+    stage_decision_id = runtime_policy.new_decision_id()
+    identity = task.get("current_run") or {}
     entry = {
         "at": utc_now(),
         "stage": stage,
         "command": command,
+        "seat": seat_of(command),
+        "decision_id": stage_decision_id,
+        "task_id": task["id"],
+        "episode_id": identity.get("episode_id", identity.get("episode")),
+        "episode": identity.get("episode", identity.get("episode_id")),
+        "launch_id": identity.get("launch_id"),
+        "run_id": identity.get("run_id"),
+        "attempt_id": identity.get("attempt_id"),
+        "policy_version": identity.get("policy_version"),
+        # 通道事实与裁决分开：perch 的退出码 2 可能是工具失败，但进程确实在流式回话。
+        # 有 stdout 行数 ⇒ 不是「零输出死通道」，供上层分诊，⛔ 不改 ok 本身。
+        "output_lines": int(result.get("output_lines") or 0),
         "exit": result.get("exit"),
         "ok": bool(result.get("ok")),
         "timeout": bool(result.get("timeout", False)),
@@ -2420,11 +5446,18 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
         "source": "live",
         "counts_toward_ready": bool(counts_toward_ready),
     }
+    for _fp_key in ("tested_fingerprint_before", "tested_fingerprint_after",
+                    "tested_fingerprint_drift"):
+        if _fp_key in result:
+            entry[_fp_key] = result[_fp_key]
+    if result.get("tested_fingerprint_after"):
+        entry["evidence_bundle_hash"] = result["tested_fingerprint_after"]
     if reviewer_id is not None:
         entry["reviewer_id"] = reviewer_id
     ledger_append(directory, entry)
     try:
-        record_stage_event(directory, stage, command, result)
+        record_stage_event(directory, stage, command, result, task=task,
+                           decision_id=stage_decision_id)
     except Exception as exc:  # 事件账本坏了不许顶掉裁决，但也不许装作没发生
         log(directory, "event log failed: %s" % exc)
     return result
@@ -2470,7 +5503,249 @@ def parse_model_selfreport(output):
     return None
 
 
-def run_review_votes(directory, task, stage, cwd, deadline=None):
+def review_decision_block(decision):
+    """把纯内核的阻塞事实投影成可读停因；不另判一次是否可修复。"""
+    if not decision or decision.get("passed") or decision.get("outcome") in {
+            "review_waived", "advisory_ready"}:
+        return None
+    outcome = decision["outcome"]
+    details = {
+        "evidence_drift": "评审票对应的内容已变化；先恢复稳定证据，不触发实现器修复",
+        "review_identity_mismatch": "评审身份或独立性不符；先修正评审席，不触发实现器修复",
+        "waiting_host_signature": "宿主尚未签字；只递票，不替人判，也不触发实现器修复",
+        "reviewer_unavailable": "评审通道未完成有效评审；先恢复通道，不触发实现器修复",
+        "review_model_mismatch": "评审模型自报与声明不符；先修正评审席，不触发实现器修复",
+        "review_invalid": "评审票无效或无法归属；先修复评审通道，不触发实现器修复",
+        "review_evidence_incomplete": "评审证据不完整；先补齐证据，不触发实现器修复",
+        "review_quorum_not_reached": "没有达到有效评审 quorum；不触发实现器修复",
+        "review_not_unanimous_same_vendor": "同厂商评审席未全票一致；保留具体分歧，不按跨厂商多数放行",
+        "review_tie": "有效评审票未达到通过门槛，也没有实质 fail；不触发实现器修复",
+    }
+    failure = decision.get("failure")
+    return {
+        "kind": outcome,
+        "reason": decision.get("blocked_reason") or outcome,
+        "detail": failure["detail"] if failure else details.get(outcome, "评审未放行"),
+        "outcome": outcome,
+        "next_owner": decision.get("next_owner"),
+        "required_evidence": decision.get("required_evidence") or [],
+        "policy_version": decision.get("policy_version"),
+    }
+
+
+def review_decision_stop(decision):
+    if not decision or decision.get("passed") or decision.get("outcome") in {
+            "review_waived", "advisory_ready"}:
+        return None
+    outcome = decision["outcome"]
+    if outcome in {"review_invalid", "review_quorum_not_reached", "review_tie"}:
+        return review_vote_stop_reason(
+            decision.get("vote_states") or decision.get("votes") or [])
+    if outcome == "substantive_fail":
+        return "reviews_vote"
+    return decision.get("blocked_reason") or outcome
+
+
+def classify_review_block(*vote_sets):
+    """兼容旧调用方；裁决仍由 review_policy 纯内核做出。"""
+    votes = []
+    for vote_set in vote_sets:
+        if isinstance(vote_set, dict):
+            votes.extend(vote_set.get("votes") or [])
+        elif isinstance(vote_set, list):
+            votes.extend(v for v in vote_set if isinstance(v, dict))
+    decision = review_policy.decide_review(votes, approval_policy="majority")
+    return review_decision_block(decision)
+
+
+def review_run_identity(task, episode):
+    identity = runtime_policy.new_run_identity(
+        task["id"], episode, launch_id=os.environ.get("AURORA_LAUNCH_ID") or None)
+    identity["episode"] = identity["episode_id"]
+    return identity
+
+
+def attach_decision_identity(decision, task, stage, evidence_fingerprint=None):
+    identity = task.get("current_run")
+    if not isinstance(identity, dict) or not identity.get("attempt_id"):
+        identity = runtime_policy.new_run_identity(task["id"], 1)
+    decision.update(runtime_policy.event_identity(
+        identity,
+        kind="review_decision",
+        stage=stage,
+        evidence_bundle_hash=evidence_fingerprint,
+    ))
+    return decision
+
+
+def write_result_draft(directory, task, identity, attempt, implementation, build_result,
+                       test_result, goal_result, goal_status, changes, violations):
+    facts = {
+        "task_id": task["id"], "run_id": identity["run_id"], "episode": identity["episode"],
+        "started_at": identity.get("started_at"), "attempt": attempt, "phase": "pre_review",
+        "build": {"exit": build_result.get("exit"), "ok": bool(build_result.get("ok"))},
+        "test": {"exit": test_result.get("exit"), "ok": bool(test_result.get("ok"))},
+        "goal": {"status": goal_status, "exit": (goal_result or {}).get("exit")},
+        "implementation": {"source": implementation.get("source") or "sailor",
+                           "skipped": bool(implementation.get("skipped")),
+                           "host_declared": bool(implementation.get("source") == "host")},
+        "changes": changes, "violations": violations,
+    }
+    lines = ["# 天明渡航次事实草案（评审前）", "",
+             "<!-- AURORA_MACHINE_FACTS", json.dumps(facts, ensure_ascii=False, sort_keys=True),
+             "AURORA_MACHINE_FACTS -->", "",
+             f"- Task: `{task['id']}`", f"- Run: `{identity['run_id']}`",
+             f"- Episode: `{identity['episode']}`", f"- Attempt: `{attempt}`",
+             f"- Build: {'PASS' if build_result.get('ok') else 'FAIL'}",
+             f"- Test: {'PASS' if test_result.get('ok') else 'FAIL'}",
+             f"- Goal: `{goal_status}`", f"- Changes: {len(changes)}",
+             f"- Violations: {len(violations)}", "",
+             "> 本轮评审前的机器事实；最终结论在评审后生成。实现器交接单是宿主声明，不冒充机器事实。"]
+    path = Path(directory) / "evidence" / "result.draft.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return facts
+
+
+def waiting_host_summary(directory, task, vote_set, cwd=None):
+    """首见宿主待签字就给出可据以签字的简报；证据不足写 unknown。"""
+    draft_path = Path(directory) / "evidence" / "result.draft.md"
+    facts = {}
+    try:
+        text = draft_path.read_text(encoding="utf-8")
+        block = text.split("<!-- AURORA_MACHINE_FACTS\n", 1)[1].split("\nAURORA_MACHINE_FACTS -->", 1)[0]
+        facts = json.loads(block)
+    except (OSError, ValueError, IndexError):
+        facts = {}
+    identity = task.get("current_run") or {}
+    if facts and (facts.get("task_id") != task["id"]
+                  or (identity.get("run_id") and facts.get("run_id") != identity["run_id"])):
+        facts = {}
+    changes = facts.get("changes") or []
+    build = facts.get("build") or {}
+    test = facts.get("test") or {}
+    goal = facts.get("goal") or {}
+    def gate(value, ok_key="ok"):
+        return "PASS" if value.get(ok_key) is True else "UNKNOWN"
+    lines = ["── 等待宿主签字 · 交付简报 ──",
+             "航次  %s（%s）" % (task["id"], task.get("voyage_code") or "未编号"),
+             "任务  %s" % str(task.get("description") or task.get("name") or task["id"]).split("。")[0][:160],
+             "机器闸  build=%s test=%s goal=%s" % (gate(build), gate(test), goal.get("status", "UNKNOWN")),
+             "改动  %s" % (("%d 个文件" % len(changes)) if facts else "UNKNOWN（本轮事实草案缺失）")]
+    for path in changes[:12]:
+        lines.append("      · %s" % path)
+    if len(changes) > 12:
+        lines.append("      · …另有 %d 个" % (len(changes) - 12))
+    votes = (vote_set or {}).get("votes") or []
+    for vote in votes:
+        lines.append("评审  %s：%s（%s）" % (vote.get("reviewer_id"), vote.get("verdict"),
+                                             vote.get("reason") or vote.get("status") or "无说明"))
+    lines.append("未判  宿主尚未逐条核验收语义；未签字＝不通过，⛔ 不触发实现器修复")
+    gaps = task.get("known_gaps") or []
+    if gaps:
+        lines.append("缺口  %d 条：%s" % (len(gaps), "；".join(str(x)[:100] for x in gaps[:3])))
+    lines.append("证据  evidence/result.draft.md · evidence/ledger.jsonl · evidence/waiting.md")
+    host_seat = Path(__file__).resolve().with_name("host_seat.py")
+    script = Path(__file__).resolve()
+    lines.append("签字  AURORA_REPO=%s AURORA_TASK_ID=%s python3 %s --role captain "
+                 "--reviewer-id captain-host --sign pass --reason \"逐条核过验收与证据\""
+                 % (Path(directory).parents[2], task["id"], host_seat))
+    lines.append("续跑  python3 %s --repo %s run --task %s --resume"
+                 % (script, Path(directory).parents[2], task["id"]))
+    lines.append("提交  AURORA_MANUAL_COMMIT=1 python3 %s --repo %s commit --task %s --yes"
+                 "  # 默认接入正本；--no-land 可只留分支"
+                 % (script, Path(directory).parents[2], task["id"]))
+    report = "\n".join(lines)
+    try:
+        (Path(directory) / "evidence" / "waiting.md").write_text(report + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    print(report, file=sys.stderr, flush=True)
+    return report
+
+
+def emit_waiting_host_summary(directory, task, vote_set):
+    marker = Path(directory) / "evidence" / "waiting.notified.json"
+    fingerprint = (vote_set or {}).get("evidence_fingerprint")
+    identity = task.get("current_run") or {}
+    key = {"run_id": identity.get("run_id"), "episode": identity.get("episode"),
+           "evidence_fingerprint": fingerprint}
+    try:
+        if marker.is_file() and read_json(marker) == key:
+            return
+    except (OSError, ValueError):
+        pass
+    waiting_host_summary(directory, task, vote_set)
+    try:
+        write_json(marker, key)
+        strait_notify(Path(directory).parents[2], task, "reviewing",
+                      reason="waiting_host_signature", force=True,
+                      event="waiting_host_signature",
+                      detail="交付简报已落 evidence/waiting.md")
+    except Exception:
+        pass
+
+
+def review_evidence_fingerprint(directory, task, cwd):
+    draft = Path(directory) / "evidence" / "result.draft.md"
+    draft_bytes = draft.read_bytes() if draft.is_file() else b""
+    payload = {"worktree": worktree_fingerprint(cwd), "acceptance": acceptance_fingerprint(task),
+               "draft": hashlib.sha256(draft_bytes).hexdigest(), "goal_check": task.get("goal_check")}
+    return "sha256:" + hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
+
+
+def review_contract_hash(task, stage):
+    contracts = []
+    for command in task.get("review_commands") or []:
+        try:
+            tokens = shlex.split(str(command))
+        except ValueError:
+            tokens = str(command).split()
+        name = ""
+        for token in tokens:
+            candidate = Path(token).name
+            if candidate not in {"host_seat.py", "review_bridge.py"}:
+                continue
+            script = Path(token).expanduser()
+            if not script.is_absolute():
+                script = Path.cwd() / script
+            if script.resolve() == Path(__file__).resolve().with_name(candidate):
+                name = candidate
+                break
+        if name == "host_seat.py":
+            contracts.append("host-seat:v1")
+        elif name == "review_bridge.py":
+            contracts.append("review-bridge:v2-machine-facts")
+        else:
+            contracts.append("custom:" + stage + ":" + str(command))
+    payload = {"reviewers": task.get("reviewer_ids"), "commands": task.get("review_commands"),
+               "contracts": contracts, "reviewer_models": task.get("reviewer_models"),
+               "require_model_selfreport": bool(task.get("require_model_selfreport")),
+               "independence_policy": task.get("independence_policy")}
+    return "sha256:" + hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
+
+
+def can_reuse_review_votes(vote_set, stage, evidence_fp, contract):
+    if not isinstance(vote_set, dict) or vote_set.get("evidence_fingerprint") != evidence_fp:
+        return False
+    if vote_set.get("prompt_contract") != contract:
+        return False
+    if stage == "review" and vote_set.get("stage") == "acceptance_review":
+        return True
+    return vote_set.get("stage") == stage
+
+
+def reuse_review_stage(vote_set, stage):
+    reused = dict(vote_set)
+    reused["stage"] = stage
+    reused["reused_from"] = vote_set.get("stage")
+    reused["votes"] = [dict(vote, stage=stage, reused_from=vote_set.get("stage"))
+                       for vote in vote_set.get("votes") or []]
+    reused["ledger_votes"] = [dict(vote, stage=stage, reused_from=vote_set.get("stage"))
+                              for vote in vote_set.get("ledger_votes") or []]
+    return reused
+
+
+def run_review_votes(directory, task, stage, cwd, deadline=None, evidence_fp=None, contract=None):
     """跑评审席并做身份机械校验（D5），只认真实可核的票。
 
     「有效」＝ 票面 reviewer_id 与注册一致 **且** 身份校验（②不同源）通过
@@ -2505,109 +5780,121 @@ def run_review_votes(directory, task, stage, cwd, deadline=None):
             extra_env=extra_env,
             reviewer_id=reviewer_id,
         )
-        verdict = "unknown"
-        # ⛔ 第五层假阳性（2026-11-25 实测）：**票面优先于退出码**。
-        # 旧版只在 `result["ok"]`（退出码 0）时才去读票。但 `perch run` 的退出码
-        # 是它自己的约定（2 = 有工具调用失败/被拦），跟「评审席判了什么」无关。
-        # 实测：评审席逐条核了 7 项 acceptance、末行明确 `"verdict":"pass"`，
-        # 而 perch 退 2 ⇒ 票被丢掉 ⇒ 记成 review=fail ⇒ 好产物被判死。
-        # 现在无条件读票：**它说了什么，比它怎么退出的重要**。
-        # 退出码只用来区分「没说话」（no_matching_vote）与「说了别的」。
+        parsed = review_policy.normalize_vote(
+            {
+                "reviewer_id": reviewer_id,
+                "verdict": None,
+                "reason": None,
+                "status": None,
+                "output": result.get("output"),
+                "result": result,
+                "evidence_fingerprint": evidence_fp,
+                "selfreported_model": parse_model_selfreport(result.get("output")),
+                "independence": ("same_vendor" if identity_active and expected == sailor_pair
+                                 else "cross_vendor" if identity_active else "undeclared"),
+            },
+            reviewer_ids=reviewers,
+            expected_reviewer_id=reviewer_id,
+            expected_model=expected,
+            sailor_model=task.get("sailor_model"),
+            require_model_selfreport=require_selfreport,
+            independence_policy=policy,
+            advisory=advisory,
+            current_evidence_fingerprint=evidence_fp,
+        )
+        response_reason = None
+        response_status = None
         for line in reversed((result.get("output") or "").splitlines()):
-            if not line.strip():
+            if not line.strip().startswith("{"):
                 continue
             try:
                 response = json.loads(line)
             except json.JSONDecodeError:
                 break
-            if isinstance(response, dict) and response.get("reviewer_id") == reviewer_id:
-                candidate = response.get("verdict")
-                if candidate in {"pass", "fail", "abstain"}:
-                    verdict = candidate
+            if isinstance(response, dict):
+                response_status = response.get("status")
+                response_reason = response.get("reason")
             break
-        selfreported = parse_model_selfreport(result.get("output"))
-        valid = verdict != "unknown"
-        reason = None
-        if not valid:
-            # 没读到票时，才轮到退出码说话。⛔ 三种情形要分开，别一句 command_failed 盖住：
-            #   timeout        —— 它没跑完，不是它不同意
-            #   no_matching_vote —— 跑完了，但没说票（或说了别人的票）
-            #   command_failed —— 真起不来
-            if result.get("timeout"):
-                reason = "reviewer_timeout"
-            elif _is_reviewer_unavailable(result.get("output") or ""):
-                # ⛔ 第九层（2026-11-25 实测）：周限额／鉴权失败／模型忙 ⇒ **评审席根本没跑**，
-                # 不是「它审完判 fail」。混成一类会让「额度耗尽」看起来像「产物不合格」，
-                # 于是人去改代码而不是去换席／等重置。这类是可恢复的外部条件，单独记。
-                reason = "reviewer_unavailable"
-            elif not result["ok"] and not (result.get("output") or "").strip():
-                reason = "command_failed"
-            else:
-                reason = "no_matching_vote"
-        same_vendor = bool(identity_active and expected == sailor_pair)
-        if same_vendor and not advisory:
-            if policy == "cross_vendor":
-                # ②：reviewer 与实现器同源 ⇒ 这票不是独立评审，作废。只比二元组，不比别的。
-                valid = False
-                reason = "same_source_as_sailor"
-            # multi_session：同源票仍然有效，但打标 same_vendor（下面进票面与账本），
-            # ⛔ 不在这里说它「独立」——隔离上下文不等于独立意见。
-        elif require_selfreport and expected:
-            # ①：自报是弱证据（见文件头注释）——能拦换模型事故，但不是强身份证明。
-            if selfreported is None:
-                valid = False
-                reason = "model_not_reported"
-            elif selfreported != f"{expected[0]}/{expected[1]}":
-                valid = False
-                reason = "model_mismatch"
-        votes.append({
-            "reviewer_id": reviewer_id,
+        if response_status in {"waiting_host_signature", "invalid_host_signature",
+                               "reviewer_unavailable", "review_invalid"}:
+            parsed = review_policy.normalize_vote(
+                dict(parsed, status=response_status, reason=response_reason),
+                reviewer_ids=reviewers,
+                expected_reviewer_id=reviewer_id,
+                expected_model=expected,
+                sailor_model=task.get("sailor_model"),
+                require_model_selfreport=require_selfreport,
+                independence_policy=policy,
+                advisory=advisory,
+                current_evidence_fingerprint=evidence_fp,
+            )
+        channel = parsed["channel"]
+        if channel == "timeout":
+            diagnostic_reason = "reviewer_timeout"
+        elif channel in {"reviewer_unavailable", "command_failed", "permission", "network",
+                         "401", "403", "429", "500", "502", "503", "504", "408"}:
+            diagnostic_reason = channel
+        elif parsed["identity"] == "same_source":
+            diagnostic_reason = "same_source_as_sailor"
+        elif parsed["identity"] in {"model_mismatch", "model_not_reported", "reviewer_mismatch"}:
+            diagnostic_reason = parsed["identity"]
+        elif response_status:
+            diagnostic_reason = response_status
+        else:
+            diagnostic_reason = response_reason or parsed["contract"]
+        parsed.update({
             "command": command,
-            "verdict": verdict,
-            "valid": valid,
-            "reason": reason,
+            "stage": stage,
+            "evidence_fingerprint": evidence_fp,
+            "prompt_contract": contract,
+            "reason": diagnostic_reason if not parsed["valid"] else response_reason,
+            "status": response_status,
             "provider": expected[0] if expected else None,
             "model": expected[1] if expected else None,
-            "selfreported_model": selfreported,
-            # 每票的来源档位（1.13.0）：same_vendor 明确写进票面，⛔ 不靠记忆里那句「应该没问题」。
-            "independence": ("same_vendor" if same_vendor
-                             else ("cross_vendor" if identity_active else "undeclared")),
             "result": result,
         })
-    valid_total = sum(1 for vote in votes if vote["valid"])
-    pass_count = sum(1 for vote in votes if vote["valid"] and vote["verdict"] == "pass")
+        votes.append(parsed)
+        if parsed["verdict"] == "waiting_host_signature" or parsed["status"] == "waiting_host_signature":
+            emit_waiting_host_summary(directory, task, {"votes": votes, "evidence_fingerprint": evidence_fp})
+    decision = review_policy.decide_review(
+        votes,
+        registered_reviewers=reviewers,
+        approval_policy=task.get("approval_policy", "legacy_all"),
+        advisory=advisory,
+    )
+    attach_decision_identity(decision, task, stage, evidence_fp)
+    valid_total = decision["counts"]["valid_total"]
+    pass_count = decision["counts"]["pass_count"]
     same_vendor_seats = sum(1 for vote in votes if vote["independence"] == "same_vendor")
-    required_pass = -(-valid_total * 2 // 3)  # ⌈valid_total * 2 / 3⌉
-    invalid_reasons = {vote["reason"] for vote in votes if vote["reason"]}
-    if advisory:
-        # 单模型串行（1.13.0）：结果只作建议，⛔ 不设 blocked_reason、不拦 ready。
-        blocked_reason = None
-    elif "same_source_as_sailor" in invalid_reasons:
-        blocked_reason = "review_identity_mismatch"
-    elif invalid_reasons & {"model_mismatch", "model_not_reported"}:
-        blocked_reason = "review_model_mismatch"
-    elif valid_total < len(reviewers):
-        blocked_reason = "review_quorum_not_reached"
-    elif same_vendor_seats and pass_count < valid_total:
-        # multi_session：同厂商席次之间一致性会虚高，所以门槛不是 2/3 而是「全票一致」。
-        blocked_reason = "review_not_unanimous_same_vendor"
-    elif pass_count * 3 < valid_total * 2:
-        blocked_reason = "review_tie"
-    else:
-        blocked_reason = None
+    required_pass = decision["counts"]["required_pass"]
+    blocked_reason = decision["blocked_reason"]
     ledger_votes = [{
         "at": utc_now(),
         "stage": stage,
         "reviewer_id": vote["reviewer_id"],
+        "evidence_fingerprint": vote["evidence_fingerprint"],
+        "prompt_contract": vote["prompt_contract"],
         "verdict": vote["verdict"],
         "valid": vote["valid"],
         "reason": vote["reason"],
+        "status": vote["status"],
         "provider": vote["provider"],
         "model": vote["model"],
         "selfreported_model": vote["selfreported_model"],
         "independence": vote["independence"],
+        "substantive": vote["substantive"],
+        "channel": vote["channel"],
+        "channel_error": vote["channel_error"],
+        "contract": vote["contract"],
+        "identity": vote["identity"],
+        "evidence": vote["evidence"],
+        "policy_version": vote["policy_version"],
     } for vote in votes]
     return {
+        "stage": stage,
+        "reviewer_ids": reviewers,
+        "evidence_fingerprint": evidence_fp,
+        "prompt_contract": contract,
         "votes": votes,
         "ledger_votes": ledger_votes,
         "quorum": len(reviewers),  # 注册席位（仅供参考）；放行看 valid_total 与 2/3 判据，⛔ 不是半数
@@ -2615,8 +5902,16 @@ def run_review_votes(directory, task, stage, cwd, deadline=None):
         "valid_total": valid_total,
         "required_pass": required_pass,
         "pass_count": pass_count,
-        "passed": blocked_reason is None,
+        "passed": decision["passed"],
         "blocked_reason": blocked_reason,
+        "failure": decision["failure"],
+        "outcome": decision["outcome"],
+        "allowed_actions": decision["allowed_actions"],
+        "next_owner": decision["next_owner"],
+        "required_evidence": decision["required_evidence"],
+        "repair_allowed": decision["repair_allowed"],
+        "counts": decision["counts"],
+        "policy_version": decision["policy_version"],
         "independence_policy": policy,
         # 这一卡的来源档位：advisory_single_model < same_vendor < cross_vendor 是「证据强度」，
         # ⛔ 不是「通过与否」——通过与否看 passed/blocked_reason。
@@ -2630,6 +5925,86 @@ def run_review_votes(directory, task, stage, cwd, deadline=None):
     }
 
 
+_REBASE_SKIPS = []   # 2026-12-01：被判「worktree 里没有」而保持主仓的路径，由调用方落日志
+_REBASE_MISSING_TARGETS = []  # 2026-12-01：父目录在 worktree、文件尚未产出（= 本卡交付物）而改写的路径
+
+
+def _rebase_to_worktree(command, repo, worktree):
+    """把命令里写死的主仓绝对路径改写成 worktree 路径——**仅当该路径在 worktree 里存在**。
+
+    为什么（2026-11-28 实测三次）：卡的验证与评审命令常写成
+    `python3 /Users/nath/dia-skills/skills/天明渡Aurora/scripts/selftest.py`——
+    那是**主仓**路径。卡跑在 worktree 里，于是「验的是主仓、改的是 worktree」：
+      · worktree 里的改动没被自己的 selftest 验过；
+      · 主仓一有别的会话改动（SKILL 502 行、quarantine 术语），卡就莫名其妙红。
+
+    ⚠️ 2026-12-01 订正（61128VG 实测）：原版**无条件**改写。而 worktree 是稀疏检出，
+    只捡 `allowed_paths` 涉及的子树——卡改的是 `cli-anything/*` 时，`skills/` 整个不在里边，
+    改写后的评审脚本路径根本不存在 ⇒ `python3` 0.025 秒 exit 2 ⇒ 三席全 unknown
+    ⇒ 判 `reviewer_unavailable`（看着像通道故障，其实是路径改写自杀）。
+    现在：改写后路径存在才换；不存在就保持主仓那份，并把路径记进 `_REBASE_SKIPS`
+    由调用方落一行日志（⛔ 不静默回退——静默会让人再查一遍这个坑）。
+
+    判据：命令里指向**主仓**的绝对路径，跑的时候应该指向**被验的那棵树**；
+    那棵树里没有的东西，用主仓的（它能跑，且不会因为「验不到」把票打成 unknown）。
+    ⛔ 只改主仓前缀，不改别的绝对路径（`/usr/bin/python3`、`~/gitty/...` 一律不动）。
+    ⛔ 命令里没有主仓路径时原样返回（相对路径由 cwd 解析，本来就对）。
+    """
+    if not command or not repo or not worktree:
+        return command
+    wt_s = str(Path(worktree).resolve()).rstrip("/")
+    # 两种形态都试：命令里写的是哪一版就用哪一版（macOS 的 /var ↔ /private/var 是软链接，
+    # 只认一种会在临时目录上整条不匹配——selftest 就踩了这个）。
+    variants = []
+    for base in (str(repo), str(Path(repo).resolve())):
+        b = base.rstrip("/")
+        if b and b not in variants:
+            variants.append(b)
+    out = command
+    for repo_s in variants:
+        if not repo_s or repo_s == wt_s:
+            continue
+        # 取主仓前缀之后的路径尾巴（到空白/引号/重定向/管道为止），拼成候选路径再判存在。
+        pattern = re.compile(re.escape(repo_s) + r"(?=[/\s\"'<>|;&)]|$)[^\s\"'<>|;&)]*")
+
+        def _swap(match, repo_s=repo_s):
+            text = match.group(0)
+            # 2026-12-01 四修：宿主席不是「验树的命令」，是「读人签的票」——
+            # 它要读的是主仓 `.aurora/tasks/<id>/evidence/host-verdict.json` 与交接单。
+            # 改写到 worktree 会拿到**旧版脚本**（worktree 是稀疏检出、脚本没跟着改），
+            # 于是补过丁的签名校验在评审里根本不生效：票与树指纹一致也判 invalid
+            # （VA 61128VA 第六、七轮实测两次，全是「run_id 不符」）。
+            # 装置脚本本身不重写：宿主席读人签的票、评审桥拼证据包，都不是「被测的树」，
+            # 改写到 worktree 只会拿到稀疏检出里的旧版脚本（VA 实测：补丁不生效、票面 0/8）。
+            if any(marker in text for marker in ("host_seat.py", "review_bridge.py")):
+                return text
+            # worktree 就开在主仓里（`.aurora/worktrees/<id>`），第二轮形态匹配会把**已改写**
+            # 的 worktree 路径再当成主仓路径改一次——候选必然不存在，白记一条假跳过。
+            if text.startswith(wt_s):
+                return text
+            candidate = wt_s + text[len(repo_s):]
+            if os.path.exists(candidate):
+                return candidate
+            # ⚠️ 2026-12-01 订正（61128VA 实测）：只按「目标文件存在」判，会把**本卡要产出的
+            # 新文件**判成「不在 worktree」。卡写 goal_check 指向
+            # `…/internal-reviews/mutual-learning-2026-11-28.md`——这份账是实现器的**交付物**，
+            # 动手之前当然不存在；于是改写被跳过、goal 验的还是主仓，goal 永远红（实测：
+            # worktree 里两份账齐、287 行明细账齐，goal 仍 fail）。这不是「路径不在稀疏范围」，
+            # 而是「父目录在、文件本来就还没写」。
+            # 判据改为：**父目录在 worktree 里就改**（说明这块子树是检出过来的，验就该验这棵树；
+            # 文件缺＝真没交付，红是诚实的红）；父目录都不在，才是稀疏没捡到，保持主仓。
+            parent = os.path.dirname(candidate)
+            if os.path.isdir(parent):
+                if text not in _REBASE_MISSING_TARGETS:
+                    _REBASE_MISSING_TARGETS.append(text)
+                return candidate
+            if text not in _REBASE_SKIPS:
+                _REBASE_SKIPS.append(text)
+            return text
+
+        out = pattern.sub(_swap, out)
+    return out
+
 def stage_env(task, stage, directory=None):
     """把阶段身份传给外部命令（magpie 等网关/CLI 的接口位）。
 
@@ -2642,11 +6017,62 @@ def stage_env(task, stage, directory=None):
     """
     env = dict(os.environ)
     env["AURORA_TASK_ID"] = str(task["id"])
+    env["AURORA_ENGINE_PID"] = str(os.getpid())
+    # 2026-11-27 加（github-l4st-account-refit-p1 十连 abstain 的根因）：
+    # 当卡的 allowed_paths 全在 --repo **之外**（本卡：目标仓 ~/gitty/L4ST-afk，
+    # 主仓 ~/dia-skills），评审命令按卡上要求 cd 到目标仓再跑 ⇒ cwd 里没有 .aurora/，
+    # 上溯五层也到不了主仓 ⇒ review_bridge.task_dir() 返回 None ⇒ evidence 段整个为空
+    # ⇒ 评审席连判十次「闸门运行证据仍为空」，而 gates.txt 明明在 evidence/ 里。
+    # 修法：把主仓路径显式递给命令侧（review_bridge 读 AURORA_REPO 定位 .aurora/tasks）。
+    # ⛔ 只递路径，不改变任何裁决逻辑。
+    # `directory` 是卡的运行目录 `<主仓>/.aurora/tasks/<id>`，上溯三层即主仓。
+    if directory is not None:
+        try:
+            _d = Path(directory).resolve()
+            for _base in [_d, *_d.parents[:4]]:
+                if (_base / ".aurora").is_dir():
+                    env["AURORA_REPO"] = str(_base)
+                    break
+        except Exception:  # noqa: BLE001
+            pass
     env["AURORA_STAGE"] = str(stage)
+    if directory is not None:
+        try:
+            _plan = json.loads((Path(directory) / "plan.json").read_text(encoding="utf-8"))
+            env["AURORA_PLAN"] = json.dumps(_plan, ensure_ascii=False)
+            env["AURORA_PLAN_VERSION"] = str(_plan.get("version") or 1)
+        except (OSError, ValueError):
+            pass
+    current_run = task.get("current_run") or {}
+    if current_run.get("run_id"):
+        env["AURORA_RUN_ID"] = str(current_run["run_id"])
+        env["AURORA_EPISODE"] = str(current_run.get("episode") or current_run.get("episode_id") or "")
+        env["AURORA_RUN_STARTED_AT"] = str(current_run.get("started_at") or "")
+    if current_run.get("launch_id"):
+        env["AURORA_LAUNCH_ID"] = str(current_run["launch_id"])
+    if current_run.get("attempt_id"):
+        env["AURORA_ATTEMPT_ID"] = str(current_run["attempt_id"])
+    if current_run.get("policy_version"):
+        env["AURORA_POLICY_VERSION"] = str(current_run["policy_version"])
+    # 2026-11-28 加：把被验的那棵树也递下去。命令侧要「测 worktree 而不是主仓」时
+    # 可以直接用 ${AURORA_WORKTREE}，⛔ 不用自己从 cwd 上溯猜。
+    if directory is not None:
+        try:
+            _rec = Path(directory) / "task.json"
+            if _rec.is_file():
+                _wt = (json.loads(_rec.read_text(encoding="utf-8")) or {}).get("worktree")
+                if _wt:
+                    env["AURORA_WORKTREE"] = str(_wt)
+        except (OSError, ValueError):
+            pass
     if task.get("model_group"):
         env["AURORA_MODEL_GROUP"] = str(task["model_group"])
     if task.get("forbidden"):
         env["AURORA_FORBIDDEN"] = "\n".join(str(item) for item in task["forbidden"])
+    # 技能连锁（1.30.11）：一行一件 `名字｜路径｜关系｜为什么`。⛔ 不塞正文——
+    # 本件只递位置，读哪卷、读多少由实现器自己定。
+    if task.get("skills"):
+        env["AURORA_SKILLS"] = skillchain.env_lines(task["skills"])
     # 来源游标（2026-11-25 加，E 批）：把「各来源读到哪」以 JSON 递给命令，
     # 由命令决定从哪个位置续读。⛔ 本件不替它读、也不解释游标格式。
     if directory is not None:
@@ -2706,6 +6132,7 @@ _REVIEWER_UNAVAILABLE_MARKERS = (
     "weekly limit reached", "daily limit reached", "rate limit",
     "model is busy", "quota exceeded", "insufficient quota",
     "unauthorized", "authentication failed", "401 unauthorized",
+    "http 502", "502 bad gateway", "bad gateway",
     "model not found", "no model", "not available in your plan",
 )
 
@@ -2813,6 +6240,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
     echo_stream = sys.stderr
 
     buf = []          # 先全留；超过 FULL_KEEP_MAX 才滚动丢头
+    output_lines = 0
     buf_chars = 0
     keep = 8000
     # ⛔ 第八层（2026-11-25 实测）：旧版 `while buf_chars > keep * 2` 从**头部**丢，
@@ -2824,7 +6252,8 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
     FULL_KEEP_MAX = 8_000_000
     dropped_head = [0]
     # 心跳用的共享状态：last＝最后一次有输出的时刻；done＝主线程收工
-    state_ref = {"last": time.monotonic(), "done": False}
+    state_ref = {"last": time.monotonic(), "done": False, "started": started,
+                 "timeout": timeout, "lines": 0}
 
     def _append(chunk: str) -> None:
         nonlocal buf_chars
@@ -2837,9 +6266,12 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
 
     def _pump(stream) -> None:
         """读线程：逐行读、逐行回显、逐行攒。"""
+        nonlocal output_lines
         try:
             for line in iter(stream.readline, ""):
                 state_ref["last"] = time.monotonic()   # 有输出 ⇒ 重置静默计时
+                state_ref["lines"] = state_ref.get("lines", 0) + 1
+                output_lines += 1
                 _append(line)
                 if echo:
                     # 前缀让人一眼看出这行是子进程说的，不是 aurora 自己说的
@@ -2877,6 +6309,15 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                         echo_stream.flush()
                     except (BrokenPipeError, ValueError):
                         pass
+                # 航海日志镜像（2026-11-29 教师令：400+s 一条都没有 ⇒ 颗粒度太粗）：
+                # 子进程每行也进 loop.log／loop.jsonl，否则 GUI harness 吞 stderr 时
+                # 日志全黑、只能靠 150s 一条的心跳撑场面。⛔ 全文进缓冲不变，
+                # 镜像走单行截断＋JSON 噪声折叠（每 20 行记一句），日志不被刷成墙。
+                if directory is not None:
+                    try:
+                        log(Path(directory), f"│{label or ''} {shown[:ECHO_LINE_MAX]}")
+                    except Exception:  # noqa: BLE001
+                        pass  # 日志写不进去不该让整张卡报废
         except (ValueError, OSError):
             pass
         finally:
@@ -2885,6 +6326,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
             except Exception:  # noqa: BLE001
                 pass
 
+    child_env = _command_env(command, env)
     try:
         proc = subprocess.Popen(
             command,
@@ -2893,7 +6335,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            env=env,
+            env=child_env,
             start_new_session=True,
             bufsize=1,          # 行缓冲：不然 readline 会攒一大块才吐
         )
@@ -2908,9 +6350,26 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                 args=(state_ref, label, _record_getter(directory)),
                 daemon=True,
             ).start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        # 轮询等：每 0.5s 看一眼「子进程还吐字吗」。静默超 AURORA_SILENCE_KILL 就先收工，
+        # ⛔ 不再干等 timeout_seconds（实测 30 分钟零输出，人只能陪站）。
+        kill_after = _silence_kill(command)
+        watch_deadline = time.monotonic() + timeout
+        timed_out = False
+        silenced_for = None
+        while True:
+            try:
+                proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                now = time.monotonic()
+                idle = now - state_ref.get("last", now)
+                if kill_after > 0 and idle >= kill_after:
+                    silenced_for = idle
+                    break
+                if now >= watch_deadline:
+                    timed_out = True
+                    break
+        if timed_out or silenced_for is not None:
             if proc is not None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -2938,17 +6397,32 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                     pass
             state_ref["done"] = True
             reader.join(timeout=2)
+            if silenced_for is not None:
+                head = (f"silence_timeout: 子进程 {_human_dur(silenced_for)} 没吐一个字"
+                        f"（阈值 {kill_after}s），已终止。"
+                        "⛔ 静默≠慢：先确认这一席是不是根本不干活")
+            else:
+                head = f"timeout: 超时 {timeout:.0f}s，已终止"
             if echo:
                 try:
-                    echo_stream.write(f"    │ ⏱ 超时 {timeout:.0f}s，已终止\n")
+                    mark = "🔇" if silenced_for is not None else "⏱"
+                    echo_stream.write(f"    │ {mark} {head}\n")
                     echo_stream.flush()
                 except (BrokenPipeError, ValueError):
+                    pass
+            if directory is not None:
+                try:
+                    log(Path(directory), head)
+                except Exception:  # noqa: BLE001
                     pass
             return {
                 "ok": False,
                 "exit": None if proc is None else proc.returncode,
                 "timeout": True,
-                "output": finish_output("".join(buf), keep)[0],
+                "silence_timeout": silenced_for is not None,
+                "silenced_seconds": round(silenced_for or 0, 1),
+                "output_lines": output_lines,
+                "output": head + "\n" + finish_output("".join(buf), keep)[0],
                 "dropped_head_chars": dropped_head[0],
                 "elapsed_seconds": round(time.monotonic() - started, 3),
             }
@@ -2957,6 +6431,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
         return {
             "ok": proc.returncode == 0,
             "exit": proc.returncode,
+            "output_lines": output_lines,
             "output": finish_output("".join(buf), keep)[0],
             "dropped_head_chars": dropped_head[0],
             "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -2970,18 +6445,132 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
         }
 
 
-def scan_violations(changes, task):
-    """按白名单与保护路径扫改动面（纯函数，便于每轮重算，⛔ 不缓存中途快照）。"""
+def scan_violations(changes, task, base=None):
+    """按白名单与保护路径扫改动面（纯函数，便于每轮重算，⛔ 不缓存中途快照）。
+
+    2026-11-27 修（航次 61127LC 实测）：`changed_paths` 用 `git ls-files --others`
+    会把**引擎自己写的过程件**（`loop.jsonl`／`loop.log`／`evidence/` 下的回执）也算成「改动」，
+    于是 `scan_violations` 判它们 `outside_allowlist` ⇒ 整卡停在 `blocked=violations`。
+    实测：`test=0 review=pass goal=pass` 全过，却因为两条日志被判越界而搁浅。
+
+    判据：`allowed_paths` 是**业务路径白名单**，管的是「实现器动了哪些业务文件」；
+    引擎自己的运行记录不是实现器的改动，⛔ 不该进这个判据。
+
+    2026-11-28 修（航次 61127MA 实测，17 条误判）：`changed_paths` 返回的是**相对路径**
+    （`skills/animal-print/.gitignore`），而 `allowed_paths` 是**绝对路径**
+    （`/Users/nath/dia-skills/skills/animal-print/`）⇒ `is_within` 前缀比不中 ⇒
+    **白名单内的文件全被判越界**，整卡停在 `blocked=violations`。
+
+    ⚠️ 拼路径要用**主仓**，⛔ 不是 worktree：worktree 在 `.aurora/worktrees/<id>/` 下，
+    拼出来是 `<worktree>/skills/...`，与白名单的 `<主仓>/skills/...` 永远不相等
+    （第一版就是拼 worktree，实测 5 条全误判）。
+    """
     violations = []
     for path in changes:
-        if not is_within(path, task["allowed_paths"]):
+        category = runtime_policy.classify_path(
+            path, allowed_paths=task["allowed_paths"],
+            protected_paths=task["protected_paths"], repo_base=base)["category"]
+        if category in {"tool_runtime", "engine_artifact"}:
+            continue
+        # 相对路径 → 绝对（拼主仓），再比白名单
+        probe = path
+        if base is not None and not os.path.isabs(probe):
+            probe = os.path.normpath(str(Path(base) / probe))
+        # ⚠️ 白名单本身可能是**相对**的（自检夹具就写 `src/`），而 probe 是绝对路径。
+        # 判据：两种形态都试一次——绝对 probe 比绝对白名单，相对 path 比相对白名单。
+        _allow = task["allowed_paths"]
+        _prot = task["protected_paths"]
+        if not (is_within(probe, _allow) or is_within(path, _allow)):
             violations.append({"type": "outside_allowlist", "path": path})
-        if is_within(path, task["protected_paths"]):
+        if is_within(probe, _prot) or is_within(path, _prot):
             violations.append({"type": "protected_path", "path": path})
     return violations
 
 
-def can_skip_implement(prior_receipt, worktree_path):
+
+def recover_verified_checkpoint(directory, task, worktree_path):
+    """外层杀掉引擎后，只从带指纹的阶段账恢复可复用实现。"""
+    receipt_path = Path(directory) / "evidence" / "receipt.json"
+    if receipt_path.is_file() or not worktree_path or not Path(worktree_path).is_dir():
+        return None
+    ledger_path = Path(directory) / "evidence" / "ledger.jsonl"
+    try:
+        rows = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return None
+    current_fp = worktree_fingerprint(Path(worktree_path))
+    repo = Path(directory).parents[2]
+    build_command = task.get("build_command")
+    test_command = task.get("test_command")
+    expected_build = {build_command, _rebase_to_worktree(build_command, str(repo), str(worktree_path))}
+    expected_test = {test_command, _rebase_to_worktree(test_command, str(repo), str(worktree_path))}
+    implementations = [(i, row) for i, row in enumerate(rows)
+                       if row.get("stage") in {"implement", "fix"}
+                       and row.get("source") == "live" and row.get("exit") == 0
+                       and not row.get("timeout")]
+    if not implementations:
+        return None
+    impl_index, impl = implementations[-1]
+    expected_impl = task.get("implement_command") if impl.get("stage") == "implement" else task.get("fix_command")
+    if impl.get("command") != expected_impl:
+        return None
+    builds = [(i, row) for i, row in enumerate(rows) if i > impl_index
+              and row.get("stage") == "build" and row.get("command") in expected_build
+              and row.get("source") == "live" and row.get("exit") == 0 and not row.get("timeout")]
+    tests = [(i, row) for i, row in enumerate(rows) if i > impl_index
+             and row.get("stage") == "test" and row.get("command") in expected_test
+             and row.get("source") == "live" and row.get("exit") == 0 and not row.get("timeout")]
+    if not builds or not tests:
+        return None
+    build_index, build = builds[-1]
+    test_index, test = tests[-1]
+    if build_index >= test_index:
+        return None
+    for row in (build, test):
+        if (row.get("tested_fingerprint_drift") is not False
+                or row.get("tested_fingerprint_before") != current_fp
+                or row.get("tested_fingerprint_after") != current_fp):
+            return None
+    episode = 1
+    try:
+        episode = int(read_json(Path(directory) / "ledger.json").get("episode") or 1)
+    except (OSError, ValueError, AttributeError):
+        pass
+    task_record = read_json(Path(directory) / "task.json")
+    current_run = task_record.get("current_run") or {}
+    launch_path = Path(directory) / "evidence" / "launch.json"
+    launch_record = read_json(launch_path) if launch_path.is_file() else {}
+    prior_launch_id = (current_run.get("launch_id") or launch_record.get("launch_id")
+                       or "legacy-unbound")
+    resume_plan = runtime_policy.build_resume_plan(
+        task["id"], episode, prior_launch_id, current_fp,
+        {"source": "recovered_checkpoint", "skipped": True,
+         "stage": impl.get("stage"), "command": impl.get("command"), "at": impl.get("at")},
+        build, test,
+        ["engine_interrupted"],
+        ["evidence/ledger.jsonl", "evidence/resume_plan.json"],
+        launch_id=os.environ.get("AURORA_LAUNCH_ID") or None,
+        attempt_id=os.environ.get("AURORA_ATTEMPT_ID") or None,
+        run_id=current_run.get("run_id"),
+        started_at=current_run.get("started_at"),
+        policy_version=current_run.get("policy_version") or runtime_policy.POLICY_VERSION,
+    )
+    write_json(Path(directory) / "evidence" / "resume_plan.json", resume_plan)
+    return resume_plan
+
+
+def load_resume_receipt(directory, task, worktree_path):
+    path = Path(directory) / "evidence" / "receipt.json"
+    if path.is_file():
+        try:
+            return read_json(path)
+        except (OSError, ValueError):
+            return None
+    return recover_verified_checkpoint(directory, task, Path(worktree_path or ""))
+
+
+
+def can_skip_implement(prior_receipt, worktree_path, host_mode=False):
     """续跑时能不能跳过实现器（2026-11-24 加）。
 
     **为什么只跳实现器，不跳 build/test**：实现器是模型调用，一次几毛到几块；build/test 是
@@ -2998,36 +6587,95 @@ def can_skip_implement(prior_receipt, worktree_path):
     """
     if not prior_receipt:
         return False, "没有上一轮回执，无从对账"
+    if prior_receipt.get("kind") == "resume_plan":
+        required = {"build", "test", "goal", "review", "host_signature"}
+        if not required.issubset(set(prior_receipt.get("must_rerun") or [])):
+            return False, "恢复计划没有完整保留必跑闸门"
+        if not worktree_path.exists():
+            return False, "worktree 不在了"
+        if worktree_fingerprint(worktree_path) != prior_receipt.get("fingerprint"):
+            return False, "worktree 内容与恢复计划指纹不一致"
+        if not (prior_receipt.get("prior_build") or {}).get("ok") or not (prior_receipt.get("prior_test") or {}).get("ok"):
+            return False, "恢复计划里的历史 build/test 未通过"
+        return True, "按 resume_plan 复用已验证实现；build/test/goal/review/host_signature 全部重跑"
     if not worktree_path.exists():
         return False, "worktree 不在了"
+    _handoff = worktree_path.parent.parent / "tasks" / worktree_path.name / "evidence" / "implement.done.json"
+    _delivered = False
+    if _handoff.exists():
+        _h, _handoff_error, _ = validate_host_handoff(_handoff, worktree_path, prior_receipt)
+        if _handoff_error and host_mode:
+            return False, "宿主交接单无效：" + _handoff_error
+        _delivered = _h is not None and _handoff_error is None
     attempts = prior_receipt.get("attempts") or []
     if not attempts:
         return False, "上一轮没有 attempt 记录"
     last = attempts[-1]
     if last.get("step") != 0:
-        return False, f"上一轮实现器没成功（step={last.get('step')}），代码可能是半成品"
+        # 2026-11-28 补：退出码非 0 ≠ 活没干完。实测浮龟卡：perch 的 Roost 周额度耗尽，
+        # 实现器每轮都退 1，但 4 个文件已完整落盘、build/test/goal 全过、指纹稳定。
+        # 判据：有 `implement.done.json` 交接单 ＋ 下游闸全绿 ＋ 指纹与回执一致 ⇒ 活已交付，
+        # 可以跳实现器直接走闸门。⛔ 三样缺一就不跳（⛔ 不拿「看起来差不多」当交付）。
+        _gates_ok = (last.get("build") == 0 and last.get("test") == 0
+                     and last.get("goal") in {"pass", "not_declared", "ignored_no_check"})
+        if not (_delivered and _gates_ok):
+            return False, f"上一轮实现器没成功（step={last.get('step')}），代码可能是半成品"
+        # 继续往下走指纹对账；对上了才真跳。
     if last.get("build") != 0 or last.get("test") != 0:
         return False, (f"上一轮 build/test 没过（build={last.get('build')} "
                        f"test={last.get('test')}），得让实现器修")
     if last.get("review") == "pass" and last.get("goal") in {"pass", "not_declared", "ignored_no_check"}:
         return False, "上一轮其实是全绿的，没有可跳的东西"
+    # 2026-12-01 订正（61128VA 实测）：评审已经判**实质 fail 并放行修复**，实现器却因为
+    # 「build/test 绿＋指纹未变」被判可以跳 ⇒ 修复轮一次没跑，同一份证据重评还是 fail，
+    # 最后一轮预算就这么烧掉了（STOP attempts_exhausted，日志里 skip implement 与
+    # repair_allowed=True 同时出现）。判据：**有待修的实质 fail 就不是「可跳」**——
+    # build/test 绿只证明旧交付没坏，不证明评审指出的缺口被补上了。
+    if prior_receipt.get("repair_allowed") and (
+            (prior_receipt.get("review_failure") or {}).get("kind") == "substantive_fail"
+            or "fail" in str(prior_receipt.get("review_stop_reason") or "")
+            or str(prior_receipt.get("review_block") or "") in {"reviews_vote", "substantive_fail"}):
+        # 但**只有卡上真给了 fix_command 才拦**：没给修令的卡，实现器无从修，
+        # 那种 fail 只能靠人改证据／环境（自检里的 skipme 就是这类：评审看一个标记文件，
+        # 人 touch 一下就该过），拦住它等于逼着一轮不会改变任何东西的实现器白跑。
+        _task_json = (worktree_path.parent.parent / "tasks" / worktree_path.name
+                      / "task.json")
+        try:
+            _decl = json.loads(_task_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _decl = {}
+        if str(_decl.get("fix_command") or "").strip():
+            return False, ("上一轮评审判实质 fail 且已放行修复（repair_allowed=True），"
+                           "卡上有 fix_command 但实现器还没跑过修复 ⇒ 必须真修，⛔ 不跳")
     reviewed = prior_receipt.get("fingerprint")
     if not reviewed:
         return False, "上一轮回执没记指纹（旧版本留下的），无法确认 worktree 没被动过"
     if worktree_fingerprint(worktree_path) != reviewed:
         return False, "worktree 内容与上一轮不一致（可能被人改过），不认旧结论"
-    return True, (f"上一轮实现/build/test 都过了（step=0 build=0 test=0），"
-                  f"只卡在 review={last.get('review')}／goal={last.get('goal')}；"
-                  f"worktree 指纹未变，跳过实现器省钱")
+    _step_note = ("step=0" if last.get("step") == 0
+                  else f"step={last.get('step')} 但交接单在、闸全绿")
+    return True, (f"上一轮实现/build/test 都过了（{_step_note} build={last.get('build')} "
+                  f"test={last.get('test')}），只卡在 review={last.get('review')}／"
+                  f"goal={last.get('goal')}；worktree 指纹未变，跳过实现器省钱")
 
 
 def standard_fingerprint(task):
-    """整张卡的「标准」指纹：验收 ＋ 路径边界 ＋ 命令 ＋ 席次 ＋ 实现席。
+    """整张卡的「标准」指纹：验收 ＋ 路径边界 ＋ 命令 ＋ 席次 ＋ 实现席 ＋ **引擎版本**。
 
     为什么要第二个指纹：acceptance_fingerprint 只答「判什么算过」。
     2026-11-26 实测另一种事故——`allowed_paths` 写窄了，实现被拦成越界、attempts 用尽；
     人把路径补上再 resume，指纹没变（验收没变）⇒ 预算不换段、仍判「已达上限」，卡死。
     标准变了就该重开一段预算；⛔ 但**不许**顺手丢掉 worktree——路径放宽不是「旧代码作废」。
+
+    2026-11-27 补 `engine`（航次 61127LC 实测）：上面那条只管「卡变了」，
+    漏了「**引擎变了**」。现场——卡因为 `scan_violations` 把引擎自己的 `loop.jsonl`
+    判成越界而 stuck；宿主修了 `scan_violations`，再 `--resume`，**指纹没变**
+    （卡上一个字都没改）⇒ 预算不换段 ⇒ 仍判「已达上限 2/2」⇒ 卡死。
+    修好的判据根本没机会跑。
+
+    判据：**引擎的裁决逻辑变了，等价于标准变了**——同一张卡在新旧引擎下会得出不同结论。
+    所以把引擎自身（`aurora.py` 的 size+mtime）纳入指纹：
+    改了代码 ⇒ 指纹变 ⇒ 预算换段 ⇒ 新判据能跑上。⛔ 不靠人记得升 VERSION。
     """
     payload = {
         "acceptance": task.get("acceptance"),
@@ -3037,36 +6685,97 @@ def standard_fingerprint(task):
         "protected_paths": task.get("protected_paths"),
         "build_command": task.get("build_command"),
         "test_command": task.get("test_command"),
+        "test_groups": task.get("test_groups"),
         "review_commands": task.get("review_commands"),
         "implementer": task.get("implementer"),
         "max_attempts": task.get("max_attempts"),
+        "engine": _engine_stamp(),
     }
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def review_verdict(result):
-    """从评审命令输出里取票面 verdict；取不到就 unknown（不是 pass）。
+def _engine_stamp():
+    """引擎自身的指纹：版本号 + 本脚本的 size/mtime。
 
-    ⛔ legacy_all 以前只看退出码：评审席明写 `"verdict":"abstain"` 也记成 pass——
-    那是把「我看不到、不能判」当成了通过票。现在分开：
-      - fail  ⇒ 不通过
-      - abstain ⇒ **不是通过票**（但不等于 fail，停因归 reviews_vote，等换席／补证据）
-      - pass / unknown ⇒ 记通过（unknown 保留旧行为：纯 `print('review pass')` 的脚本照样能用）
+    ⛔ 不只用 VERSION：改代码不一定记得升版本号，而「忘了升」正好是最常见的形态。
+    ⛔ 不用整份源码 hash：那是每次读盘 400KB，且注释改动也会换段（太吵）。
+    size+mtime 足够区分「这份代码动过没有」，且零成本。
     """
-    out = (result or {}).get("output") or ""
-    for line in reversed(out.splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        verdict = str(obj.get("verdict") or "").strip().lower()
-        if verdict in {"pass", "fail", "abstain"}:
-            return verdict
-    return "unknown"
+    try:
+        st = os.stat(__file__)
+        return f"{VERSION}:{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        return f"{VERSION}:unknown"
+
+
+REVIEW_VERDICTS = {"pass", "fail", "abstain", "split"}
+NON_SUBSTANTIVE_REVIEW_STATES = {
+    "abstain", "split", "unknown", "invalid", "reviewer_unavailable",
+    "waiting_host_signature",
+}
+
+
+def parse_review_verdict(output, reviewer_id=None, legacy_exit=None):
+    """按统一评审契约解析票面，并保留旧调用方的 reason 词表。"""
+    normalized = review_policy.normalize_vote(
+        {"output": output, "exit": legacy_exit, "reviewer_id": reviewer_id},
+        expected_reviewer_id=reviewer_id,
+    )
+    verdict = normalized["verdict"]
+    if verdict == "waiting_host_signature":
+        return verdict, "waiting_host_signature"
+    if verdict == "reviewer_unavailable":
+        return verdict, "reviewer_unavailable"
+    contract = normalized["contract"]
+    if verdict in {"pass", "fail", "abstain", "split"}:
+        return verdict, "json" if normalized.get("parsed_vote") is not None else "legacy_text"
+    aliases = {"invalid_enum": "invalid_verdict_enum"}
+    reason = aliases.get(contract, contract)
+    if legacy_exit not in (None, 0) and reason == "no_verdict":
+        reason = "command_failed_no_verdict"
+    return verdict, reason
+
+
+def review_verdict(result):
+    """取评审票面；无票、坏票、弃权与分歧都不是通过票。"""
+    result = result or {}
+    verdict, _ = parse_review_verdict(result.get("output"), legacy_exit=result.get("exit"))
+    if verdict in {"pass", "fail"}:
+        for line in reversed((result.get("output") or "").splitlines()):
+            if not line.strip().startswith("{"):
+                continue
+            try:
+                response = json.loads(line)
+            except json.JSONDecodeError:
+                break
+            if isinstance(response, dict) and response.get("status") in {
+                    "waiting_host_signature", "invalid_host_signature",
+                    "reviewer_unavailable", "review_invalid"}:
+                return response["status"]
+            break
+    return verdict
+
+
+def review_stop_reason(votes):
+    """只有实质 fail 可以进实现器修复；其余非通过态必须停下补证据／换席。"""
+    if "fail" in votes:
+        return "reviews_vote"
+    for state in ("waiting_host_signature", "reviewer_unavailable", "invalid", "abstain", "split", "unknown"):
+        if state in votes:
+            return state
+    return "reviews_vote"
+
+
+def review_vote_stop_reason(votes):
+    if any(vote.get("valid") and vote.get("verdict") == "fail" for vote in votes):
+        return "reviews_vote"
+    for state in ("waiting_host_signature", "reviewer_unavailable", "invalid",
+                  "abstain", "split", "unknown"):
+        if any(vote.get("status") == state or vote.get("reason") == state
+               or vote.get("verdict") == state for vote in votes):
+            return state
+    return review_stop_reason([vote.get("verdict", "unknown") for vote in votes])
 
 
 def acceptance_fingerprint(task):
@@ -3082,6 +6791,49 @@ def acceptance_fingerprint(task):
     }
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_gaps(task, no_review):
+    """没验的（1.30.6）：只列「卡上自己声明的」与「引擎当场能证的」两类。⛔ 一条都不猜。
+
+    不带成本那条：多数卡不上报用量，每张卡都报一次会把这一栏吵成没人读的噪音；
+    成本读数的边界仍由 meter 与执行规则承担。
+    """
+    gaps = [{"what": str(item).strip(), "source": "card"} for item in (task.get("known_gaps") or [])]
+    # 反向用例（falsifier，2026-11-29）：写卡人声明的「什么情况这张卡应判失败」。
+    # 借 gaps 栏显示（同为卡上自述），标签区分开——它不是「没验」，是「判负条件」。
+    # ⛔ 不参与放行，只让写卡时的假设显性化、事后可对账。
+    for item in (task.get("falsifier") or []):
+        gaps.append({"what": "判负条件：" + str(item).strip(), "source": "falsifier"})
+    if (task.get("goal") or "").strip() and not (task.get("goal_check") or "").strip():
+        gaps.append({"what": "目标未验：卡写了 goal 却没给 goal_check，「目标达成没有」无人核",
+                     "source": "engine"})
+    if no_review:
+        gaps.append({"what": "独立票缺失：approval_policy=none，评审与验收票按声明豁免",
+                     "source": "engine"})
+    return gaps
+
+
+def gaps_section(gaps):
+    """缺口栏的正文行。放行路径与停卡路径共用一份，⛔ 不各写一段（两处各写一份必漂）。"""
+    lines = ["", "## 没验的（gaps）"]
+    if gaps:
+        for item in gaps:
+            if item["source"] == "card":
+                tag = "卡上声明"
+            elif item["source"] == "falsifier":
+                tag = "卡上判负条件"
+            else:
+                tag = "引擎按现有判据认定"
+            lines.append(f"- （{tag}）{item['what']}")
+        lines.append("")
+        lines.append("> 这栏不参与放行：上面该绿的仍要绿。它只说明这趟**验到哪为止**——"
+                     "要更硬的结论，补 goal_check／补评审席／给实现器一个会回报用量的通道。")
+    else:
+        lines.append("- 无（三类证据到齐，且卡上没声明额外缺口）")
+        lines.append("")
+        lines.append("> 「无」是按现有判据算出来的：只证明这套闸门都过了，⛔ 不等于这段代码全对。")
+    return lines
 
 
 def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, review_results,
@@ -3142,15 +6894,13 @@ def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, revi
                 "elapsed_seconds": seat.get("elapsed_seconds"),
                 "source": "live", "counts_toward_ready": False,
             })
-            text = (seat["output"] or "").lower()
-            verdict = "unknown"
-            for word in ("split", "pass", "fail"):
-                if f"verdict: {word}" in text or f"verdict:{word}" in text:
-                    verdict = word
-                    break
+            verdict, parse_reason = parse_review_verdict(seat["output"])
             seats.append({"seat": index, "command": command, "exit": seat["exit"],
-                          "verdict": verdict, "output": seat["output"]})
-            known = [item["verdict"] for item in seats if item["verdict"] != "unknown"]
+                          "verdict": verdict, "parse_reason": parse_reason,
+                          "output": seat["output"]})
+            # split 是实质分歧诊断，必须立即停；abstain/unknown/invalid 等才不算票。
+            known = [item["verdict"] for item in seats
+                     if item["verdict"] in {"pass", "fail", "split"}]
             if "split" in known:
                 stop_reason = "split_found"
                 break
@@ -3164,7 +6914,8 @@ def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, revi
         escalation["panel_budget"] = budget or None
         escalation["panel_elapsed"] = round(time.monotonic() - started, 3)
         escalation["panel_stop"] = stop_reason
-        known = [item["verdict"] for item in seats if item["verdict"] != "unknown"]
+        known = [item["verdict"] for item in seats
+                 if item["verdict"] in {"pass", "fail", "split"}]
         if "split" in known or len(set(known)) > 1:
             escalation["verdict"] = "split"
         elif len(known) >= 2 and len(set(known)) == 1:
@@ -3186,6 +6937,22 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
     _, tasks = load_tasks(repo)
     task = next((item for item in tasks if item["id"] == task_id), None)
     if task is None:
+        task = card_from_disk(repo, task_id)  # 索引缺这张卡 ⇒ 按盘上补，⛔ 不谎报「没这张卡」
+        if task is not None:
+            log(task_dir(repo, task_id), "card resolved from disk (index lacks it)")
+    else:
+        # 2026-11-28 修（§2.421 同族）：索引是**声明入口**，但推进类字段（max_attempts、
+        # worktree、branch）盘上才是真源。旧版只读索引，于是人把 max_attempts 改到 4，
+        # 引擎仍按索引里的 2 判「已达上限」——卡死且看不出原因。
+        _disk = card_from_disk(repo, task_id)
+        if isinstance(_disk, dict):
+            task = dict(task)
+            for _key in ("max_attempts", "worktree", "branch", "worktree_mode",
+                         "worktree_sparse_scope", "vessel", "implement_command",
+                         "fix_command", "sailor_model"):
+                if _disk.get(_key) is not None:
+                    task[_key] = _disk[_key]
+    if task is None:
         # 打错 id 是最常见的新手坑；⛔ 别只说「找不到」，把可选的列出来。
         available = [item["id"] for item in tasks]
         raise AuroraError(
@@ -3193,6 +6960,10 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             fix=(f"卡集里现有这些 id：{', '.join(available)}"
                  if available else "卡集是空的，先 `init --file <你的卡集.json>` 写卡"),
         )
+    if task.get("_card_error"):
+        raise AuroraError(
+            f"航卡 {task_id!r} 定义无效：{task['_card_error']}",
+            fix="只修这张卡的字段；其它卡不受影响。修完后重新 run，⛔ 不必重建整库")
     directory = task_dir(repo, task_id)
     directory.mkdir(parents=True, exist_ok=True)
     directory.joinpath("evidence").mkdir(parents=True, exist_ok=True)
@@ -3202,10 +6973,18 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
     # 用户规则读不到就停（2026-11-25 加，E 批）：卡内副本坏了不等于「按默认跑」。
     rule_warnings = verify_rules_readable(repo, task, directory)
     # 前置预检（甲批）：确定性缺项在花钱前就拒，⛔ 不建 worktree、⛔ 不跑实现器。
-    blocking, warnings = preflight_refusals(task)
+    blocking, warnings = preflight_refusals(task_with_default_roles(task, repo), repo=repo)
     warnings.extend(rule_warnings)
     for item in warnings:
         log(directory, f"preflight warn {item['code']}: {item['detail']}")
+
+    # 静默看门狗先说清判据（2026-11-27 晚加）：不然「10 分钟没动静就被掐」是暗规则。
+    _kill = _silence_kill(task.get("implement_command"))
+    if _kill > 0:
+        log(directory, "静默看门狗：实现器按通道类型给窗口（perch 缓冲 JSON 默认不按静默判死，"
+                       "只受阶段总超时约束；其它 %s）；当前 %s（心跳每 %ss，"
+                       "AURORA_PERCH_SILENCE_KILL／AURORA_SILENCE_KILL 可调）"
+            % (_human_dur(SILENCE_KILL), _human_dur(_kill), _silence_tick()))
     # 来源与投递欠账（E 批）：只报，⛔ 不自动重试、⛔ 不改游标、⛔ 不进裁决。
     for name, entry in sorted(resolve_sources(task, directory).items()):
         if entry.get("last_fail"):
@@ -3235,13 +7014,134 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
     # 为了跑绿，operator 自己编了 `python3 -c "print(pass)"` 当评审席——恒 0 的船长，
     # 整道闸变装饰（references/首航问话.md 第 28 行明令禁止）。
     # 这里在花钱前拦：没选角、或角色命令已不可用，就不许发船。
-    crew_state = crew.load(repo)
+    # 卡级 crew 段盖在全局之上（1.30.9）：一次航次一套船员，⛔ 不污染全局默认。
+    crew_state, crew_overridden, crew_is_card = crew.merge_card_crew(crew.load(repo), task)
+    # 角色字段默认留空：运行时在内存中继承全局，⛔ 不把默认值写回卡面。
+    task = task_with_default_roles(task, repo)
+    if crew_overridden:
+        log(directory, "船员：卡上覆盖了 " + "、".join(crew_overridden) + "（全局那份不动）")
     # 探活结果带缓存：配置没变且十几分钟内探过就复用，不必每次发船都真跑四个模型
     # （2026-11-25 实测换船员后每次 run 开头花 76 秒探活，屏幕全是心跳）。
-    crew_probe, probe_cached = crew.probe_cached(crew_state, repo=repo)
+    #
+    # 2026-11-28（61128SA）：探活集合按**本轮实际执行者**裁剪。
+    # implementer=host 已有交接单时，水手不会执行；旧实现可复用时同理。
+    # 旧版仍深探 sailor＋fallback，白等数分钟还耗额度，甚至让宿主交接被水手故障挡住。
+    # ⛔ 不是关掉评审闸：实际会跑的评审席仍走原探活与 fallback。
+    _skip_sailor_probe = False
+    _skip_sailor_reason = None
+    _host_handoff_error = None
+    if task.get("implementer") == "host":
+        _marker = directory / "evidence" / "implement.done.json"
+        if _marker.is_file():
+            _prior_receipt_path = directory / "evidence" / "receipt.json"
+            try:
+                _prior_receipt = read_json(_prior_receipt_path) if _prior_receipt_path.exists() else None
+            except (OSError, ValueError):
+                _prior_receipt = None
+            _handoff, _handoff_error, _fingerprint_verified = validate_host_handoff(
+                _marker, task.get("worktree"), _prior_receipt)
+            if _handoff_error:
+                _host_handoff_error = _handoff_error
+                log(directory, "STOP host 交接单校验失败：" + _handoff_error,
+                    event="host_handoff_invalid", blocked_reason="host_handoff_invalid")
+            else:
+                _skip_sailor_probe = True
+                _skip_sailor_reason = ("implementer=host 且交接单已通过 schema"
+                                       + ("／工作树指纹校验" if _fingerprint_verified
+                                          else "；旧交接未声明指纹，后续 build/test 会重新钉指纹"))
+    if not _skip_sailor_probe and resume and not rework:
+        _old_worktree = directory / "task.json"
+        try:
+            _old_record = read_json(_old_worktree) if _old_worktree.exists() else {}
+        except (OSError, ValueError):
+            _old_record = {}
+        _prior_receipt = load_resume_receipt(directory, task, _old_record.get("worktree"))
+        _can_skip, _why = can_skip_implement(
+            _prior_receipt, Path(_old_record.get("worktree") or ""),
+            host_mode=task.get("implementer") == "host")
+        if _can_skip:
+            _skip_sailor_probe = True
+            _skip_sailor_reason = "本轮将复用旧实现并跳过水手：" + _why
+    if _skip_sailor_probe:
+        # 只复用**现成缓存**，没有就明确记未探；⛔ 调 probe_cached 把水手又跑一遍。
+        # 水手本轮不执行，其旧失败也不能参与本轮 fallback／needs_reassign；
+        # 否则「不探活」只省了等待，却仍被历史红卡住（61128SA 自检抓到）。
+        _cache = (crew_state or {}).get("probe_cache") or {}
+        _cached_roles = dict(_cache.get("roles") or {})
+        _cached_roles.pop("sailor", None)
+        _cached_roles["sailor"] = {
+            "ok": None, "skipped": True, "reason": _skip_sailor_reason,
+        }
+        crew_probe = {"ok": False, "roles": _cached_roles, "deep": False,
+                      "skipped_roles": ["sailor"], "sailor_skipped": True}
+        probe_cached = False
+        log(directory, "按本轮执行者探活：跳过 sailor —— " + _skip_sailor_reason,
+            event="probe_scope", skipped=["sailor"], reason=_skip_sailor_reason)
+    else:
+        crew_probe, probe_cached = crew.probe_cached(crew_state, repo=repo)
     if probe_cached:
         log(directory, "船员探活复用缓存（%ds 内、配置未变），跳过真跑" % crew_probe.get("cache_age_s", 0))
+    # 2026-11-28 加（用户令「全批」）：探活失败先试 fallback 链，⛔ 不直接停卡。
+    # 今天实测三条通道坏两条（豆包 no_doubao_tab、relay OAuth 过期），而 crew.json
+    # 每个角色只有一个 command ⇒ 一个通道坏 = 一张卡死。两张卡都这么死的，
+    # 活其实早干完了。这里按 fallback 链换下一个，换成了就落日志（换席是事实）。
+    # ⛔ 卡级豁免/自带评审要提前算好：no_channel 阻断只在「真空」情形才拦，
+    # 不该用一个新闸废掉 approval_policy=none 这个既有开关（2026-11-25 事故同形——
+    # 自检 D1/commit 臂的卡就是 approval_policy=none，被 no_channel 误杀后到不了 ready）。
+    card_has_reviews = bool(task.get("review_commands"))
+    card_waived = task.get("approval_policy") == "none"
+    _before_fail = [r for r, v in (crew_probe.get("roles") or {}).items()
+                    if v.get("ok") is False and not v.get("skipped")]
+    for _role in _before_fail:
+        _new = crew.resolve_fallback(crew_state, _role, crew_probe)
+        if _new is not crew_state and (_new.get(_role) or {}).get("_fallback_used"):
+            crew_state = _new
+            _used = _new[_role]
+            log(directory, "船员 fallback：%s 首选不可用（%s）⇒ 换第 %d 个备用通道"
+                % (_role, _used.get("_fallback_reason") or "?", _used["_fallback_used"]))
+            # 换席后重探这一席，让下游看到真实状态
+            try:
+                _reprobe = crew.probe_role(dict(_used, role=_role))
+            except Exception as exc:  # noqa: BLE001
+                _reprobe = {"ok": False, "reason": f"重探炸了：{type(exc).__name__}"}
+            crew_probe.setdefault("roles", {})[_role] = _reprobe
+        elif (_new.get(_role) or {}).get("_no_channel"):
+            crew_state = _new
+            log(directory, "船员 fallback：%s 首选与全部备用都不可用 ⇒ no_channel"
+                % _role)
+    # 软限制收口（2026-11-29 教师令）：fallback 换席可能造成船长=大副同模型——
+    # 触发方只会是大副（无通过权），让它沿链再退一位避开同源；链尽仍同源就
+    # 留痕不拦（软限制不升级成闸）。
+    _pre_mate = crew_state.get("mate") or {}
+    crew_state = crew.dedupe_same_model_after_fallback(crew_state)
+    _post_mate = crew_state.get("mate") or {}
+    if _post_mate.get("_diversity_advance"):
+        log(directory, "评审多样性：大副 fallback 与船长同模型 ⇒ 沿链再退一位"
+            "（跳过 %d 个候选）" % len(_post_mate.get("_diversity_skipped") or []))
+        try:
+            _reprobe = crew.probe_role(dict(_post_mate, role="mate"))
+        except Exception as exc:  # noqa: BLE001
+            _reprobe = {"ok": False, "reason": f"重探炸了：{type(exc).__name__}"}
+        crew_probe.setdefault("roles", {})["mate"] = _reprobe
+    elif _post_mate.get("_diversity_stuck_same_model"):
+        log(directory, "评审多样性：大副与船长同模型且 fallback 链尽——保留同源"
+            "（软限制不拦，分歧信号会稀释）")
+    if not card_has_reviews and not card_waived and any(
+            (crew_state.get(r) or {}).get("_no_channel") for r in _before_fail):
+        blocking.append({
+            "code": "no_channel",
+            "detail": "实现/评审席的首选与全部 fallback 通道都探活失败（"
+                      + "；".join(r for r in _before_fail
+                                 if (crew_state.get(r) or {}).get("_no_channel")) + "）",
+            "fix": "① 修首选通道（豆包开 js_toggle／MiniMax 打开 App 刷新 token）；"
+                   "② 或给该席补 fallback 链（crew.json 里 `fallback: [{command, model}, …]`）；"
+                   "③ 或临时 `aurora crew assign --sailor \"<可用命令>\"`",
+        })
     need_reassign, crew_reasons = crew.needs_reassign(crew_state, crew_probe)
+    if _skip_sailor_probe:
+        # skipped 是「本轮没有这位执行者」，不是失败；从阻断原因里剔除，但日志已留账。
+        crew_reasons = [r for r in crew_reasons if not r.startswith("sailor 不可用")]
+        need_reassign = bool(crew_reasons)
     if need_reassign:
         # 三种情形要分开，⛔ 不能一刀切：
         #  (a) 卡上自带评审（review_commands 非空）⇒ 尊重卡，不拦。
@@ -3249,8 +7149,6 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         #      船员闸不该否决它——否则等于用一个新闸废掉一个既有开关。
         #      但必须大声警告：这正是 2026-11-25 那次事故的形态（没船长 + 编假评审）。
         #  (c) 卡上既没评审也没豁免 ⇒ 真空，拦。
-        card_has_reviews = bool(task.get("review_commands"))
-        card_waived = task.get("approval_policy") == "none"
         if card_has_reviews:
             log(directory, "crew gate: 卡上自带评审，船员未配置不阻断")
         elif card_waived:
@@ -3305,640 +7203,1506 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         print(f"run_locked: {task_id} 已被另一个 run 持有", file=sys.stderr)
         return EXIT_LOCKED
 
-    cost_so_far = None if cost is None else float(cost)
-    # 预算账本（D2）：这张卡的「已用尝试次数／累计花费」记在磁盘上，⛔ 不随进程结束消失。
-    # ⛔ 与 `evidence/ledger.jsonl` 分开：那份记每条命令的事实，这份记预算。
-    ledger = read_ledger(directory)
-    ledger["task_id"] = task_id
-    if cost_so_far is not None:
-        # --cost 是「这次运行之前已经花掉的绝对数」⇒ 取历史最大值，⛔ 不累加（免得续跑重复计）。
-        ledger["cost_declared"] = max(float(ledger.get("cost_declared") or 0.0), cost_so_far)
-    max_attempts = int(task.get("max_attempts", 1))
-    cost_ceiling = float(task["cost_ceiling"])
-    if cost_so_far is not None and cost_so_far > cost_ceiling:
-        receipt = {
-            "task_id": task_id,
-            "state": "stuck",
-            "reason": "cost_ceiling",
-            "blocked_reason": "cost_ceiling",
-            "cost": cost_so_far,
-            "cost_source": "caller",
-            "cost_ceiling": cost_ceiling,
-            "updated_at": utc_now(),
-        }
-        write_receipt(directory / "evidence" / "receipt.json", receipt)
-        ledger["skipped_reason"] = "cost_ceiling"
-        write_ledger(directory, ledger)
-        save_task(repo, task, "stuck", evidence=receipt)
-        log(directory, "STOP cost_ceiling exceeded")
-        return REASON_EXIT["cost_ceiling"]
+    # 2026-11-29 修自锁：--resume 的孤儿态归一化必须先于航道占位。
+    # 旧顺序是「先占位，后把 testing→stuck」；占位看见这张卡自己的 testing 状态，
+    # 就判「已有在航状态，⛔ 不重复占位」，永远走不到后面的 resume 分支。
+    # 这里只改**本次续跑使用的状态视图**，不写盘；真正的状态迁移仍在原分支里留痕。
+    _resume_state_view = dict(task)
+    if resume or rework:
+        _prior_for_lane = read_json(directory / "task.json") if (directory / "task.json").exists() else {}
+        _prior_state_for_lane = _prior_for_lane.get("state", task.get("state", "pending"))
+        # task 可能来自索引（state 还是 ready_to_commit），视图必须以盘上推进态为底。
+        _resume_state_view["state"] = _prior_state_for_lane
+        if _prior_state_for_lane in {"fixing", "implementing", "reviewing", "testing", "building"}:
+            _resume_state_view["state"] = "stuck"
+        elif _prior_state_for_lane == "ready_to_commit" and rework:
+            _resume_state_view["state"] = "stuck"
 
-    worktree_record = directory / "task.json"
-    old_record = read_json(worktree_record) if worktree_record.exists() else {}
-
-    def apply_budget(reason):
-        """换段（有人明确换标准／明确重来）＋查尝试预算（D2）。
-
-        返回 True＝可以继续跑；False＝预算用尽（回执与账本已写好，调用方直接返回即可）。
-        ⛔ 裸 resume 不换段：它不是重置按钮。以前每次 resume 都把 attempts 归零，
-        等于 max_attempts 只管第一次那一轮，续跑可以无限重来。
-        """
-        nonlocal ledger
-        if reason:
-            ledger = start_episode(ledger, reason, standard_fp=standard_fingerprint(task))
-            write_ledger(directory, ledger)
-            log(directory, f"attempt budget 新起一段（{reason}）：本段尝试次数从头算，⛔ 历史一条都没删",
-                event="episode", episode=ledger["episode"], reason=reason)
-        used = len(episode_attempts(ledger, ledger["episode"]))
-        if used < max_attempts:
-            return True
-        receipt = {
-            "task_id": task_id,
-            "state": "stuck",
-            "reason": "attempts_exhausted",
-            "blocked_reason": "max_attempts",
-            "attempts_used": used,
-            "attempts_total": len(ledger.get("attempts") or []),
-            "max_attempts": max_attempts,
-            "episode": ledger["episode"],
-            "acceptance_fingerprint": acceptance_fingerprint(task),
-            "standard_fingerprint": standard_fingerprint(task),
-            "cost": cost_so_far,
-            "cost_source": "caller" if cost_so_far is not None else "unknown",
-            "updated_at": utc_now(),
-        }
-        write_receipt(directory / "evidence" / "receipt.json", receipt)
-        ledger["skipped_reason"] = "max_attempts"
-        write_ledger(directory, ledger)
-        save_task(repo, task, "stuck", evidence=receipt,
-                  worktree=old_record.get("worktree"), branch=old_record.get("branch"))
-        (directory / "evidence" / "result.md").write_text(
-            "# 未运行（尝试次数已达上限）\n\n"
-            f"- 本段已用 {used}/{max_attempts} 次尝试；⛔ 续跑不是重置按钮。\n"
-            "- 要重来：`run --task <id> --resume --rework`（显式丢弃旧 worktree 重来），或换一张新卡。\n",
-            encoding="utf-8",
-        )
-        log(directory, f"STOP attempts 已达上限（{used}/{max_attempts}），不再启动新一轮",
-            event="stop", reason="max_attempts", attempts_used=used, max_attempts=max_attempts)
-        return False
-    # 状态门（2026-11-23 加）：只有 pending 能进 run。其余态（含 stuck／committed）一律拒，
-    # 要重跑须人工 `init` 重置（⛔ 别靠改 task.json 的 state 口令绕过）。
-    prior_state = old_record.get("state", "pending")
-    reply_info = None
-    # 换段的来由（D2）：人明确换标准／明确重来 ⇒ 上一段的尝试作废，本段预算从头算。
-    # ⛔ 裸 resume **不**换段——它不是重置按钮（这正是本条要修的绕过）。
-    episode_reason = None
-    # ⛔ 孤儿态（2026-11-25 实测）：进程被外部 kill（Ctrl-C、pkill、机器休眠）时，
-    # 卡会停在 `fixing`／`implementing`／`reviewing` 这类「正在跑」的中间态——
-    # 而 `--resume` 只认 `stuck`，于是这张卡**永久卡死**：run 说「只有 pending 可进」，
-    # resume 说「不是 stuck」。人只能去改 task.json，那正是本件明令禁止的绕过。
-    # 现在：`--resume` 也接受中间态，并明说这是「被中断的卡」而不是「停住的卡」。
-    ORPHAN_STATES = {"fixing", "implementing", "reviewing", "testing", "building"}
-    # `ready_to_commit` 不是孤儿态（船跑完了在等签字），但 `--rework` 的语义就是
-    # 「丢掉旧 worktree 重来」——人明确要求重来，⛔ 不该被「你还没签字」拦住。
-    # 裸 `--resume` 仍然拒（那会让人以为续跑能改已验收的货）。
-    if prior_state == "ready_to_commit" and rework:
-        log(directory, "rework over ready_to_commit：旧货作废，按你的要求重跑一遍")
-        old_record["state"] = "stuck"
-        prior_state = "stuck"
-    if prior_state in ORPHAN_STATES and (resume or rework):
-        log(directory, f"resume from interrupted（上一轮在 {prior_state} 被中断，不是 stuck）："
-                       f"沿用 worktree，尝试次数不归零")
-        resume = True
-        # 落回 stuck，让下面的 stuck 分支照常走（复用同一套 worktree／预算逻辑）
-        old_record["state"] = "stuck"
-        prior_state = "stuck"
-    if prior_state == "stuck" and (resume or rework):
-        # --rework 单独给也当 resume 处理：它本来就是「丢掉旧 worktree 重来」，
-        # ⛔ 不该因为少写一个 --resume 就什么都不做。
-        resume = True
-        # resume（2026-11-23 加）：复用原 worktree 与改动，⛔ 不重新 checkout、⛔ 不清空已实现的代码。
-        # 这是「重跑」的唯一正确入口——`init` 是换卡集，用它来重跑会丢 worktree 字段（实测会报
-        # worktree already exists）。
-        log(directory, "resume from stuck（尝试次数不归零：沿用持久账本，worktree 保留）")
-        # 验收标准对账（2026-11-23 晚，补已知缺口 #4）：以前无条件复用旧 worktree，
-        # 人改了 acceptance／goal 再 resume，等于拿旧代码去验新标准——验过了也是假的。
-        # 现在比指纹：标准变了就不许裸续跑，要么 --rework 明确重来，要么把标准改回去。
-        # 指纹从 evidence/receipt.json 读：task.json 的 evidence 只是摘要，不带这个字段。
-        previous_acceptance = None
-        prior_receipt = directory / "evidence" / "receipt.json"
-        if prior_receipt.exists():
+    # 航道原子占位（2026-11-28）：同一把锁内看容量与既有占位，⛔ 两个发船器同时超卖。
+    # 显式 --force-all 由并行器传 AURORA_FORCE_ALL=1；这是用户明确选择的例外，必须留警告。
+    import aurora_capacity as _lane_capacity
+    _lane_record = None
+    # 轻巡狩（2026-11-29 教师令，dx）：开船前点一遍系统内存占用点并提醒。
+    # ⛔ 只提醒不拦船——拦船是 reserve_lane 的活（内存不足它会自己拒）；
+    #    这里管的是「swap 已经在爆、开船前值得先看看大户」这类体检信息。
+    try:
+        _hogs = _lane_capacity.memory_hogs(repo)
+        _advice = _lane_capacity.memory_pressure_advice(_hogs)
+        if _advice:
+            log(directory, _advice, event="memory_pressure_notice")
+            print(_advice, file=sys.stderr)
+    except Exception:
+        pass  # 体检失败 ⛔ 不挡发船
+    if _skip_sailor_probe:
+        log(directory, "收尾直通：复用已交付实现，本轮不跑实现器 ⇒ 不占排队航道；"
+                       "build／test／review／goal 与签字闸照常执行",
+            event="lane_skipped", reason=_skip_sailor_reason)
+    elif os.environ.get("AURORA_FORCE_ALL") != "1":
+        _lane_deadline = time.monotonic() + 20.0
+        while True:
             try:
-                previous_acceptance = read_json(prior_receipt).get("acceptance_fingerprint")
-            except (json.JSONDecodeError, ValueError, OSError):
-                previous_acceptance = None
-        if not previous_acceptance:
-            previous_acceptance = (old_record.get("evidence") or {}).get("acceptance_fingerprint")
-        current_acceptance = acceptance_fingerprint(task)
-        acceptance_changed = bool(previous_acceptance and previous_acceptance != current_acceptance)
-        # 自判断（2026-11-24 改，DX 批）：以前标准变了就拒跑，要人再补一个 --rework。
-        # 但「标准改了」这件事机器自己看得见，⛔ 没理由让人记住两个开关的组合。
-        # 现在 --resume 自己判断：标准变了就按新标准重来，并在日志里说清楚为什么。
-        # `--rework` 保留为「强制重来」——标准没变但人就是想丢掉旧 worktree 时用。
-        # 比的是「上一段是拿哪份标准跑的」，⛔ 不比回执：预算用尽那条回执会被重写成**当前**标准，
-        # 用它当正本会把「标准变了」这条证据自己抹掉（2026-11-26 实测）。
-        current_standard = standard_fingerprint(task)
-        previous_standard = None
-        for ep in reversed(ledger.get("episodes") or []):
-            if ep.get("standard_fp"):
-                previous_standard = ep["standard_fp"]
+                _lane_record = _lane_capacity.reserve_lane(repo, _resume_state_view)
+                log(directory, "航道占位：{} 条 · 内存估算 {} MB · 磁盘估算 {} MB{}".format(
+                    _lane_record["lanes"], _lane_record["memory_mb"], _lane_record["disk_mb"],
+                    " · 独航" if _lane_record["exclusive"] else ""), event="lane_reserved")
                 break
-        if not previous_standard and prior_receipt.exists():
+            except _lane_capacity.LaneUnavailable as exc:
+                # 并行器已按容量排好批，短窗口的状态竞争在这里等待；手动 run 同样等 20s。
+                # ⛔ 不把「另一张卡正在收尾」立刻写成永久搁浅。
+                if time.monotonic() >= _lane_deadline:
+                    prior_path = directory / "evidence" / "receipt.json"
+                    try:
+                        prior_receipt = read_json(prior_path) if prior_path.exists() else None
+                    except (json.JSONDecodeError, ValueError, OSError):
+                        prior_receipt = None
+                    receipt = lane_unavailable_receipt(
+                        task_id, prior_receipt, exc.detail, exc.reasons)
+                    write_receipt(prior_path, receipt)
+                    save_task(repo, task, "stuck", evidence=receipt)
+                    log(directory, "STOP lane_unavailable: " + exc.detail)
+                    filelock.release(lock_handle)
+                    if as_json:
+                        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+                    return EXIT_PREFLIGHT
+                time.sleep(0.1)
+    else:
+        log(directory, "⚠️ AURORA_FORCE_ALL=1：用户显式强制全发，本次不做航道容量占位")
+
+    try:
+        cost_so_far = None if cost is None else float(cost)
+        # 预算账本（D2）：这张卡的「已用尝试次数／累计花费」记在磁盘上，⛔ 不随进程结束消失。
+        # ⛔ 与 `evidence/ledger.jsonl` 分开：那份记每条命令的事实，这份记预算。
+        ledger = read_ledger(directory)
+        ledger["task_id"] = task_id
+        if _host_handoff_error:
+            prior_path = directory / "evidence" / "receipt.json"
             try:
-                previous_standard = read_json(prior_receipt).get("standard_fingerprint")
+                receipt = dict(read_json(prior_path) or {})
             except (json.JSONDecodeError, ValueError, OSError):
-                previous_standard = None
-        standard_changed = bool(previous_standard and previous_standard != current_standard)
-        if acceptance_changed:
-            log(directory, "acceptance changed：旧 worktree 是按旧标准写的，自动按新标准重来")
-            episode_reason = "acceptance_changed"
-        elif standard_changed:
-            # 路径／命令／席次／max_attempts 变了（验收没变）：预算换段，⛔ worktree 原位保留
-            log(directory, "standard changed（路径/命令/席次）：尝试预算新起一段，worktree 保留不丢")
-            episode_reason = "standard_changed"
-        elif rework:
-            log(directory, "rework：按你的要求丢弃旧 worktree 重来（验收标准未变）")
-            episode_reason = "rework"
-        # 预算闸（D2）放在 destructive 之前：没预算就别动旧 worktree。
-        if not apply_budget(episode_reason):
-            return EXIT_ATTEMPTS
-        if acceptance_changed or rework:
-            old_worktree = old_record.get("worktree")
-            old_branch = old_record.get("branch")
-            if old_worktree:
-                backup_dirty_worktree(Path(old_worktree), directory)
-            if old_worktree:
-                lock = repo_lock(repo)
-                try:
-                    run_git(repo, "worktree", "remove", "--force", str(old_worktree))
-                finally:
-                    release_lock(lock)
-            if old_branch:
-                lock = repo_lock(repo)
-                try:
-                    run_git(repo, "branch", "-D", old_branch)
-                finally:
-                    release_lock(lock)
-            old_record = {}
-        # 人的答复（乙批）：有就注入所有后续阶段（$AURORA_REPLY），没有就明说在裸续跑——
-        # ⛔ 不因为缺答复就拒跑（人可能已在别处解决了问题），但回执要记下这次是等了谁／没等到。
-        # 按阶段续跑（2026-11-24 加）：上一轮实现/build/test 都过了、只卡在评审或目标时，
-        # 续跑不该再烧一遍实现器。判断放在这里，结论带进下面的循环。
-        # ⛔ 只在「标准没变、worktree 没被 --rework 丢掉」时才算——重来了就没有旧结论可认。
-        if not (acceptance_changed or rework):
-            prior_receipt_for_skip = None
+                receipt = {}
+            previous_reason = receipt.get("reason")
+            if previous_reason and previous_reason != "host_handoff_invalid":
+                receipt["previous_reason"] = previous_reason
+            receipt.update({
+                "task_id": task_id,
+                "state": "stuck",
+                "reason": "host_handoff_invalid",
+                "blocked_reason": "host_handoff_invalid",
+                "detail": _host_handoff_error,
+                "worktree": task.get("worktree"),
+                "branch": task.get("branch"),
+                "updated_at": utc_now(),
+            })
+            write_receipt(prior_path, receipt, "host_handoff_invalid")
+            ledger["skipped_reason"] = "host_handoff_invalid"
+            write_ledger(directory, ledger)
+            save_task(repo, task, "stuck", evidence=receipt,
+                      worktree=task.get("worktree"), branch=task.get("branch"))
+            (directory / "evidence" / "result.md").write_text(
+                "# 宿主交接单无效\n\n- " + _host_handoff_error
+                + "\n- 修正 `evidence/implement.done.json` 后再 `run --resume`。\n",
+                encoding="utf-8")
+            if as_json:
+                print(json.dumps(receipt, ensure_ascii=False, indent=2))
+            return 3
+        if cost_so_far is not None:
+            # --cost 是「这次运行之前已经花掉的绝对数」⇒ 取历史最大值，⛔ 不累加（免得续跑重复计）。
+            ledger["cost_declared"] = max(float(ledger.get("cost_declared") or 0.0), cost_so_far)
+        max_attempts = int(task.get("max_attempts", 1))
+        cost_ceiling = float(task["cost_ceiling"])
+        if cost_so_far is not None and cost_so_far > cost_ceiling:
+            receipt = {
+                "task_id": task_id,
+                "state": "stuck",
+                "reason": "cost_ceiling",
+                "blocked_reason": "cost_ceiling",
+                "cost": cost_so_far,
+                "cost_source": "caller",
+                "cost_ceiling": cost_ceiling,
+                "updated_at": utc_now(),
+            }
+            write_receipt(directory / "evidence" / "receipt.json", receipt)
+            ledger["skipped_reason"] = "cost_ceiling"
+            write_ledger(directory, ledger)
+            save_task(repo, task, "stuck", evidence=receipt)
+            log(directory, "STOP cost_ceiling exceeded")
+            return REASON_EXIT["cost_ceiling"]
+
+        worktree_record = directory / "task.json"
+        old_record = read_json(worktree_record) if worktree_record.exists() else {}
+
+        def apply_budget(reason, gate_only=False):
+            """换段（有人明确换标准／明确重来）＋查尝试预算（D2）。
+
+            返回 True＝可以继续跑；False＝预算用尽（回执与账本已写好，调用方直接返回即可）。
+            ⛔ 裸 resume 不换段：它不是重置按钮。以前每次 resume 都把 attempts 归零，
+            等于 max_attempts 只管第一次那一轮，续跑可以无限重来。
+            gate_only 只放行复用已验实现、仅补评审闸门的续跑；循环仍受原上限约束，
+            不会因此启动新的实现或修复。
+            """
+            nonlocal ledger
+            if reason:
+                ledger = start_episode(ledger, reason, standard_fp=standard_fingerprint(task))
+                write_ledger(directory, ledger)
+                log(directory, f"attempt budget 新起一段（{reason}）：本段尝试次数从头算，⛔ 历史一条都没删",
+                    event="episode", episode=ledger["episode"], reason=reason)
+            used = len(episode_attempts(ledger, ledger["episode"]))
+            if used < max_attempts or gate_only:
+                if gate_only and used >= max_attempts:
+                    log(directory, "budget gate-only：复用已验实现补跑评审闸门，不新增实现/修复预算",
+                        event="budget_gate_only", attempts_used=used, max_attempts=max_attempts)
+                return True
+            receipt = {
+                "task_id": task_id,
+                "state": "stuck",
+                "reason": "attempts_exhausted",
+                "blocked_reason": "max_attempts",
+                "attempts_used": used,
+                "attempts_total": len(ledger.get("attempts") or []),
+                "max_attempts": max_attempts,
+                "episode": ledger["episode"],
+                "acceptance_fingerprint": acceptance_fingerprint(task),
+                "standard_fingerprint": standard_fingerprint(task),
+                "cost": cost_so_far,
+                "cost_source": "caller" if cost_so_far is not None else "unknown",
+                "updated_at": utc_now(),
+            }
+            write_receipt(directory / "evidence" / "receipt.json", receipt)
+            ledger["skipped_reason"] = "max_attempts"
+            write_ledger(directory, ledger)
+            save_task(repo, task, "stuck", evidence=receipt,
+                      worktree=old_record.get("worktree"), branch=old_record.get("branch"))
+            (directory / "evidence" / "result.md").write_text(
+                "# 未运行（尝试次数已达上限）\n\n"
+                f"- 本段已用 {used}/{max_attempts} 次尝试；⛔ 续跑不是重置按钮。\n"
+                "- 要重来：`run --task <id> --resume --rework`（显式丢弃旧 worktree 重来），或换一张新卡。\n",
+                encoding="utf-8",
+            )
+            log(directory, f"STOP attempts 已达上限（{used}/{max_attempts}），不再启动新一轮",
+                event="stop", reason="max_attempts", attempts_used=used, max_attempts=max_attempts)
+            return False
+        # 状态门（2026-11-23 加）：只有 pending 能进 run。其余态（含 stuck／committed）一律拒，
+        # 要重跑须人工 `init` 重置（⛔ 别靠改 task.json 的 state 口令绕过）。
+        prior_state = old_record.get("state", "pending")
+        reply_info = None
+        # 换段的来由（D2）：人明确换标准／明确重来 ⇒ 上一段的尝试作废，本段预算从头算。
+        # ⛔ 裸 resume **不**换段——它不是重置按钮（这正是本条要修的绕过）。
+        episode_reason = None
+        waiting_identity = False
+        resume_plan_identity = None
+        resumed_identity = None
+        # ⛔ 孤儿态（2026-11-25 实测）：进程被外部 kill（Ctrl-C、pkill、机器休眠）时，
+        # 卡会停在 `fixing`／`implementing`／`reviewing` 这类「正在跑」的中间态——
+        # 而 `--resume` 只认 `stuck`，于是这张卡**永久卡死**：run 说「只有 pending 可进」，
+        # resume 说「不是 stuck」。人只能去改 task.json，那正是本件明令禁止的绕过。
+        # 现在：`--resume` 也接受中间态，并明说这是「被中断的卡」而不是「停住的卡」。
+        ORPHAN_STATES = {"fixing", "implementing", "reviewing", "testing", "building"}
+        # `ready_to_commit` 不是孤儿态（船跑完了在等签字），但 `--rework` 的语义就是
+        # 「丢掉旧 worktree 重来」——人明确要求重来，⛔ 不该被「你还没签字」拦住。
+        # 裸 `--resume` 仍然拒（那会让人以为续跑能改已验收的货）。
+        if prior_state == "ready_to_commit" and rework:
+            log(directory, "rework over ready_to_commit：旧货作废，按你的要求重跑一遍")
+            old_record["state"] = "stuck"
+            prior_state = "stuck"
+        if prior_state in ORPHAN_STATES and (resume or rework):
+            log(directory, f"resume from interrupted（上一轮在 {prior_state} 被中断，不是 stuck）："
+                           f"沿用 worktree，尝试次数不归零")
+            resume = True
+            # 落回 stuck，让下面的 stuck 分支照常走（复用同一套 worktree／预算逻辑）
+            old_record["state"] = "stuck"
+            prior_state = "stuck"
+        if prior_state == "stuck" and (resume or rework):
+            # --rework 单独给也当 resume 处理：它本来就是「丢掉旧 worktree 重来」，
+            # ⛔ 不该因为少写一个 --resume 就什么都不做。
+            resume = True
+            # resume（2026-11-23 加）：复用原 worktree 与改动，⛔ 不重新 checkout、⛔ 不清空已实现的代码。
+            # 这是「重跑」的唯一正确入口——`init` 是换卡集，用它来重跑会丢 worktree 字段（实测会报
+            # worktree already exists）。
+            log(directory, "resume from stuck（尝试次数不归零：沿用持久账本，worktree 保留）")
+            # 验收标准对账（2026-11-23 晚，补已知缺口 #4）：以前无条件复用旧 worktree，
+            # 人改了 acceptance／goal 再 resume，等于拿旧代码去验新标准——验过了也是假的。
+            # 现在比指纹：标准变了就不许裸续跑，要么 --rework 明确重来，要么把标准改回去。
+            # 指纹从 evidence/receipt.json 读：task.json 的 evidence 只是摘要，不带这个字段。
+            previous_acceptance = None
+            prior_receipt = directory / "evidence" / "receipt.json"
             if prior_receipt.exists():
                 try:
-                    prior_receipt_for_skip = read_json(prior_receipt)
+                    previous_acceptance = read_json(prior_receipt).get("acceptance_fingerprint")
                 except (json.JSONDecodeError, ValueError, OSError):
-                    prior_receipt_for_skip = None
-            skip_implement, skip_reason = can_skip_implement(
-                prior_receipt_for_skip, Path(old_record.get("worktree") or "")
-            )
-            log(directory, ("skip implement：可以跳过实现器 —— " if skip_implement
-                            else "no skip：老实重跑实现器 —— ") + skip_reason,
-                event="resume_decision", skip_implement=skip_implement, reason=skip_reason)
-        reply_info = read_reply(directory)
-        if reply_info:
-            os.environ["AURORA_REPLY"] = str(reply_info["text"])
-            log(directory, f"reply from {reply_info.get('from')} at {reply_info.get('at')}（已注入 $AURORA_REPLY）")
-        else:
-            log(directory, "resume without reply（没有 reply.json：这次是裸续跑）")
-    elif prior_state != "pending":
-        print(f"state_gate: {task_id} 当前 {prior_state}，只有 pending 可进 run", file=sys.stderr)
-        if prior_state == "stuck":
-            print(f"  fix：这张卡停住了，要续跑用 `run --task {task_id} --resume`"
-                  f"（标准改过它会自己重来；想强制丢掉旧 worktree 再加 --rework）", file=sys.stderr)
-        elif prior_state == "ready_to_commit":
-            print(f"  fix：这张卡已经跑完在等你签字，用 `commit --task {task_id} --yes`", file=sys.stderr)
-        elif prior_state == "committed":
-            print(f"  fix：已经提交过了；要重跑就换一张新卡（⛔ 别改 task.json 的 state）", file=sys.stderr)
-        elif prior_state in {"fixing", "implementing", "reviewing", "testing", "building"}:
-            print(f"  fix：这张卡上一轮在 {prior_state} 被中断（进程被杀），"
-                  f"用 `run --task {task_id} --resume` 接着跑", file=sys.stderr)
-        else:
-            print(f"  fix：`init --file <卡集.json>` 换卡集会重置成 pending（⛔ 会丢 worktree 字段）", file=sys.stderr)
-        return EXIT_STATE_GATE
-
-    # ── 预算闸（D2）：pending 这条路是新开的一段（换卡集重开／首次跑）──────────
-    # 换段只有三种来由，每一种都留痕（`ledger.episodes`）：换卡集重开／人改了验收标准／人明确 --rework。
-    # ⛔ 裸 `--resume` **不**换段——它不是重置按钮。以前每次 resume 都把 attempts 归零，
-    #    等于 max_attempts 只管第一次那一轮，续跑可以无限重来（D2 的病根）。
-    if prior_state == "pending":
-        if not apply_budget("initial"):
-            return EXIT_ATTEMPTS
-    attempts_used = len(episode_attempts(ledger, ledger["episode"]))
-
-    deadline = (
-        time.monotonic() + float(task["total_timeout_seconds"])
-        if task.get("total_timeout_seconds") is not None else None
-    )
-    worktree = old_record.get("worktree")
-    branch = old_record.get("branch")
-    if not worktree:
-        worktree, branch = create_worktree(repo, task_id)
-    else:
-        worktree = Path(worktree)
-
-    worktree = str(worktree)
-    worktree_path = Path(worktree)
-    save_task(repo, task, "planning", worktree=worktree, branch=branch)
-    log(directory, f"worktree {worktree}")
-
-    implement = task.get("implement_command")
-    # 宿主实现模式（2026-11-26）：卡声明 implementer=host 时没有 implement_command 是正常的——
-    # 实现不在水手席做，循环直接进「等交接单」分支（见下面 elif implementer == host）。
-    if not implement and task.get("implementer") != "host":
-        receipt = {
-            "task_id": task_id,
-            "state": "stuck",
-            "reason": "adapter_missing",
-            "implement": "not configured",
-            "cost": cost_so_far,
-            "cost_source": "caller" if cost_so_far is not None else "unknown",
-            "updated_at": utc_now(),
-        }
-        write_receipt(directory / "evidence" / "receipt.json", receipt)
-        save_task(repo, task, "stuck", evidence=receipt, worktree=worktree, branch=branch)
-        (directory / "evidence" / "result.md").write_text(
-            "# 未运行\n\n外部实现适配器未配置；这是停止项，不代表实现完成。\n",
-            encoding="utf-8",
-        )
-        log(directory, "STOP adapter_missing")
-        return 2
-
-    build = task.get("build_command")
-    test = task.get("test_command")
-    if not build or not test:
-        save_task(repo, task, "stuck", evidence={"reason": "acceptance_commands_missing"}, worktree=worktree, branch=branch)
-        log(directory, "STOP build/test commands missing")
-        return 2
-
-    # 尝试循环（2026-11-23 加，L0；同日放宽：评审与目标也进循环）。
-    # 以前 build/test 一过就跳出循环，评审或 goal 一挂直接 stuck——max_attempts 一次都没用上，
-    # 夜间无人值守等于「稍有不顺就报废」。现在每一轮都跑到 ready 的全部条件：
-    # 实现/修复 → build → test →（build/test 过了才跑评审与 goal，省钱）→ 判全绿。
-    # 任何一环不过且还有剩余次数，就进下一轮跑 fix_command。
-    fix = task.get("fix_command")
-    max_attempts = int(task.get("max_attempts", 1))
-    approval = task.get("approval_policy", "legacy_all")
-    majority = approval == "majority"
-    no_review = approval == "none"
-    attempts = []
-    implementation = None
-    build_result = test_result = None
-    review_results = []
-    review_unavailable = []   # 判定者没跑（额度/鉴权/模型不可用），与「判了 fail」分开记
-    review_votes = []         # 票面（pass/fail/abstain/unknown）：⛔ 不让 abstain 混成通过票
-    acceptance_reviews = None
-    reviews_pass = False
-    acceptance_pass = True
-    goal_result = None
-    goal_status = "not_declared"
-    goal_pass = True
-    changes = []
-    violations = []
-    review_fp_drift = []
-    cost_blocked = False
-    cost_blocked_at = None
-    while True:
-        # 成本闸（D1）：每轮开始前查一次累计花费——超了就不再启动下一轮。
-        # 比的是**已知花费**：调用方声明的（--cost）＋各阶段命令自报的实测值。
-        # ⛔ 没自报的那部分算未知，⛔ 不当 0 装——回执里 cost_source 会说清来源。
-        effective_cost = round(
-            float(ledger.get("cost_declared") or 0.0) + float(ledger.get("cost") or 0.0), 6)
-        if effective_cost > cost_ceiling:
-            cost_blocked = True
-            cost_blocked_at = effective_cost
-            log(directory, f"STOP cost_ceiling：累计花费 {effective_cost} 已超上限 {cost_ceiling}，本轮不启动",
-                event="cost_gate", blocked_reason="cost_ceiling",
-                cost=effective_cost, ceiling=cost_ceiling)
-            break
-        run_index = len(attempts) + 1
-        # attempt 是**本段**里的第几次尝试（跨 run 连号）：resume 接着数，⛔ 不从头数。
-        attempt = attempts_used + run_index
-        stage = "implement" if run_index == 1 else "fix"
-        step_command = implement if run_index == 1 else fix
-        if run_index > 1 and not step_command:
-            break
-        if run_index == 1 and skip_implement:
-            # 跳过实现器（2026-11-24 加）：上一轮实现/build/test 都过了、只卡在评审或目标，
-            # 且 worktree 指纹未变。这里造一个「已通过」的合成结果，让后面的 build/test
-            # 照常跑一遍确认代码还是好的——build/test 是 shell 命令，几乎免费。
-            # ⛔ 不伪造 exit=0 之外的任何东西：回执里记 skipped=True，人一眼看得出这轮没跑实现器。
-            log(directory, "skip implement：本轮不跑实现器，直接进 build/test 复核",
-                event="skip_implement", reason="reused_prior_implementation")
-            step = {"ok": True, "exit": 0, "skipped": True,
-                    "reason": "reused_prior_implementation"}
-            implementation = step
-            save_task(repo, task, "testing", worktree=worktree, branch=branch)
-        elif task.get("implementer") == "host":
-            # 宿主代实现（2026-11-26 加）：水手席实测在 30 分钟内走不到写文件
-            # （loomy156/spark-x2.6 每回合约 2 分钟，两次 run 都零落盘）。
-            # 于是允许卡声明 "implementer": "host"：循环不跑命令，等宿主把活干完，
-            # 在 evidence/implement.done.json 落一份交接单，再用 run --resume 接着跑
-            # build/test/评审。⛔ 不伪造实现成功：没交接单就停在 implementing，
-            # 退出码 3（needs human），result.md 写清还差什么。
-            save_task(repo, task, "implementing" if run_index == 1 else "fixing",
-                      worktree=worktree, branch=branch)
-            marker = directory / "evidence" / "implement.done.json"
-            if marker.is_file():
+                    previous_acceptance = None
+            if not previous_acceptance:
+                previous_acceptance = (old_record.get("evidence") or {}).get("acceptance_fingerprint")
+            current_acceptance = acceptance_fingerprint(task)
+            acceptance_changed = bool(previous_acceptance and previous_acceptance != current_acceptance)
+            # 自判断（2026-11-24 改，DX 批）：以前标准变了就拒跑，要人再补一个 --rework。
+            # 但「标准改了」这件事机器自己看得见，⛔ 没理由让人记住两个开关的组合。
+            # 现在 --resume 自己判断：验收改了丢旧舱；只改路径／命令／席次／预算就留舱换段。
+            # `--rework` 保留为「强制重来」——标准没变但人就是想丢掉旧 worktree 时用。
+            # 比的是「上一段是拿哪份标准跑的」，⛔ 不比回执：预算用尽那条回执会被重写成**当前**标准，
+            # 用它当正本会把「标准变了」这条证据自己抹掉（2026-11-26 实测）。
+            current_standard = standard_fingerprint(task)
+            previous_standard = None
+            for ep in reversed(ledger.get("episodes") or []):
+                if ep.get("standard_fp"):
+                    previous_standard = ep["standard_fp"]
+                    break
+            if not previous_standard and prior_receipt.exists():
                 try:
-                    handoff = json.loads(marker.read_text(encoding="utf-8"))
+                    previous_standard = read_json(prior_receipt).get("standard_fingerprint")
+                except (json.JSONDecodeError, ValueError, OSError):
+                    previous_standard = None
+            standard_changed = bool(previous_standard and previous_standard != current_standard)
+            if acceptance_changed:
+                log(directory, "acceptance changed：旧 worktree 是按旧标准写的，自动按新标准重来")
+                episode_reason = "acceptance_changed"
+            elif standard_changed:
+                # 路径／命令／席次／max_attempts 变了（验收没变）：预算换段，⛔ worktree 原位保留
+                log(directory, "standard changed（路径/命令/席次）：尝试预算新起一段，worktree 保留不丢")
+                episode_reason = "standard_changed"
+            elif rework:
+                log(directory, "rework：按你的要求丢弃旧 worktree 重来（验收标准未变）")
+                episode_reason = "rework"
+            previous_run = old_record.get("current_run")
+            resume_plan_identity = None
+            waiting_identity = (
+                not (acceptance_changed or rework or standard_changed)
+                and (old_record.get("evidence") or {}).get("reason") == "waiting_host_signature"
+                and isinstance(previous_run, dict)
+                and str(previous_run.get("task_id") or "") == task_id
+                and previous_run.get("episode") == ledger["episode"]
+                and previous_run.get("run_id") and previous_run.get("started_at")
+            )
+            resumed_identity = (
+                runtime_policy.resumed_run_identity(
+                    task_id, previous_run, ledger["episode"],
+                    launch_id=os.environ.get("AURORA_LAUNCH_ID") or None)
+                if resume and not waiting_identity
+                and not (acceptance_changed or rework or standard_changed) else None
+            )
+            prior_receipt_for_skip = load_resume_receipt(directory, task, old_record.get("worktree"))
+            if not (acceptance_changed or rework):
+                skip_implement, skip_reason = can_skip_implement(
+                    prior_receipt_for_skip, Path(old_record.get("worktree") or "")
+                )
+            # 预算闸（D2）放在 destructive 之前：没预算就别动旧 worktree。
+            # 已验实现只等宿主签字时，允许补跑闸门；新的实现/修复仍受原上限约束。
+            if not apply_budget(episode_reason, gate_only=waiting_identity and skip_implement):
+                return EXIT_ATTEMPTS
+            if acceptance_changed or rework:
+                old_worktree = old_record.get("worktree")
+                old_branch = old_record.get("branch")
+                if old_worktree:
+                    backup_dirty_worktree(Path(old_worktree), directory)
+                if old_worktree:
+                    lock = repo_lock(repo)
+                    try:
+                        run_git(repo, "worktree", "remove", "--force", str(old_worktree))
+                    finally:
+                        release_lock(lock)
+                if old_branch:
+                    lock = repo_lock(repo)
+                    try:
+                        run_git(repo, "branch", "-D", old_branch)
+                    finally:
+                        release_lock(lock)
+                old_record = {}
+            # 人的答复（乙批）：有就注入所有后续阶段（$AURORA_REPLY），没有就明说在裸续跑——
+            # ⛔ 不因为缺答复就拒跑（人可能已在别处解决了问题），但回执要记下这次是等了谁／没等到。
+            # 按阶段续跑（2026-11-24 加）：上一轮实现/build/test 都过了、只卡在评审或目标时，
+            # 续跑不该再烧一遍实现器。判断放在这里，结论带进下面的循环。
+            # ⛔ 只在「标准没变、worktree 没被 --rework 丢掉」时才算——重来了就没有旧结论可认。
+            if not (acceptance_changed or rework):
+                prior_receipt_for_skip = load_resume_receipt(directory, task, old_record.get("worktree"))
+                if (isinstance(prior_receipt_for_skip, dict)
+                        and prior_receipt_for_skip.get("kind") == "resume_plan"
+                        and str(prior_receipt_for_skip.get("task_id") or "") == task_id
+                        and prior_receipt_for_skip.get("episode_id") == ledger["episode"]
+                        and all(prior_receipt_for_skip.get(name) for name in
+                                ("run_id", "launch_id", "attempt_id", "started_at"))):
+                    resume_plan_identity = {
+                        "task_id": task_id,
+                        "episode_id": ledger["episode"],
+                        "episode": ledger["episode"],
+                        "run_id": prior_receipt_for_skip["run_id"],
+                        "launch_id": prior_receipt_for_skip["launch_id"],
+                        "attempt_id": prior_receipt_for_skip["attempt_id"],
+                        "started_at": prior_receipt_for_skip["started_at"],
+                        "policy_version": prior_receipt_for_skip.get("policy_version")
+                        or runtime_policy.POLICY_VERSION,
+                    }
+                skip_implement, skip_reason = can_skip_implement(
+                    prior_receipt_for_skip, Path(old_record.get("worktree") or ""),
+                    host_mode=task.get("implementer") == "host")
+                log(directory, ("skip implement：可以跳过实现器 —— " if skip_implement
+                                else "no skip：老实重跑实现器 —— ") + skip_reason,
+                    event="resume_decision", skip_implement=skip_implement, reason=skip_reason)
+            reply_info = read_reply(directory)
+            if reply_info:
+                os.environ["AURORA_REPLY"] = str(reply_info["text"])
+                log(directory, f"reply from {reply_info.get('from')} at {reply_info.get('at')}（已注入 $AURORA_REPLY）")
+            else:
+                log(directory, "resume without reply（没有 reply.json：这次是裸续跑）")
+        elif prior_state != "pending":
+            print(f"state_gate: {task_id} 当前 {prior_state}，只有 pending 可进 run", file=sys.stderr)
+            if prior_state == "stuck":
+                print(f"  fix：这张卡停住了，要续跑用 `run --task {task_id} --resume`"
+                      f"（标准改过它会自己重来；想强制丢掉旧 worktree 再加 --rework）", file=sys.stderr)
+            elif prior_state == "ready_to_commit":
+                print(f"  fix：这张卡已经跑完在等你签字，用 `commit --task {task_id} --yes`", file=sys.stderr)
+            elif prior_state == "committed":
+                print(f"  fix：已经提交过了；要重跑就换一张新卡（⛔ 别改 task.json 的 state）", file=sys.stderr)
+            elif prior_state in {"fixing", "implementing", "reviewing", "testing", "building"}:
+                print(f"  fix：这张卡上一轮在 {prior_state} 被中断（进程被杀），"
+                      f"用 `run --task {task_id} --resume` 接着跑", file=sys.stderr)
+            else:
+                print(f"  fix：`init --file <卡集.json>` 换卡集会重置成 pending（⛔ 会丢 worktree 字段）", file=sys.stderr)
+            return EXIT_STATE_GATE
+
+        # ── 预算闸（D2）：pending 这条路是新开的一段（换卡集重开／首次跑）──────────
+        # 换段只有三种来由，每一种都留痕（`ledger.episodes`）：换卡集重开／人改了验收标准／人明确 --rework。
+        # ⛔ 裸 `--resume` **不**换段——它不是重置按钮。以前每次 resume 都把 attempts 归零，
+        #    等于 max_attempts 只管第一次那一轮，续跑可以无限重来（D2 的病根）。
+        if prior_state == "pending":
+            if not apply_budget("initial"):
+                return EXIT_ATTEMPTS
+        attempts_used = len(episode_attempts(ledger, ledger["episode"]))
+        if waiting_identity:
+            run_identity = runtime_policy.new_run_identity(
+                task_id, ledger["episode"], run_id=previous_run["run_id"],
+                launch_id=os.environ.get("AURORA_LAUNCH_ID") or None,
+                started_at=previous_run["started_at"],
+                policy_version=previous_run.get("policy_version") or runtime_policy.POLICY_VERSION)
+            run_identity["episode"] = run_identity["episode_id"]
+            log(directory, "resume waiting host：沿用本轮 task/run/episode，宿主已签的票继续有效；新 launch=%s"
+                % run_identity["launch_id"])
+        elif resume_plan_identity is not None:
+            run_identity = resume_plan_identity
+            log(directory, "resume checkpoint：沿用恢复计划的 task/episode/run/started_at，"
+                "复用其 launch=%s／attempt=%s；五道闸全部重跑"
+                % (run_identity["launch_id"], run_identity["attempt_id"]))
+        elif resumed_identity is not None:
+            run_identity = resumed_identity
+            log(directory, "resume same episode：沿用 task/episode/run/started_at，"
+                "新 launch=%s／attempt=%s；闸门全部重跑"
+                % (run_identity["launch_id"], run_identity["attempt_id"]))
+        else:
+            run_identity = review_run_identity(task, ledger["episode"])
+        task["current_run"] = run_identity
+
+        deadline = (
+            time.monotonic() + float(task["total_timeout_seconds"])
+            if task.get("total_timeout_seconds") is not None else None
+        )
+        worktree = old_record.get("worktree")
+        branch = old_record.get("branch")
+        if not worktree:
+            worktree, branch, wt_mode, wt_scope = create_worktree(
+                repo, task_id, task=task, whole_repo=bool(task.get("worktree_full")))
+            # 稀疏／全量选择记进 task.json 可回读（B4）：⛔ 不静默——事后要能回答
+            # 「这个 worktree 为什么只有半个仓」。
+            task = dict(task)
+            task["worktree_mode"] = wt_mode
+            if wt_scope:
+                task["worktree_sparse_scope"] = list(wt_scope)
+            if wt_mode == "sparse":
+                log(directory, "worktree sparse: 只检出 {}".format("、".join(wt_scope)))
+        else:
+            worktree = Path(worktree)
+
+        worktree = str(worktree)
+        worktree_path = Path(worktree)
+        save_task(repo, task, "planning", worktree=worktree, branch=branch)
+        log(directory, f"worktree {worktree}")
+        # 更表：计划是独立版本证据，不再只是「建 worktree」的状态名。
+        # 卡上 plan_command 可让强模型只读勘察并补计划；缺省从声明事实生成，不额外烧模型。
+        import coordination
+        active_plan = coordination.ensure_plan(repo, task)
+        if task.get("plan_command") and not resume:
+            plan_result = run_stage_command(directory, task, "plan", task["plan_command"],
+                                            worktree_path, counts_toward_ready=False,
+                                            deadline=deadline)
+            if not plan_result.get("ok"):
+                coordination.request_replan(repo, task, "规划命令未成功，未进入实现",
+                                            ["evidence/ledger.jsonl"])
+                raise AuroraError("plan_command 未成功，未进入实现",
+                                  fix="看 evidence/ledger.jsonl 的 plan 阶段；修规划命令后 run --resume")
+        coordination.post(repo, "captain", [task_id], "plan_ready",
+                          "计划第 {} 版已交执行；验收指纹不变".format(active_plan["version"]),
+                          task_id=task_id, plan_version=active_plan["version"],
+                          evidence_refs=[".aurora/tasks/{}/plan.json".format(task_id)])
+        log(directory, "计划第 {} 版：{}（{}）".format(
+            active_plan["version"], active_plan.get("goal"), active_plan["plan_fingerprint"]),
+            event="plan_ready", plan_version=active_plan["version"])
+
+        implement = task.get("implement_command")
+        # 2026-11-28 加（用户令「全批」）：**卡上写死的 implement_command 也要走通道降级**。
+        # 现场：skills-disk-reclaim-p1 / aurora-refit-p1 两张卡的 implement_command 都写死了
+        # 豆包 GUI 命令，而豆包后端 no_doubao_tab ⇒ 两次 run 都 step=2。crew.json 里配的
+        # fallback 链管不到卡上写死的命令——这是 fallback 的覆盖盲区。
+        #
+        # ⚠️ 2026-11-28 第二版（第一版把自检从 383 拖到 346）：**⛔ 不在这里预探**。
+        # 第一版每次 run 都真跑 probe_role（跑模型，几十秒），自检里几十张卡全被拖慢/拖挂。
+        # 判据：**探活只在真失败之后做**——先按卡上的命令跑，`step` 非零才去试 fallback。
+        # 这样「通道好」的路径零额外成本，「通道坏」的路径才付一次探活钱。
+        _implement_fallbacks = []
+        _implement_current_sailor = None
+        _original_sailor = None
+        _active_sailor = None
+        _sailor_recovery = {"running": False, "ok": False, "reason": None}
+        _sailor_recovery_lock = threading.Lock()
+
+        def _schedule_sailor_recovery():
+            """降级期间后台复探原水手；不打断当前降级席，⛔ 不阻塞主循环。"""
+            if not _original_sailor or not _active_sailor:
+                return
+            if _active_sailor.get("command") == _original_sailor.get("command"):
+                return
+            with _sailor_recovery_lock:
+                if _sailor_recovery["running"] or _sailor_recovery["ok"]:
+                    return
+                _sailor_recovery["running"] = True
+
+            def _worker():
+                try:
+                    import crew as _crew_recovery
+                    _cand = dict(_original_sailor, role="sailor")
+                    _got = _crew_recovery.probe_role(_cand)
+                    with _sailor_recovery_lock:
+                        _sailor_recovery["ok"] = _got.get("ok") is True
+                        _sailor_recovery["reason"] = _got.get("reason")
+                    if _got.get("ok") is True:
+                        log(directory, "原水手后台复探成功 ⇒ 下一轮自动回切；当前降级席不打断",
+                            event="sailor_recovery_ready")
+                    else:
+                        log(directory, "原水手后台复探仍未通过（%s）⇒ 继续降级席"
+                            % (_got.get("reason") or "未说明"), event="sailor_recovery_pending")
                 except Exception as exc:  # noqa: BLE001
-                    log(directory, f"STOP host 交接单不是合法 JSON：{exc}",
-                        event="host_handoff_invalid", blocked_reason="host_handoff_invalid")
-                    return 3
-                log(directory, "host 交接单已到：按宿主声明继续 build/test（不重跑实现）",
-                    event="host_implement_done", files=handoff.get("files_changed") or [])
-                step = {"ok": True, "exit": 0, "source": "host", "skipped": True,
-                        "reason": "host_implemented"}
-                implementation = step if run_index == 1 else implementation
-            else:
-                (directory / "evidence" / "result.md").write_text(
-                    "# 等宿主实现\n\n"
-                    "本卡声明 `implementer: host`：实现不在水手席做，由宿主（人 / 主 agent）动手改代码。\n\n"
-                    "宿主做完后写 `evidence/implement.done.json`（至少含 `files_changed`、`gates`、`why_host` 三键，"
-                    "可选 `notes`），再 `run --resume` 接着跑 build/test/评审。\n\n"
-                    "⛔ 没交接单就往下跑＝假装实现完成；闸门不认，本卡也不会 pass。\n",
-                    encoding="utf-8")
-                log(directory, "STOP host_implement：等宿主改完代码并落 evidence/implement.done.json",
-                    event="host_implement_required", blocked_reason="host_implement_required")
-                return 3
-        else:
-            save_task(repo, task, "implementing" if run_index == 1 else "fixing", worktree=worktree, branch=branch)
-            step = run_stage_command(directory, task, stage, step_command, worktree_path,
-                                     counts_toward_ready=False, deadline=deadline)
-            if run_index == 1:
-                implementation = step
-        save_task(repo, task, "testing", worktree=worktree, branch=branch)
-        build_result = run_stage_command(directory, task, "build", build, worktree_path,
-                                         counts_toward_ready=True, deadline=deadline)
-        test_result = run_stage_command(directory, task, "test", test, worktree_path,
-                                        counts_toward_ready=True, deadline=deadline) if build_result["ok"] else {"ok": False, "exit": None, "skipped": True}
-        tests_ok = bool(build_result["ok"] and test_result["ok"])
-        # 评审与目标只在 build/test 过了才跑：测试就红的时候评审没有意义，先省钱。
-        if tests_ok:
-            save_task(repo, task, "reviewing", worktree=worktree, branch=branch)
-            if no_review:
-                # approval_policy=none（2026-11-23 放宽）：卡上显式声明「这活不需要独立评审」，
-                # 退化为单模型连续尝试。⛔ 这不是偷偷跳过评审——回执记 review_waived，
-                # 且 commit 仍要人工签字，不可逆动作的边界一点没松。
-                reviews_pass = True
-                acceptance_pass = True
-                review_results = []
-                acceptance_reviews = None
-            elif majority:
-                acceptance_reviews = run_review_votes(
-                    directory, task, "acceptance_review", worktree_path, deadline=deadline
-                )
-                review_results = run_review_votes(
-                    directory, task, "review", worktree_path, deadline=deadline
-                )
-                reviews_pass = review_results["passed"] or review_results.get("advisory", False)
-                acceptance_pass = acceptance_reviews["passed"] or acceptance_reviews.get("advisory", False)
-                # D5④：每票落预算账本 review_votes 数组（可审计）——并进本轮账本，
-                # 随 attempts 在同一次原子写（write_ledger）里落盘，⛔ 不另开写路径、
-                # ⛔ 不在 run_review_votes 里直接写（那样会与本轮账本写互踩、丢票）。
-                for vote_set in (acceptance_reviews, review_results):
-                    ledger.setdefault("review_votes", []).extend(vote_set.get("ledger_votes") or [])
-            else:
-                review_results = []
-                # 评审前先量一次被测内容指纹（2026-11-25 加，第二批）：
-                # 票要记「我评的是哪一版」。否则评审跑完、worktree 又被改过，
-                # 回执里看不出这张票评的是旧内容还是新内容——退出码对不上账。
-                reviewed_fp = worktree_fingerprint(worktree_path)
-                for command in task.get("review_commands", []):
-                    review_results.append({
-                        "command": command,
-                        "reviewed_fingerprint": reviewed_fp,
-                        "result": run_stage_command(directory, task, "review", command, worktree_path,
-                                                    counts_toward_ready=True, deadline=deadline),
-                    })
-                # 第九层补漏（2026-11-25）：legacy_all 分支此前不看票面，额度耗尽／鉴权失败
-                # 一律记成 review=fail，看起来像「产物不合格」，于是人去改代码而不是换席。
-                # ⛔ 判定者没跑 ≠ 判了 fail：单独记账，status 与靠岸报告都要能区分。
-                review_unavailable = [
-                    item for item in review_results
-                    if _is_reviewer_unavailable(item["result"].get("output") or "")
-                ]
-                votes = [review_verdict(item["result"]) for item in review_results]
-                review_votes = [{"command": str(item.get("command"))[:120], "verdict": v}
-                                for item, v in zip(review_results, votes)]
-                has_fail = "fail" in votes
-                has_pass = any(v in {"pass", "unknown"} for v in votes)
-                all_exited = bool(review_results) and all(item["result"]["ok"] for item in review_results)
-                reviews_pass = all_exited and has_pass and not has_fail
-                if all_exited and not has_pass and not has_fail:
-                    log(directory, "review 无通过票：全部 abstain／通道未开工 ⇒ 停因 reviews_vote，别改代码先换席",
-                        event="review_no_vote", votes=votes)
-                acceptance_pass = True
-            goal = task.get("goal")
-            goal_check = task.get("goal_check")
-            goal_result = None
-            if goal_check:
-                goal_result = run_stage_command(directory, task, "goal", goal_check, worktree_path,
-                                                counts_toward_ready=True, deadline=deadline)
-                goal_status = "pass" if goal_result["ok"] else "fail"
-            elif goal:
-                # 声明了 goal 却没给 goal_check：以前是 missing_check ⇒ 整卡 stuck。
-                # 放宽：goal 本来就不进裁决（只是人可读的终局描述），缺验证手段不该让夜间报废。
-                # 记 goal_ignored 留痕，按「没声明」处理，⛔ 不补判通过。
-                goal_status = "ignored_no_check"
-            else:
-                goal_status = "not_declared"
-            goal_pass = goal_status in {"not_declared", "ignored_no_check"} or bool(goal_result and goal_result["ok"])
-        else:
-            # 测试没过就不跑评审：本轮判红，等下一轮修完再评（省一轮评审钱）。
-            reviews_pass = False
-            acceptance_pass = False
-            goal_status = "not_declared"
-            goal_pass = False
-        changes = changed_paths(worktree_path)
-        violations = scan_violations(changes, task)
-        # 评审指纹对账（2026-11-25 加，第二批）：票上记的「我评的那一版」必须还是现在这一版。
-        # 评审跑完到本轮收尾之间，worktree 若被改过（评审命令自己写了文件、或后台进程动了），
-        # 那张票评的就是旧内容——退出码仍是 0，但结论对不上现在这份代码。
-        # ⛔ 这不是「防作弊」，是把「票评的是哪一版」变成可机械核对的字段。
+                    with _sailor_recovery_lock:
+                        _sailor_recovery["reason"] = f"{type(exc).__name__}: {exc}"
+                    log(directory, "原水手后台复探异常（%s）⇒ 继续降级席" % exc)
+                finally:
+                    with _sailor_recovery_lock:
+                        _sailor_recovery["running"] = False
+
+            threading.Thread(target=_worker, name="aurora-sailor-recovery", daemon=True).start()
+
+        if implement and task.get("implementer") != "host" and not _skip_sailor_probe:
+            try:
+                import crew as _crewmod
+                _loaded = _crewmod.load(repo)
+                # ⛔ crew.load 在「没有 crew.json」时返回 None（自检环境就是这样）——
+                # 第一版没防，`merge_card_crew(None, task)` 抛 AttributeError，
+                # 被 except 吞成一行日志，但**下游 violations 判据跟着错**，自检 39 条红。
+                if not isinstance(_loaded, dict):
+                    raise RuntimeError("没有 crew 配置，跳过 fallback 链")
+                _state, _ov, _is_card = _crewmod.merge_card_crew(_loaded, task)
+                _sailor = (_state or {}).get("sailor") or {}
+                _original_sailor = dict(_sailor) if _sailor else None
+                _fb = _sailor.get("fallback") or []
+                # 卡内旧命令与当前水手不同源时，真失败后允许当前水手接管一次。
+                # ⛔ 不预探、不改卡、不静默：只在 step 非零后真探当前水手，日志与回执留账。
+                # 这修的是「改了全局席，旧卡仍写死旧通道」的覆盖盲区（61127LA）。
+                if (_sailor.get("command") or "").strip():
+                    _card_harness = _crewmod._harness_of(str(implement))
+                    _sailor_harness = _crewmod._harness_of(str(_sailor.get("command") or ""))
+                    if _card_harness != _sailor_harness:
+                        _implement_current_sailor = dict(_sailor)
+                # 卡内命令与当前水手同 harness 时，fallback 链同样要可用。
+                # 旧版要求「同 harness 才读 fallback」，于是 perch 卡失败后既没有当前水手接管、
+                # 也没有 fallback，直接耗到看门狗——61127LA 实证。卡级 crew 显式覆盖时仍尊重卡。
+                if _fb and not _is_card:
+                    _implement_fallbacks = list(_fb)
+            except Exception as exc:  # noqa: BLE001
+                log(directory, "卡上命令的 fallback 链读取跳过（不影响裁决）：%s" % exc)
+        # 宿主实现模式（2026-11-26）：卡声明 implementer=host 时没有 implement_command 是正常的——
+        # 实现不在水手席做，循环直接进「等交接单」分支（见下面 elif implementer == host）。
+        if not implement and task.get("implementer") != "host":
+            receipt = {
+                "task_id": task_id,
+                "state": "stuck",
+                "reason": "adapter_missing",
+                "implement": "not configured",
+                "cost": cost_so_far,
+                "cost_source": "caller" if cost_so_far is not None else "unknown",
+                "updated_at": utc_now(),
+            }
+            write_receipt(directory / "evidence" / "receipt.json", receipt)
+            save_task(repo, task, "stuck", evidence=receipt, worktree=worktree, branch=branch)
+            (directory / "evidence" / "result.md").write_text(
+                "# 未运行\n\n外部实现适配器未配置；这是停止项，不代表实现完成。\n",
+                encoding="utf-8",
+            )
+            log(directory, "STOP adapter_missing")
+            return 2
+
+        build = task.get("build_command")
+        test = task.get("test_command")
+        if not build or not test:
+            save_task(repo, task, "stuck", evidence={"reason": "acceptance_commands_missing"}, worktree=worktree, branch=branch)
+            log(directory, "STOP build/test commands missing")
+            return 2
+
+        # 尝试循环（2026-11-23 加，L0；同日放宽：评审与目标也进循环）。
+        # 以前 build/test 一过就跳出循环，评审或 goal 一挂直接 stuck——max_attempts 一次都没用上，
+        # 夜间无人值守等于「稍有不顺就报废」。现在每一轮都跑到 ready 的全部条件：
+        # 实现/修复 → build → test →（build/test 过了才跑评审与 goal，省钱）→ 判全绿。
+        # 任何一环不过且还有剩余次数，就进下一轮跑 fix_command。
+        fix = task.get("fix_command")
+        max_attempts = int(task.get("max_attempts", 1))
+        approval = task.get("approval_policy", "legacy_all")
+        majority = approval == "majority"
+        no_review = approval == "none"
+        attempts = []
+        implementation = None
+        build_result = test_result = None
+        review_results = []
+        review_unavailable = []   # 判定者没跑（额度/鉴权/模型不可用），与「判了 fail」分开记
+        review_votes = []         # 票面：非实质态不进 pass/fail 一致，也不触发修复
+        review_stop = None
+        repair_allowed = True
+        acceptance_reviews = None
+        reviews_pass = False
+        acceptance_pass = True
+        goal_result = None
+        goal_status = "not_declared"
+        goal_pass = True
+        changes = []
+        violations = []
         review_fp_drift = []
-        # 两种形态都要认（2026-11-25 修）：legacy_all 的 review_results 是 list，
-        # majority 的是 run_review_votes 返回的 dict（票在 ["votes"] 里）。
-        # ⛔ 只按 list 处理会在 majority 卡上抛 AttributeError，整卡崩掉。
-        if isinstance(review_results, dict):
-            stamped_votes = [v for v in (review_results.get("votes") or []) if v.get("reviewed_fingerprint")]
-        else:
-            stamped_votes = [v for v in (review_results or []) if isinstance(v, dict) and v.get("reviewed_fingerprint")]
-        if stamped_votes:
-            current_fp = worktree_fingerprint(worktree_path)
-            for item in stamped_votes:
-                stamped = item.get("reviewed_fingerprint")
-                if stamped != current_fp:
-                    review_fp_drift.append({
-                        "reviewer_id": item.get("reviewer_id"),
-                        "command": str(item.get("command"))[:120],
-                        "reviewed": stamped,
-                        "current": current_fp,
+        review_failure = None
+        review_block = None
+        review_decisions = []
+        cost_blocked = False
+        cost_blocked_at = None
+        resume_attempt_id = (resume_plan_identity or {}).get("attempt_id")
+        while True:
+            review_failure = None
+            review_block = None
+            review_decisions = []
+            if resume_attempt_id is not None:
+                run_identity["attempt_id"] = resume_attempt_id
+                resume_attempt_id = None
+            else:
+                run_identity["attempt_id"] = runtime_policy.new_decision_id()
+            task["current_run"] = run_identity
+            # 成本闸（D1）：每轮开始前查一次累计花费——超了就不再启动下一轮。
+            # 比的是**已知花费**：调用方声明的（--cost）＋各阶段命令自报的实测值。
+            # ⛔ 没自报的那部分算未知，⛔ 不当 0 装——回执里 cost_source 会说清来源。
+            effective_cost = round(
+                float(ledger.get("cost_declared") or 0.0) + float(ledger.get("cost") or 0.0), 6)
+            # 网关账（1.30.39）：卡写 cost_mode=gateway 时，钱以网关计数为准（引擎软账照记，两者取大）。
+            # ⛔ 读不到就明说降级为软账，⛔ 不填 0 —— 「没读到」与「没花钱」是两件事（§2.386）。
+            if str(task.get("cost_mode") or "").lower() == "gateway":
+                _gw, _gw_why = gateway_cost(task.get("gateway_key"))
+                if _gw is None:
+                    log(directory, f"网关账读不到：{_gw_why}；本轮按软账判（{effective_cost}）",
+                        event="cost_gate", cost_source="ledger_fallback", why=_gw_why)
+                else:
+                    if _gw > effective_cost:
+                        log(directory, f"网关账 {_gw} 高于软账 {effective_cost}，成本闸按网关判",
+                            event="cost_gate", cost_source="gateway", gateway_cost=_gw)
+                        effective_cost = round(_gw, 6)
+            if effective_cost > cost_ceiling:
+                cost_blocked = True
+                cost_blocked_at = effective_cost
+                log(directory, f"STOP cost_ceiling：累计花费 {effective_cost} 已超上限 {cost_ceiling}，本轮不启动",
+                    event="cost_gate", blocked_reason="cost_ceiling",
+                    cost=effective_cost, ceiling=cost_ceiling)
+                break
+            run_index = len(attempts) + 1
+            # attempt 是**本段**里的第几次尝试（跨 run 连号）：resume 接着数，⛔ 不从头数。
+            attempt = attempts_used + run_index
+            stage = "implement" if run_index == 1 else "fix"
+            # 席位粘性（1.30.39，默认开）：修复沿用实现席，⛔ 不因为换了模型把上下文与缓存全丢。
+            # 只有卡上显式写 `seat_pin: false` 才允许修复换席；换席必须落日志（换席是事实，不是传言）。
+            _fix = fix
+            if run_index > 1 and _fix and bool(task.get("seat_pin", True)):
+                _seat_impl, _seat_fix = seat_of(implement), seat_of(_fix)
+                if _seat_impl and _seat_fix and _seat_impl != _seat_fix:
+                    log(directory, f"席位粘性：修复沿用实现席 {_seat_impl}（卡上 fix 席是 {_seat_fix}；"
+                                   f"要换席就写 seat_pin: false）", event="seat_pinned",
+                        pinned=_seat_impl, dropped=_seat_fix)
+                    _fix = implement
+            step_command = implement if run_index == 1 else _fix
+            # 降级是暂时的：原水手后台复探成功后，下一轮自动回切原命令。
+            # ⛔ 不在当前命令中途强切（会丢上下文与半成品）；切换点只在两轮之间。
+            if _active_sailor and _original_sailor:
+                with _sailor_recovery_lock:
+                    _recovered = _sailor_recovery["ok"]
+                if _recovered and _active_sailor.get("command") != _original_sailor.get("command"):
+                    log(directory, "原水手已恢复 ⇒ 本轮回切原水手（降级席不再沿用）",
+                        event="sailor_recovered")
+                    implement = _original_sailor.get("command")
+                    if _original_sailor.get("fix_command"):
+                        fix = _original_sailor.get("fix_command")
+                    _active_sailor = dict(_original_sailor)
+                    step_command = implement if run_index == 1 else (fix or implement)
+            if run_index > 1 and not step_command:
+                break
+            if run_index == 1 and skip_implement:
+                # 跳过实现器（2026-11-24 加）：上一轮实现/build/test 都过了、只卡在评审或目标，
+                # 且 worktree 指纹未变。这里造一个「已通过」的合成结果，让后面的 build/test
+                # 照常跑一遍确认代码还是好的——build/test 是 shell 命令，几乎免费。
+                # ⛔ 不伪造 exit=0 之外的任何东西：回执里记 skipped=True，人一眼看得出这轮没跑实现器。
+                log(directory, "skip implement：本轮不跑实现器，直接进 build/test 复核",
+                    event="skip_implement", reason="reused_prior_implementation")
+                step = {"ok": True, "exit": 0, "skipped": True,
+                        "reason": "reused_prior_implementation"}
+                implementation = step
+                save_task(repo, task, "testing", worktree=worktree, branch=branch)
+            elif task.get("implementer") == "host":
+                # 宿主代实现（2026-11-26 加）：水手席实测在 30 分钟内走不到写文件
+                # （loomy156/spark-x2.6 每回合约 2 分钟，两次 run 都零落盘）。
+                # 于是允许卡声明 "implementer": "host"：循环不跑命令，等宿主把活干完，
+                # 在 evidence/implement.done.json 落一份交接单，再用 run --resume 接着跑
+                # build/test/评审。⛔ 不伪造实现成功：没交接单就停在 implementing，
+                # 退出码 3（needs human），result.md 写清还差什么。
+                save_task(repo, task, "implementing" if run_index == 1 else "fixing",
+                          worktree=worktree, branch=branch)
+                marker = directory / "evidence" / "implement.done.json"
+                if marker.is_file():
+                    handoff, handoff_error, fingerprint_verified = validate_host_handoff(
+                        marker, worktree_path)
+                    if handoff_error:
+                        log(directory, f"STOP host 交接单校验失败：{handoff_error}",
+                            event="host_handoff_invalid", blocked_reason="host_handoff_invalid")
+                        return 3
+                    log(directory, "host 交接单已到：按宿主声明继续 build/test（不重跑实现）",
+                        event="host_implement_done", files=handoff.get("files_changed") or [],
+                        fingerprint_verified=fingerprint_verified)
+                    step = {"ok": True, "exit": 0, "source": "host", "skipped": True,
+                            "reason": "host_implemented"}
+                    implementation = step if run_index == 1 else implementation
+                else:
+                    (directory / "evidence" / "result.md").write_text(
+                        "# 等宿主实现\n\n"
+                        "本卡声明 `implementer: host`：实现不在水手席做，由宿主（人 / 主 agent）动手改代码。\n\n"
+                        "宿主做完后写 `evidence/implement.done.json`（至少含 `files_changed`、`gates`、`why_host` 三键，"
+                        "可选 `notes`），再 `run --resume` 接着跑 build/test/评审。\n\n"
+                        "⛔ 没交接单就往下跑＝假装实现完成；闸门不认，本卡也不会 pass。\n",
+                        encoding="utf-8")
+                    log(directory, "STOP host_implement：等宿主改完代码并落 evidence/implement.done.json",
+                        event="host_implement_required", blocked_reason="host_implement_required")
+                    return 3
+            else:
+                save_task(repo, task, "implementing" if run_index == 1 else "fixing", worktree=worktree, branch=branch)
+                step = run_stage_command(directory, task, stage, step_command, worktree_path,
+                                         counts_toward_ready=False, deadline=deadline)
+                # 通道分诊：有流式输出但退出码非零＝执行失败；真零输出＝通道疑似不干活。
+                # 前者不再误报「零输出死通道」，后者才进入降级/复探链。
+                if not step.get("ok"):
+                    if int(step.get("output_lines") or 0) > 0:
+                        log(directory, "实现器有流式输出（%d 行）但退出码 %s ⇒ 执行失败，不是零输出死通道"
+                            % (int(step.get("output_lines") or 0), step.get("exit")),
+                            event="sailor_execution_failed")
+                    else:
+                        log(directory, "实现器零输出且退出码 %s ⇒ 通道疑似不干活，进入降级/后台复探"
+                            % step.get("exit"), event="sailor_channel_suspect")
+                if run_index == 1:
+                    implementation = step
+            save_task(repo, task, "testing", worktree=worktree, branch=branch)
+            build_result = run_stage_command(directory, task, "build", build, worktree_path,
+                                             counts_toward_ready=True, deadline=deadline)
+            # 快道分级（2026-11-29 教师令「全批、适当激进」）：改动在白名单内、无红线、
+            # 且卡声明 risk:low + smoke_command ⇒ 前台只跑 smoke，全量 test 后台补跑。
+            # ⚠️ 只改「测哪些子集」，⛔ 不改判据链：smoke 红了照旧判本轮红、照旧重试。
+            _pre_changes = changed_paths(worktree_path)
+            _fast_ok, _fast_reason, _fast_signals = fast_lane_assess(task, _pre_changes)
+            if _fast_ok and build_result["ok"]:
+                log(directory, "⚡ 快道：%s；前台跑 smoke，全量 test 后台补跑" % _fast_reason,
+                    event="fast_lane_enter", signals=_fast_signals)
+                test_result = run_stage_command(directory, task, "smoke", task["smoke_command"],
+                                                worktree_path, counts_toward_ready=True, deadline=deadline)
+                # 后台补跑全量：照抄 sailor 复探的 daemon 线程模式，不阻塞主循环。
+                _deferred_path = directory / "evidence" / "deferred_test.json"
+                def _deferred_full():
+                    try:
+                        _full = run_stage_command(directory, task, "test(deferred)", test,
+                                                  worktree_path, counts_toward_ready=False,
+                                                  deadline=None)
+                        _deferred_path.write_text(json.dumps({
+                            "ok": _full["ok"], "exit": _full.get("exit"),
+                            "ran_at": utc_now(), "reason": _fast_reason,
+                        }, ensure_ascii=False, indent=2), encoding="utf-8")
+                        if not _full["ok"]:
+                            log(directory, "⚡ 后台全量补跑红了（exit=%s）：快道放行的改动仍须复核，"
+                                "⛔ 别把 smoke 绿当全量绿" % _full.get("exit"),
+                                event="deferred_test_failed")
+                        else:
+                            log(directory, "⚡ 后台全量补跑绿：快道结论得到确认", event="deferred_test_ok")
+                    except Exception as exc:  # noqa: BLE001
+                        log(directory, "⚡ 后台全量补跑异常：%s" % exc, event="deferred_test_error")
+                threading.Thread(target=_deferred_full, name="aurora-deferred-test", daemon=True).start()
+            else:
+                if task.get("risk") == "low" and not _fast_ok:
+                    log(directory, "⚡ risk:low 未获快道（%s）⇒ 升全量 test" % _fast_reason,
+                        event="fast_lane_declined", signals=_fast_signals)
+                test_result = run_stage_command(directory, task, "test", test, worktree_path,
+                                                counts_toward_ready=True, deadline=deadline) if build_result["ok"] else {"ok": False, "exit": None, "skipped": True}
+            _test_fp_drift = bool(
+                build_result.get("tested_fingerprint_drift")
+                or test_result.get("tested_fingerprint_drift"))
+            tests_ok = bool(build_result["ok"] and test_result["ok"] and not _test_fp_drift)
+            changes = changed_paths(worktree_path)
+            external_changes = {}
+            if not changes:
+                _repo_root = Path(repo).resolve()
+                for _root in _external_commit_roots(task):
+                    if _root.resolve() == _repo_root:
+                        continue
+                    _ch = [c for c in changed_paths(_root) if not _is_engine_artifact(c)]
+                    if _ch:
+                        external_changes[str(_root)] = _ch
+                if external_changes:
+                    log(directory, "worktree 无改动，但外部仓有活：%s"
+                        % "；".join("%s（%d 文件）" % (r, len(c))
+                                   for r, c in external_changes.items()))
+                else:
+                    warnings.append({
+                        "code": "empty_changes",
+                        "detail": "worktree 与 allowed_paths 指向的仓都没有改动 ⇒ 本轮没有可提交的内容。"
+                                  "若活确实干在别处，请在卡上补 commit_targets 声明「提哪些仓的哪些文件」；"
+                                  "若本来就没活可干，请确认这张卡是否还需要。",
+                        "fix": "补 commit_targets，或把卡标成 cancelled",
                     })
-            if review_fp_drift:
+                    log(directory, "⚠️ 改动为空：worktree 与外部仓都没有可提交内容（记 empty_changes）")
+            violations = scan_violations(changes, task, base=repo)
+            # 评审与目标只在 build/test 过了才跑：测试就红的时候评审没有意义，先省钱。
+            if tests_ok:
+                goal = task.get("goal")
+                goal_check = task.get("goal_check")
+                goal_result = None
+                if goal_check:
+                    goal_result = run_stage_command(directory, task, "goal", goal_check, worktree_path,
+                                                    counts_toward_ready=True, deadline=deadline)
+                    goal_status = "pass" if goal_result["ok"] else "fail"
+                elif goal:
+                    goal_status = "ignored_no_check"
+                else:
+                    goal_status = "not_declared"
+                goal_pass = goal_status in {"not_declared", "ignored_no_check"} or bool(goal_result and goal_result["ok"])
+                write_result_draft(directory, task, run_identity, attempt, implementation,
+                                   build_result, test_result, goal_result, goal_status,
+                                   changes, violations)
+                save_task(repo, task, "reviewing", worktree=worktree, branch=branch)
+                if no_review:
+                    # approval_policy=none（2026-11-23 放宽）：卡上显式声明「这活不需要独立评审」，
+                    # 退化为单模型连续尝试。⛔ 这不是偷偷跳过评审——回执记 review_waived，
+                    # 且 commit 仍要人工签字，不可逆动作的边界一点没松。
+                    waiver_decision = review_policy.decide_review(
+                        [], registered_reviewers=0, approval_policy="none")
+                    attach_decision_identity(waiver_decision, task, "review_waived")
+                    reviews_pass = waiver_decision["passed"]
+                    acceptance_pass = True
+                    review_results = []
+                    acceptance_reviews = None
+                    review_decisions = [waiver_decision]
+                elif majority:
+                    evidence_fp = review_evidence_fingerprint(directory, task, worktree_path)
+                    acceptance_contract = review_contract_hash(task, "acceptance_review")
+                    review_contract = review_contract_hash(task, "review")
+                    acceptance_reviews = run_review_votes(
+                        directory, task, "acceptance_review", worktree_path, deadline=deadline,
+                        evidence_fp=evidence_fp, contract=acceptance_contract
+                    )
+                    post_acceptance_fp = review_evidence_fingerprint(directory, task, worktree_path)
+                    if can_reuse_review_votes(acceptance_reviews, "review",
+                                              post_acceptance_fp, review_contract):
+                        review_results = reuse_review_stage(acceptance_reviews, "review")
+                        log(directory, "评审去重：同证据、同评审命令与提示契约 ⇒ review 复用 acceptance_review 票；两阶段独立记账",
+                            event="review_reused", evidence_fingerprint=post_acceptance_fp)
+                    else:
+                        review_results = run_review_votes(
+                            directory, task, "review", worktree_path, deadline=deadline,
+                            evidence_fp=post_acceptance_fp, contract=review_contract
+                        )
+                    reviews_pass = review_results["passed"] or review_results.get("advisory", False)
+                    acceptance_pass = acceptance_reviews["passed"] or acceptance_reviews.get("advisory", False)
+                    review_decisions = [acceptance_reviews, review_results]
+                    _acceptance_vote_rows = acceptance_reviews.get("votes") or []
+                    _majority_vote_rows = review_results.get("votes") or []
+                    _acceptance_votes = [v.get("verdict", "unknown") for v in _acceptance_vote_rows]
+                    _majority_votes = [v.get("verdict", "unknown") for v in _majority_vote_rows]
+                    _blocking_decisions = [
+                        decision for decision in (acceptance_reviews, review_results)
+                        if not decision.get("passed") and not decision.get("advisory")
+                    ]
+                    repair_allowed = not _blocking_decisions or all(
+                        decision.get("repair_allowed") for decision in _blocking_decisions)
+                    review_block = (review_decision_block(_blocking_decisions[0])
+                                    if _blocking_decisions else None)
+                    review_failure = (_blocking_decisions[0].get("failure")
+                                      if _blocking_decisions else None)
+                    review_stop = (review_decision_stop(_blocking_decisions[0])
+                                   if _blocking_decisions else None)
+                    if _blocking_decisions:
+                        log(directory, "majority 评审未放行（验收=%s；评审=%s）⇒ 停因 %s，修复许可=%s"
+                            % (",".join(_acceptance_votes), ",".join(_majority_votes), review_stop,
+                               repair_allowed),
+                            event="review_blocked" if not repair_allowed else "review_substantive_fail",
+                            acceptance_votes=_acceptance_votes, votes=_majority_votes,
+                            outcome=_blocking_decisions[0]["outcome"])
+                    # D5④：每票落预算账本 review_votes 数组（可审计）——并进本轮账本，
+                    # 随 attempts 在同一次原子写（write_ledger）里落盘，⛔ 不另开写路径、
+                    # ⛔ 不在 run_review_votes 里直接写（那样会与本轮账本写互踩、丢票）。
+                    for vote_set in (acceptance_reviews, review_results):
+                        ledger.setdefault("review_votes", []).extend(vote_set.get("ledger_votes") or [])
+                else:
+                    review_results = []
+                    # 评审前先量一次被测内容指纹（2026-11-25 加，第二批）：
+                    # 票要记「我评的是哪一版」。否则评审跑完、worktree 又被改过，
+                    # 回执里看不出这张票评的是旧内容还是新内容——退出码对不上账。
+                    reviewed_fp = worktree_fingerprint(worktree_path)
+                    for command in task.get("review_commands", []):
+                        review_results.append({
+                            "command": command,
+                            "reviewed_fingerprint": reviewed_fp,
+                            "result": run_stage_command(directory, task, "review", command, worktree_path,
+                                                        counts_toward_ready=True, deadline=deadline),
+                        })
+                    normalized_votes = []
+                    _legacy_reviewer_ids = task.get("reviewer_ids") or []
+                    _legacy_models = task.get("reviewer_models") or []
+                    for index, item in enumerate(review_results):
+                        reviewer_id = (_legacy_reviewer_ids[index]
+                                       if index < len(_legacy_reviewer_ids) else None)
+                        expected = model_pair(_legacy_models[index]) if index < len(_legacy_models) else None
+                        normalized = review_policy.normalize_vote(
+                            {
+                                "reviewer_id": reviewer_id,
+                                "output": item["result"].get("output"),
+                                "result": item["result"],
+                                "evidence_fingerprint": reviewed_fp,
+                            },
+                            reviewer_ids=_legacy_reviewer_ids or None,
+                            expected_reviewer_id=reviewer_id,
+                            expected_model=expected,
+                            sailor_model=task.get("sailor_model"),
+                            require_model_selfreport=bool(task.get("require_model_selfreport")),
+                            independence_policy=task.get("independence_policy", "cross_vendor"),
+                            current_evidence_fingerprint=reviewed_fp,
+                        )
+                        item["normalized_vote"] = normalized
+                        normalized_votes.append(normalized)
+                    legacy_decision = review_policy.decide_review(
+                        normalized_votes,
+                        registered_reviewers=len(normalized_votes),
+                        approval_policy=task.get("approval_policy", "legacy_all"),
+                    )
+                    attach_decision_identity(legacy_decision, task, "review", reviewed_fp)
+                    votes = [vote["verdict"] for vote in normalized_votes]
+                    review_votes = [{
+                        "command": str(item.get("command"))[:120],
+                        "verdict": vote["verdict"],
+                        "valid": vote["valid"],
+                        "channel": vote["channel"],
+                        "contract": vote["contract"],
+                        "identity": vote["identity"],
+                        "evidence": vote["evidence"],
+                    } for item, vote in zip(review_results, normalized_votes)]
+                    review_unavailable = [
+                        item for item, vote in zip(review_results, normalized_votes)
+                        if review_policy.is_channel_failure(vote)
+                    ]
+                    reviews_pass = legacy_decision["passed"]
+                    review_decisions = [legacy_decision]
+                    repair_allowed = legacy_decision["passed"] or legacy_decision["repair_allowed"]
+                    review_stop = review_decision_stop(legacy_decision)
+                    review_block = review_decision_block(legacy_decision)
+                    review_failure = legacy_decision["failure"]
+                    if review_block:
+                        log(directory, "review 未放行（%s）⇒ 停因 %s，修复许可=%s"
+                            % (",".join(votes), review_stop, repair_allowed),
+                            event="review_blocked" if not repair_allowed else "review_substantive_fail",
+                            votes=votes, outcome=legacy_decision["outcome"])
+                    acceptance_pass = True
+            else:
+                # 测试没过就不跑评审：本轮判红，等下一轮修完再评（省一轮评审钱）。
                 reviews_pass = False
+                acceptance_pass = False
+                goal_status = "not_declared"
+                goal_pass = False
+            # 评审指纹对账（2026-11-25 加，第二批）：票上记的「我评的那一版」必须还是现在这一版。
+            # 评审跑完到本轮收尾之间，worktree 若被改过（评审命令自己写了文件、或后台进程动了），
+            # 那张票评的就是旧内容——退出码仍是 0，但结论对不上现在这份代码。
+            # ⛔ 这不是「防作弊」，是把「票评的是哪一版」变成可机械核对的字段。
+            review_fp_drift = []
+            _drift_decisions = []
+            if majority and tests_ok and not no_review:
+                current_fp = review_evidence_fingerprint(directory, task, worktree_path)
+                for vote_set, pass_key in ((acceptance_reviews, "acceptance"),
+                                           (review_results, "review")):
+                    if not isinstance(vote_set, dict):
+                        continue
+                    stage_drift = False
+                    for vote in vote_set.get("votes") or []:
+                        stamped = vote.get("evidence_fingerprint")
+                        if stamped and stamped != current_fp:
+                            stage_drift = True
+                            review_fp_drift.append({
+                                "stage": vote_set.get("stage"),
+                                "reviewer_id": vote.get("reviewer_id"),
+                                "command": str(vote.get("command"))[:120],
+                                "reviewed": stamped, "current": current_fp,
+                            })
+                    if stage_drift:
+                        drift_decision = review_policy.decide_review(
+                            vote_set.get("votes") or [],
+                            registered_reviewers=vote_set.get("reviewer_ids") or [],
+                            approval_policy=task.get("approval_policy", "legacy_all"),
+                            advisory=bool(vote_set.get("advisory")),
+                            evidence_drift=True,
+                        )
+                        attach_decision_identity(drift_decision, task, vote_set.get("stage") or "review", current_fp)
+                        vote_set["drift_decision"] = drift_decision
+                        _drift_decisions.append(drift_decision)
+                        if pass_key == "acceptance":
+                            acceptance_pass = False
+                        else:
+                            reviews_pass = False
+            else:
+                stamped_votes = [v for v in (review_results or [])
+                                 if isinstance(v, dict) and v.get("reviewed_fingerprint")]
+                if stamped_votes:
+                    current_fp = worktree_fingerprint(worktree_path)
+                    for item in stamped_votes:
+                        stamped = item.get("reviewed_fingerprint")
+                        if stamped != current_fp:
+                            review_fp_drift.append({
+                                "stage": "review", "reviewer_id": item.get("reviewer_id"),
+                                "command": str(item.get("command"))[:120],
+                                "reviewed": stamped, "current": current_fp,
+                            })
+                    if review_fp_drift:
+                        reviews_pass = False
+                        legacy_drift_decision = review_policy.decide_review(
+                            normalized_votes,
+                            registered_reviewers=len(normalized_votes),
+                            approval_policy=task.get("approval_policy", "legacy_all"),
+                            evidence_drift=True,
+                        )
+                        attach_decision_identity(legacy_drift_decision, task, "review", current_fp)
+                        _drift_decisions.append(legacy_drift_decision)
+            if review_fp_drift:
+                repair_allowed = False
+                review_stop = "review_fingerprint_drift"
+                review_block = (review_decision_block(_drift_decisions[0])
+                                if _drift_decisions else {
+                                    "kind": "evidence_drift", "reason": "review_fingerprint_drift",
+                                    "detail": "评审票对应的内容已变化；先恢复稳定证据，不触发实现器修复",
+                                })
+                review_failure = next(
+                    (decision.get("failure") for decision in _drift_decisions
+                     if decision.get("failure")),
+                    None,
+                )
                 log(directory, "STOP review fingerprint drift：评审票评的内容已不是当前内容",
                     event="review_fp_drift", count=len(review_fp_drift))
-        # 实现/修复这一步本身也必须成功：它超时或非零退出，后面 build/test 碰巧过了也不算这轮绿
-        # （旧口径如此，放宽的是「评审与目标进循环」，⛔ 不是「实现器挂了也算过」）。
-        step_ok = bool(step["ok"])
-        round_ok = step_ok and tests_ok and reviews_pass and acceptance_pass and goal_pass and not violations
-        # 本轮实测花费（D1）：各阶段命令自报多少就算多少，⛔ 没自报的不当 0 装。
-        round_cost, cost_reported = measure_round_cost(
-            step, build_result, test_result,
-            *review_outputs(review_results), *review_outputs(acceptance_reviews),
-            goal_result or {},
-        )
-        ledger["cost"] = round(float(ledger.get("cost") or 0.0) + round_cost, 6)
-        attempts.append({
-            "attempt": attempt,
-            "stage": stage,
-            "step": step["exit"],
-            "build": build_result["exit"],
-            "test": test_result["exit"],
-            "review": "pass" if reviews_pass else "fail",
-            "goal": goal_status,
-            "ok": round_ok,
-            "cost": round_cost,
-        })
-        # 预算账本（D2）：这一条进账本就再也删不掉——续跑接着数，⛔ 不许从头数。
-        ledger.setdefault("attempts", []).append({
-            "episode": ledger["episode"],
-            "attempt": attempt,
-            "stage": stage,
-            "ok": round_ok,
-            "cost": round_cost,
-            "cost_reported_by": cost_reported,
-            "at": utc_now(),
-        })
-        write_ledger(directory, ledger)
-        log(directory, f"attempt {attempt}/{max_attempts} stage={stage} step={step['exit']} "
-                       f"build={build_result['exit']} test={test_result['exit']} "
-                       f"review={'pass' if reviews_pass else 'fail'} goal={goal_status}",
-            event="attempt", attempt=attempt, max_attempts=max_attempts, stage=stage,
-            step_exit=step["exit"], build_exit=build_result["exit"], test_exit=test_result["exit"],
-            review="pass" if reviews_pass else "fail", goal=goal_status, ok=round_ok,
-            skipped_implement=bool(step.get("skipped")),
-            cost=round_cost,
-            # 耗时（2026-11-24 加）：以前只能靠人肉看时间戳相减。现在直接可算。
-            elapsed={"step": step.get("elapsed_seconds"),
-                     "build": build_result.get("elapsed_seconds"),
-                     "test": test_result.get("elapsed_seconds")})
-        if round_ok or attempt >= max_attempts:
-            break
+            # review_block/review_failure 由相应阶段的纯内核投影写入；⛔ 不在这里重判。
+            # 实现/修复这一步本身也必须成功：它超时或非零退出，后面 build/test 碰巧过了也不算这轮绿
+            # （旧口径如此，放宽的是「评审与目标进循环」，⛔ 不是「实现器挂了也算过」）。
+            step_ok = bool(step["ok"])
+            # 2026-11-29 修时序（61128SA 连跑 5 轮全绿却不靠岸的真因）：
+            # 旧版把「四闸全绿＋交接单在 ⇒ 忽略实现器退出码」写在**实现器刚跑完**那一处，
+            # 而 build/test/review/goal 都在它**之后**才跑 ⇒ 判据拿到的永远是上一轮的
+            # reviews_pass／goal_pass（首轮甚至是初始值 False），于是 `step_exit_ignored`
+            # **一次都没触发过**，日志里那几处全是 selftest 的用例名。
+            # 判据必须落在**四闸都已有本轮结果**之后，也就是这里。
+            # 退出码是**通道状态**，四闸是**活的状态**；两者冲突时以活为准，但必须留痕。
+            if not step_ok and tests_ok and reviews_pass and acceptance_pass and goal_pass and not violations:
+                _handoff_now = directory / "evidence" / "implement.done.json"
+                if _handoff_now.is_file():
+                    step_ok = True
+                    log(directory,
+                        "实现器退出码 %s，但四闸全绿＋交接单在 ⇒ 按已交付放行（通道状态不压活的状态）"
+                        % step.get("exit"),
+                        event="step_exit_ignored", exit=step.get("exit"))
+            round_ok = step_ok and tests_ok and reviews_pass and acceptance_pass and goal_pass and not violations
+            # 本轮实测花费（D1）：各阶段命令自报多少就算多少，⛔ 没自报的不当 0 装。
+            round_cost, cost_reported = measure_round_cost(
+                step, build_result, test_result,
+                *review_outputs(review_results), *review_outputs(acceptance_reviews),
+                goal_result or {},
+            )
+            ledger["cost"] = round(float(ledger.get("cost") or 0.0) + round_cost, 6)
+            attempts.append({
+                "attempt": attempt,
+                "stage": stage,
+                "step": step["exit"],
+                "build": build_result["exit"],
+                "test": test_result["exit"],
+                "review": ("pass" if reviews_pass else
+                           review_stop if tests_ok and review_stop else "fail"),
+                "goal": goal_status,
+                "ok": round_ok,
+                "cost": round_cost,
+            })
+            # 预算账本（D2）：这一条进账本就再也删不掉——续跑接着数，⛔ 不许从头数。
+            ledger.setdefault("attempts", []).append({
+                "episode": ledger["episode"],
+                "attempt": attempt,
+                "stage": stage,
+                "ok": round_ok,
+                "cost": round_cost,
+                "cost_reported_by": cost_reported,
+                "at": utc_now(),
+            })
+            write_ledger(directory, ledger)
+            log(directory, f"attempt {attempt}/{max_attempts} stage={stage} step={step['exit']} "
+                           f"build={build_result['exit']} test={test_result['exit']} "
+                           f"review={'pass' if reviews_pass else 'fail'} goal={goal_status}",
+                event="attempt", attempt=attempt, max_attempts=max_attempts, stage=stage,
+                step_exit=step["exit"], build_exit=build_result["exit"], test_exit=test_result["exit"],
+                review="pass" if reviews_pass else "fail", goal=goal_status, ok=round_ok,
+                skipped_implement=bool(step.get("skipped")),
+                cost=round_cost,
+                # 耗时（2026-11-24 加）：以前只能靠人肉看时间戳相减。现在直接可算。
+                elapsed={"step": step.get("elapsed_seconds"),
+                         "build": build_result.get("elapsed_seconds"),
+                         "test": test_result.get("elapsed_seconds")})
+            if round_ok or attempt >= max_attempts or not repair_allowed:
+                if not repair_allowed:
+                    log(directory, "STOP %s：没有有效实质 fail，禁止烧一轮实现器修复" % review_stop,
+                        event="repair_blocked", blocked_reason=review_stop)
+                elif review_block and review_block["kind"] != "substantive_fail":
+                    log(directory, "STOP %s：%s" % (review_block["reason"], review_block["detail"]),
+                        event="review_blocked", reason=review_block["reason"],
+                        kind=review_block["kind"])
+                break
 
-    # D5：评审停卡的细因。四种 blocked_reason 各不相同，⛔ 不许一句通用话盖住四种情形。
-    # 验收/评审两席的停因按「验收席优先」报出——两席同源同命令时停因一致，不矛盾。
-    review_blocked_reason = None
-    identity_check = None
-    # 来源档位（1.13.0）：这是**证据强度**，不是通过与否。⛔ 别把 same_vendor 读成「独立评审」。
-    independence = None
-    for vote_set in (acceptance_reviews, review_results):
-        if not isinstance(vote_set, dict):
-            continue
-        if review_blocked_reason is None and vote_set.get("blocked_reason"):
-            review_blocked_reason = vote_set["blocked_reason"]
-        if identity_check is None and vote_set.get("identity_check"):
-            identity_check = vote_set["identity_check"]
-        if independence is None and vote_set.get("independence"):
-            independence = {
-                "policy": vote_set.get("independence_policy"),
-                "level": vote_set.get("independence"),
-                "same_vendor_seats": vote_set.get("same_vendor_seats"),
-                "advisory": bool(vote_set.get("advisory")),
+        # D5：评审停卡的细因。四种 blocked_reason 各不相同，⛔ 不许一句通用话盖住四种情形。
+        # 验收/评审两席的停因按「验收席优先」报出——两席同源同命令时停因一致，不矛盾。
+        review_blocked_reason = None
+        identity_check = None
+        # 来源档位（1.13.0）：这是**证据强度**，不是通过与否。⛔ 别把 same_vendor 读成「独立评审」。
+        independence = None
+        for vote_set in (acceptance_reviews, review_results):
+            if not isinstance(vote_set, dict):
+                continue
+            if review_blocked_reason is None and vote_set.get("blocked_reason"):
+                review_blocked_reason = vote_set["blocked_reason"]
+            if identity_check is None and vote_set.get("identity_check"):
+                identity_check = vote_set["identity_check"]
+            if independence is None and vote_set.get("independence"):
+                independence = {
+                    "policy": vote_set.get("independence_policy"),
+                    "level": vote_set.get("independence"),
+                    "same_vendor_seats": vote_set.get("same_vendor_seats"),
+                    "advisory": bool(vote_set.get("advisory")),
+                }
+
+        if cost_blocked:
+            # 成本闸拦下的（D1）：这一轮**没有启动**（外部命令一条没跑）。
+            # ⛔ 不改裁决口径：只是把「为什么停」说清楚——blocked_reason=cost_ceiling，账本记 skipped_reason。
+            receipt = {
+                "task_id": task_id,
+                "run_id": run_identity["run_id"],
+                "episode": run_identity["episode"],
+                "state": "stuck",
+                "reason": "cost_ceiling",
+                "blocked_reason": "cost_ceiling",
+                "attempts": attempts,
+                "acceptance_fingerprint": acceptance_fingerprint(task),
+                "implementation": implementation,
+                "build": build_result or {},
+                "test": test_result or {},
+                "risk": str(task.get("risk") or "high"),
+                "fast_lane": False,  # cost_ceiling 停卡发生在 test 之前，无快道
+                "deferred_full_test": False,
+                "reviews": review_results,
+                "acceptance_reviews": acceptance_reviews,
+                "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
+                "changes": changes,
+                # 2026-11-28 加：改动为空时，外部仓里到底有没有活。
+                # ⛔ 不改裁决，只让回执不再把「改在别的仓」说成「没改」。
+                **({"external_changes": external_changes} if external_changes else {}),
+                "violations": violations,
+                "cost": cost_so_far,
+                "cost_source": "caller" if cost_so_far is not None else "unknown",
+                "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
+                "cost_effective": cost_blocked_at,
+                "cost_ceiling": cost_ceiling,
+                "updated_at": utc_now(),
             }
+            write_receipt(directory / "evidence" / "receipt.json", receipt)
+            ledger["skipped_reason"] = "cost_ceiling"
+            write_ledger(directory, ledger)
+            save_task(repo, task, "stuck", evidence=receipt, worktree=worktree, branch=branch)
+            (directory / "evidence" / "result.md").write_text(
+                "# 天明渡航次报告\n\n"
+                f"- Task: `{task_id}`\n"
+                "- State: `stuck`\n"
+                f"- Blocked: `cost_ceiling`（累计花费 {cost_blocked_at} > 上限 {cost_ceiling}）\n"
+                f"- Attempts: {len(attempts)}/{max_attempts}\n"
+                "- ⛔ 成本闸拦下的这一轮**没有启动**：外部命令一条没跑。\n",
+                encoding="utf-8",
+            )
+            log(directory, f"STOP cost_ceiling（累计 {cost_blocked_at} > 上限 {cost_ceiling}）",
+                event="stop", reason="cost_ceiling", blocked_reason="cost_ceiling",
+                cost=cost_blocked_at, ceiling=cost_ceiling)
+            return REASON_EXIT["cost_ceiling"]
 
-    if cost_blocked:
-        # 成本闸拦下的（D1）：这一轮**没有启动**（外部命令一条没跑）。
-        # ⛔ 不改裁决口径：只是把「为什么停」说清楚——blocked_reason=cost_ceiling，账本记 skipped_reason。
+        if not attempts[-1]["ok"]:
+            # 次数用尽（或没给 fix_command 只跑了一轮）才停。细分原因留在 blocking_stage，
+            # 让人一眼看出「是测试红、评审红还是目标没达成」——停因分级仍按 attempts_exhausted 归 rework。
+            trivial_diag = None   # 2026-11-27：琐碎失败分诊结果，只在 tests_fail_trivial 时有值
+            # 2026-11-27 加（航次 61127LD 实测）：**实现器自己挂了**这一支以前没有。
+            # 现场：豆包 GUI 后端不通 ⇒ `step=2`（EXIT=2），但 build/test/review/goal 全过
+            # （因为活是上一轮落的、或这卡本来就没什么可改），于是判因链一路走到 `unknown`——
+            # 人看到「unknown」完全不知道是「实现器没跑起来」，会去翻代码找问题。
+            # 判据：`step_ok` 假而下游全真 ⇒ 停因是 `step_fail`，⛔ 不是 unknown。
+            step_ok_now = bool(step.get("ok"))
+            # 2026-11-28 加：卡上写死的 implement_command 真失败了，才试 crew 的 fallback。
+            # ⛔ 不在 run 开头预探（那会把自检从 383 拖到 346）；只在真失败后付一次探活钱。
+            if not step_ok_now and run_index == 1 and _implement_current_sailor:
+                try:
+                    import crew as _crew_current
+                    _cand = dict(_implement_current_sailor, role="sailor")
+                    _got = _crew_current.probe_role(_cand)
+                    if _got.get("ok") is True:
+                        log(directory,
+                            "卡上 implement_command 失败（exit=%s）⇒ 当前水手接管（%s/%s）；卡定义不改"
+                            % (step.get("exit"),
+                               (_implement_current_sailor.get("model") or {}).get("provider") or "?",
+                               (_implement_current_sailor.get("model") or {}).get("model") or "?"))
+                        step = run_stage_command(directory, task, stage,
+                                                 _implement_current_sailor.get("command"),
+                                                 worktree_path, counts_toward_ready=False,
+                                                 deadline=deadline)
+                        step_ok_now = bool(step.get("ok"))
+                        step["current_sailor_takeover"] = True
+                        _active_sailor = dict(_implement_current_sailor)
+                        _schedule_sailor_recovery()
+                    else:
+                        log(directory, "当前水手接管未成行：探活未通过（%s）"
+                            % (_got.get("reason") or "未说明"))
+                except Exception as exc:  # noqa: BLE001
+                    log(directory, "当前水手接管跳过：%s" % exc)
+            if not step_ok_now and _implement_fallbacks and run_index == 1:
+                try:
+                    import crew as _crewmod2
+                    for _i, _alt in enumerate(_implement_fallbacks, 1):
+                        _cand = dict(_alt)
+                        _cand["role"] = "sailor"
+                        try:
+                            _got = _crewmod2.probe_role(_cand)
+                        except Exception:  # noqa: BLE001
+                            _got = {"ok": False}
+                        if _got.get("ok") is True:
+                            log(directory,
+                                "卡上 implement_command 跑挂了（exit=%s）⇒ 换 crew fallback 第 %d 条重试"
+                                % (step.get("exit"), _i))
+                            step = run_stage_command(directory, task, stage, _alt.get("command"),
+                                                     worktree_path, counts_toward_ready=False,
+                                                     deadline=deadline)
+                            step_ok_now = bool(step.get("ok"))
+                            _active_sailor = dict(_alt)
+                            _schedule_sailor_recovery()
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    log(directory, "卡上命令的 fallback 重试跳过：%s" % exc)
+            if not step_ok_now:
+                blocking_stage = "step_fail"
+                # 2026-11-28 加（用户令「全批」）：`step_fail` 分两态。
+                # 现场：61127MA（skills-disk-reclaim-p1）17 条验收全落、三席调研留档在、
+                # cache-report.py 能跑，但实现器 EXIT=2 ⇒ 报 step_fail，人看到会去查通道，
+                # 却看不出「活其实已交付」。有交接单就该说清这件事。
+                _handoff = directory / "evidence" / "implement.done.json"
+                # 2026-11-28 再补（61128SA 实测两轮）：**四闸全绿 + 交接单在 ⇒ 活确实交付**，
+                # 不该因为实现器退出码非 0 就判红。
+                # 现场：perch 的 Roost 周额度耗尽，实现器每轮都退 1，但
+                # `build=0 test=0 review=pass goal=pass`、selftest 436/436、指纹稳定。
+                # 旧版只标 `step_fail_but_delivered` 然后停卡，人得手动 resume 才走闸门——
+                # 而 resume 又会重跑一次必然失败的实现器。
+                # 判据：退出码是**通道状态**，四闸是**活的状态**；两者冲突时以活为准。
+                # 2026-11-29 改：「四闸全绿 ⇒ 放行」**不在这里判**——此处 build/test/review/goal
+                # 还没跑，`_gates_all_green` 用的是上一轮残留值（首轮是初始值 False），
+                # 所以 `step_exit_ignored` 一次都没真触发过（61128SA 五轮全绿不靠岸）。
+                # 真正的放行落在 round_ok 之前、四闸都有本轮结果之后。
+                # 这里只负责「有交接单就把停因说准」，⛔ 不改 step_ok_now。
+                if _handoff.is_file():
+                    blocking_stage = "step_fail_but_delivered"
+                    log(directory,
+                        "实现/修复这一步没过（exit=%s），但 evidence/implement.done.json 已在 "
+                        "⇒ 活已交付，直接 run --resume 走闸门，⛔ 别重跑实现器"
+                        % step.get("exit"))
+                else:
+                    log(directory,
+                        "实现/修复这一步没过（exit=%s）：下游 build/test 碰巧过，但本轮不算绿 —— "
+                        "先看实现器通道，⛔ 别去改代码"
+                        % step.get("exit"))
+            elif not tests_ok:
+                blocking_stage = "tests_fail"
+                # 2026-11-27 加（用户令「跑完但因为琐碎事项而显示搁浅，这些应该是 agent 在后端
+                # 尽力达成 DX 体验的细节」）：闸红 ≠ 活错。先分诊，再决定停不停。
+                # 现场（61127LC）：五个项目新件全落、四个项目测试全绿，只有 vudgio 的 4 条
+                # **自洽闸**红（新件没进 CI/README/授权、6 处 text=True 缺 encoding）。
+                # 机器完全能自己判、自己修，却因为 tests_fail 一律映射 rework 而整卡搁浅。
+                # 分诊结果只写进回执（trivial_failure 字段），⛔ 不改裁决——自愈由下一轮
+                # fix_command 或人接手执行；这里只负责把「这是琐碎事」说清楚。
+                try:
+                    import trivial_failure as _tf
+                    _diag = _tf.classify(str(test_result.get("output") or ""))
+                    if _diag.get("trivial"):
+                        blocking_stage = "tests_fail_trivial"
+                        trivial_diag = _diag
+                        log(directory,
+                            "闸红但属琐碎失败（登记/编码类）：活没干错，是手续没走完 —— %s"
+                            % "；".join(f"{h['kind']}:{h['fix']}" for h in _diag["kinds"]))
+                except Exception as exc:  # noqa: BLE001
+                    # 分诊器坏了不许顶掉裁决，但也不许装作没发生
+                    log(directory, "trivial_failure 分诊失败（按原判 tests_fail 走）：%s" % exc)
+            elif violations:
+                blocking_stage = "violations"
+            elif not acceptance_pass:
+                blocking_stage = "acceptance_vote"
+            elif not reviews_pass:
+                blocking_stage = review_stop or "reviews_vote"
+            elif not goal_pass:
+                blocking_stage = "goal"
+            else:
+                blocking_stage = "unknown"
+            # 更表异常换手：连续两次同类验证失败，或计划外共享资源，先请船长重规划。
+            # ⛔ 只改执行更表版本，不改 acceptance、不直接放行；没有重规划命令时保留证据并停卡。
+            _same_failure = sum(1 for a in attempts if a.get("build") == attempts[-1].get("build")
+                                and a.get("test") == attempts[-1].get("test")
+                                and a.get("review") == attempts[-1].get("review")) >= 2
+            if _same_failure or blocking_stage == "violations":
+                coordination.request_replan(
+                    repo, task, "连续同类验证失败" if _same_failure else "出现计划外路径／共享资源",
+                    [".aurora/tasks/{}/evidence/ledger.jsonl".format(task_id)])
+                if task.get("replan_command"):
+                    _rp = run_stage_command(directory, task, "replan", task["replan_command"],
+                                            worktree_path, counts_toward_ready=False,
+                                            deadline=deadline)
+                    if _rp.get("ok"):
+                        active_plan = coordination.revise_plan(
+                            repo, task, "异常证据触发重规划", changes=None)
+                        log(directory, "重规划完成：第 {} 版；原验收不变".format(active_plan["version"]),
+                            event="plan_revised", plan_version=active_plan["version"])
+            # 停卡前也跑一次分歧闸：评审一挂就返回的话，人连「为什么挂」的诊断都拿不到。
+            # 这一步只写 escalation.json 与回执，⛔ 不改裁决、⛔ 不放行。
+            tests_ok_now = bool(build_result["ok"] and test_result["ok"])
+            escalation = evaluate_escalation(directory, task, worktree_path, attempts, tests_ok_now,
+                                             review_results, reviews_pass, goal_result, deadline=deadline)
+            stop_reason = (review_block["reason"] if review_block and
+                           review_block["kind"] != "substantive_fail" else "attempts_exhausted")
+            save_task(repo, task, "stuck", evidence={"attempts": attempts, "reason": stop_reason,
+                                                     "blocking_stage": blocking_stage,
+                                                     "run_id": run_identity["run_id"],
+                                                     "launch_id": run_identity["launch_id"],
+                                                     "attempt_id": run_identity["attempt_id"],
+                                                     "episode": run_identity["episode"],
+                                                     "episode_id": run_identity["episode_id"],
+                                                     "policy_version": run_identity["policy_version"]},
+                      worktree=worktree, branch=branch)
+            # 停卡也要有 result.md（1.30.6 补）：以前停卡只写 receipt.json，而 status／停因表
+            # 一律把人指向 `evidence/result.md`——指过去是空的，等于让人白跑一趟。
+            stuck_gaps = compute_gaps(task, no_review)
+            write_receipt(directory / "evidence" / "receipt.json", {
+                "task_id": task_id,
+                "state": "stuck",
+                "reason": stop_reason,
+                "blocking_stage": blocking_stage,
+                "run_id": run_identity["run_id"],
+                "launch_id": run_identity["launch_id"],
+                "attempt_id": run_identity["attempt_id"],
+                "episode": run_identity["episode"],
+                "episode_id": run_identity["episode_id"],
+                "policy_version": run_identity["policy_version"],
+                "review_failure": review_failure,
+                "review_block": review_block,
+                "review_decisions": review_decisions,
+                # 2026-11-27 加：琐碎失败分诊结果（只在 tests_fail_trivial 时有值）。
+                # 逐条给「哪一类、涉及哪些件、怎么修」，让人不用翻 traceback 就知道该补什么。
+                **({"trivial_failure": trivial_diag} if trivial_diag else {}),
+                "independence": independence,
+                "acceptance_fingerprint": acceptance_fingerprint(task),
+                # 指纹（2026-11-24 加）：resume 要靠它判断「worktree 还是不是上一轮验过的那份」。
+                # 以前只有成功路径写 fingerprint，停卡路径没有，于是续跑时无从对账。
+                "fingerprint": worktree_fingerprint(worktree_path),
+                "attempts": attempts,
+                "implementation": implementation,
+                "build": build_result,
+                "test": test_result,
+                # 快道三字段（2026-11-29）：risk／fast_lane／deferred_full_test 可对账。
+                # ⛔ 快道只换测试子集，不放宽判据；deferred 结果另落 evidence/deferred_test.json。
+                "risk": str(task.get("risk") or "high"),
+                "fast_lane": bool(locals().get("_fast_ok")),
+                "deferred_full_test": bool(locals().get("_fast_ok")),
+                "reviews": review_results,
+                "review_unavailable": [
+                    {"command": str(item.get("command"))[:120],
+                     "output": (item["result"].get("output") or "")[:300]}
+                    for item in review_unavailable
+                ],
+                "review_votes": review_votes,
+                "review_stop_reason": review_stop,
+                "repair_allowed": repair_allowed,
+                "acceptance_reviews": acceptance_reviews,
+                "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
+                "escalation": escalation,
+                "changes": changes,
+                # 2026-11-28 加：改动为空时，外部仓里到底有没有活。
+                # ⛔ 不改裁决，只让回执不再把「改在别的仓」说成「没改」。
+                **({"external_changes": external_changes} if external_changes else {}),
+                "violations": violations,
+                "gaps": stuck_gaps,
+                "cost": cost_so_far,
+                "cost_source": "caller" if cost_so_far is not None else "unknown",
+                "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
+                "cost_ceiling": cost_ceiling,
+                "attempts_used": attempts_used + len(attempts),
+                "attempts_total": len(ledger.get("attempts") or []),
+                "updated_at": utc_now(),
+            })
+            stuck_lines = [
+                "# 天明渡航次报告",
+                "",
+                f"- Task: `{task_id}`",
+                "- State: `stuck`",
+                f"- Blocked: `{stop_reason}`",
+                f"- Blocking stage: `{blocking_stage}`",
+                f"- Attempts: {len(attempts)}/{max_attempts}",
+                f"- Build: {'PASS' if build_result['ok'] else 'FAIL'}",
+                f"- Test: {'PASS' if test_result['ok'] else 'FAIL'}",
+                f"- Reviews: {'WAIVED（approval_policy=none）' if no_review else ('PASS' if reviews_pass else 'FAIL')}",
+                f"- Goal: `{goal_status}`",
+                f"- Escalation: `{escalation['verdict']}`",
+                f"- Violations: {len(violations)}",
+                f"- Changes: {len(changes)} 个文件" + ("：" if changes else "（无）"),
+            ]
+            for path in changes:
+                stuck_lines.append(f"  - {path}")
+            stuck_lines.extend(gaps_section(stuck_gaps))
+            (directory / "evidence" / "result.md").write_text("\n".join(stuck_lines) + "\n",
+                                                              encoding="utf-8")
+            log(directory, f"STOP {stop_reason} blocking={blocking_stage}",
+                event="stop", reason=stop_reason, blocking_stage=blocking_stage,
+                attempts_used=len(attempts), max_attempts=max_attempts)
+            # 越界优先于「重试用尽」：改动越过白名单是另一类事故，脚本该分开处理。
+            if blocking_stage == "violations":
+                return EXIT_VIOLATIONS
+            if review_block and review_block["kind"] == "waiting_host_signature":
+                if as_json:
+                    print(json.dumps(read_json(directory / "evidence" / "receipt.json"),
+                                     ensure_ascii=False, indent=2))
+                return EXIT_NEEDS_HUMAN
+            if review_block and review_block["kind"] != "substantive_fail":
+                if as_json:
+                    print(json.dumps(read_json(directory / "evidence" / "receipt.json"),
+                                     ensure_ascii=False, indent=2))
+                return EXIT_FAIL
+            if as_json:
+                print(json.dumps(read_json(directory / "evidence" / "receipt.json"),
+                                 ensure_ascii=False, indent=2))
+            return EXIT_ATTEMPTS
+
+        # 分歧闸（L1）：抽成 evaluate_escalation，停卡路径与正常路径共用同一份诊断。
+        tests_ok = bool(build_result["ok"] and test_result["ok"])
+        escalation = evaluate_escalation(directory, task, worktree_path, attempts, tests_ok,
+                                         review_results, reviews_pass, goal_result, deadline=deadline)
+
+        # 反馈层（2026-11-23 加，可选）：只收建议，⛔ 退出码不计 ready、⛔ 不驱动状态。
+        # 跑完做二次 diff 扫描：worktree 内任何新写入都判 feedback_side_effect——
+        # 反馈阶段唯一允许的落点是任务目录的 evidence/feedback.md（在 worktree 之外）。
+        feedback = task.get("feedback_command")
+        feedback_info = None
+        if feedback:
+            feedback_result = run_stage_command(directory, task, "feedback", feedback, worktree_path,
+                                                counts_toward_ready=False, deadline=deadline)
+            evidence_dir = directory / "evidence"
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            (evidence_dir / "feedback.md").write_text(
+                "# 反馈（说明性证据，⛔ 非裁决输入）\n\n"
+                f"- task: `{task_id}`\n"
+                f"- exit: {feedback_result['exit']}\n"
+                f"- elapsed: {feedback_result['elapsed_seconds']}s\n\n"
+                "```\n" + (feedback_result["output"] or "").rstrip() + "\n```\n",
+                encoding="utf-8",
+            )
+            post_changes = changed_paths(worktree_path)
+            side_effects = [path for path in post_changes if path not in changes]
+            for path in side_effects:
+                violations.append({"type": "feedback_side_effect", "path": path})
+            feedback_info = {
+                "exit": feedback_result["exit"],
+                "elapsed_seconds": feedback_result["elapsed_seconds"],
+                "side_effects": side_effects,
+                "adopted": False,
+            }
+            log(directory, f"feedback exit={feedback_result['exit']} side_effects={len(side_effects)}")
+
+        tests_pass = build_result["ok"] and test_result["ok"]
+        ready = tests_pass and not violations and acceptance_pass and reviews_pass and goal_pass
+
+        if ready:
+            receipt_reason = None
+        elif violations:
+            receipt_reason = "violations"
+        elif not tests_pass:
+            receipt_reason = "tests_fail"
+        elif not acceptance_pass:
+            receipt_reason = "acceptance_vote"
+        elif not reviews_pass:
+            receipt_reason = review_stop or "reviews_vote"
+        elif not goal_pass:
+            receipt_reason = "goal"
+        else:
+            receipt_reason = "unknown"
+        # 没验的（1.30.6，借 PR 证据那份「不变量→保护→证据/缺口」表的缺口那一栏；判据自拟）：
+        # ⛔ 不进 ready 合取——这栏不改变放行，只让「没验」从沉默变成一行字（沉默会被读成「都验了」）。
+        gaps = compute_gaps(task, no_review)
         receipt = {
             "task_id": task_id,
-            "state": "stuck",
-            "reason": "cost_ceiling",
-            "blocked_reason": "cost_ceiling",
-            "attempts": attempts,
+            "run_id": run_identity["run_id"],
+            "launch_id": run_identity["launch_id"],
+            "attempt_id": run_identity["attempt_id"],
+            "episode": run_identity["episode"],
+            "episode_id": run_identity["episode_id"],
+            "policy_version": run_identity["policy_version"],
+            "state": "ready_to_commit" if ready else "stuck",
+            "reason": receipt_reason,
+            "reply": reply_info,
+            "fingerprint": worktree_fingerprint(worktree),
             "acceptance_fingerprint": acceptance_fingerprint(task),
-            "implementation": implementation,
-            "build": build_result or {},
-            "test": test_result or {},
-            "reviews": review_results,
-            "acceptance_reviews": acceptance_reviews,
-            "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
-            "changes": changes,
-            "violations": violations,
-            "cost": cost_so_far,
-            "cost_source": "caller" if cost_so_far is not None else "unknown",
-            "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
-            "cost_effective": cost_blocked_at,
-            "cost_ceiling": cost_ceiling,
-            "updated_at": utc_now(),
-        }
-        write_receipt(directory / "evidence" / "receipt.json", receipt)
-        ledger["skipped_reason"] = "cost_ceiling"
-        write_ledger(directory, ledger)
-        save_task(repo, task, "stuck", evidence=receipt, worktree=worktree, branch=branch)
-        (directory / "evidence" / "result.md").write_text(
-            "# 天明渡航次报告\n\n"
-            f"- Task: `{task_id}`\n"
-            "- State: `stuck`\n"
-            f"- Blocked: `cost_ceiling`（累计花费 {cost_blocked_at} > 上限 {cost_ceiling}）\n"
-            f"- Attempts: {len(attempts)}/{max_attempts}\n"
-            "- ⛔ 成本闸拦下的这一轮**没有启动**：外部命令一条没跑。\n",
-            encoding="utf-8",
-        )
-        log(directory, f"STOP cost_ceiling（累计 {cost_blocked_at} > 上限 {cost_ceiling}）",
-            event="stop", reason="cost_ceiling", blocked_reason="cost_ceiling",
-            cost=cost_blocked_at, ceiling=cost_ceiling)
-        return REASON_EXIT["cost_ceiling"]
-
-    if not attempts[-1]["ok"]:
-        # 次数用尽（或没给 fix_command 只跑了一轮）才停。细分原因留在 blocking_stage，
-        # 让人一眼看出「是测试红、评审红还是目标没达成」——停因分级仍按 attempts_exhausted 归 rework。
-        if not tests_ok:
-            blocking_stage = "tests_fail"
-        elif violations:
-            blocking_stage = "violations"
-        elif not acceptance_pass:
-            blocking_stage = "acceptance_vote"
-        elif not reviews_pass:
-            blocking_stage = "reviews_vote"
-        elif not goal_pass:
-            blocking_stage = "goal"
-        else:
-            blocking_stage = "unknown"
-        # 停卡前也跑一次分歧闸：评审一挂就返回的话，人连「为什么挂」的诊断都拿不到。
-        # 这一步只写 escalation.json 与回执，⛔ 不改裁决、⛔ 不放行。
-        tests_ok_now = bool(build_result["ok"] and test_result["ok"])
-        escalation = evaluate_escalation(directory, task, worktree_path, attempts, tests_ok_now,
-                                         review_results, reviews_pass, goal_result, deadline=deadline)
-        save_task(repo, task, "stuck", evidence={"attempts": attempts, "reason": "attempts_exhausted",
-                                                 "blocking_stage": blocking_stage},
-                  worktree=worktree, branch=branch)
-        write_receipt(directory / "evidence" / "receipt.json", {
-            "task_id": task_id,
-            "state": "stuck",
-            "reason": "attempts_exhausted",
-            "blocking_stage": blocking_stage,
-            "independence": independence,
-            "acceptance_fingerprint": acceptance_fingerprint(task),
-            # 指纹（2026-11-24 加）：resume 要靠它判断「worktree 还是不是上一轮验过的那份」。
-            # 以前只有成功路径写 fingerprint，停卡路径没有，于是续跑时无从对账。
-            "fingerprint": worktree_fingerprint(worktree_path),
-            "attempts": attempts,
+            "standard_fingerprint": standard_fingerprint(task),
+            "worktree": worktree,
+            "branch": branch,
             "implementation": implementation,
             "build": build_result,
             "test": test_result,
+            # 快道三字段（2026-11-29）：可对账「这张卡走了快道、全量在后台补」。
+            # ⛔ 快道只换测试子集，不改 ready 合取；deferred 结果落 evidence/deferred_test.json。
+            "risk": str(task.get("risk") or "high"),
+            "fast_lane": bool(locals().get("_fast_ok")),
+            "deferred_full_test": bool(locals().get("_fast_ok")),
             "reviews": review_results,
+            "review_unavailable": [
+                {"command": str(item.get("command"))[:120],
+                 "output": (item["result"].get("output") or "")[:300]}
+                for item in review_unavailable
+            ],
             "review_votes": review_votes,
+            "review_stop_reason": review_stop,
+            "repair_allowed": repair_allowed,
+            "review_failure": review_failure,
+            "review_block": review_block,
+            "review_decisions": review_decisions,
+            "review_fingerprint_drift": review_fp_drift,
             "acceptance_reviews": acceptance_reviews,
+            "approval_policy": task.get("approval_policy", "legacy_all"),
+            "independence": independence,
+            "review_waived": no_review,
+            "warnings": warnings,
+            "attempts": attempts,
             "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
             "escalation": escalation,
+            "feedback": feedback_info,
             "changes": changes,
+            **({"external_changes": external_changes} if external_changes else {}),
             "violations": violations,
+            "gaps": gaps,
             "cost": cost_so_far,
             "cost_source": "caller" if cost_so_far is not None else "unknown",
             "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
@@ -3946,174 +8710,107 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             "attempts_used": attempts_used + len(attempts),
             "attempts_total": len(ledger.get("attempts") or []),
             "updated_at": utc_now(),
-        })
-        log(directory, f"STOP attempts exhausted ({len(attempts)}/{max_attempts}) blocking={blocking_stage}",
-            event="stop", reason="attempts_exhausted", blocking_stage=blocking_stage,
-            attempts_used=len(attempts), max_attempts=max_attempts)
-        # 越界优先于「重试用尽」：改动越过白名单是另一类事故，脚本该分开处理。
-        return EXIT_VIOLATIONS if blocking_stage == "violations" else EXIT_ATTEMPTS
-
-    # 分歧闸（L1）：抽成 evaluate_escalation，停卡路径与正常路径共用同一份诊断。
-    tests_ok = bool(build_result["ok"] and test_result["ok"])
-    escalation = evaluate_escalation(directory, task, worktree_path, attempts, tests_ok,
-                                     review_results, reviews_pass, goal_result, deadline=deadline)
-
-    # 反馈层（2026-11-23 加，可选）：只收建议，⛔ 退出码不计 ready、⛔ 不驱动状态。
-    # 跑完做二次 diff 扫描：worktree 内任何新写入都判 feedback_side_effect——
-    # 反馈阶段唯一允许的落点是任务目录的 evidence/feedback.md（在 worktree 之外）。
-    feedback = task.get("feedback_command")
-    feedback_info = None
-    if feedback:
-        feedback_result = run_stage_command(directory, task, "feedback", feedback, worktree_path,
-                                            counts_toward_ready=False, deadline=deadline)
-        evidence_dir = directory / "evidence"
-        evidence_dir.mkdir(parents=True, exist_ok=True)
-        (evidence_dir / "feedback.md").write_text(
-            "# 反馈（说明性证据，⛔ 非裁决输入）\n\n"
-            f"- task: `{task_id}`\n"
-            f"- exit: {feedback_result['exit']}\n"
-            f"- elapsed: {feedback_result['elapsed_seconds']}s\n\n"
-            "```\n" + (feedback_result["output"] or "").rstrip() + "\n```\n",
-            encoding="utf-8",
-        )
-        post_changes = changed_paths(worktree_path)
-        side_effects = [path for path in post_changes if path not in changes]
-        for path in side_effects:
-            violations.append({"type": "feedback_side_effect", "path": path})
-        feedback_info = {
-            "exit": feedback_result["exit"],
-            "elapsed_seconds": feedback_result["elapsed_seconds"],
-            "side_effects": side_effects,
-            "adopted": False,
         }
-        log(directory, f"feedback exit={feedback_result['exit']} side_effects={len(side_effects)}")
-
-    tests_pass = build_result["ok"] and test_result["ok"]
-    ready = tests_pass and not violations and acceptance_pass and reviews_pass and goal_pass
-
-    if ready:
-        receipt_reason = None
-    elif violations:
-        receipt_reason = "violations"
-    elif not tests_pass:
-        receipt_reason = "tests_fail"
-    elif not acceptance_pass:
-        receipt_reason = "acceptance_vote"
-    elif not reviews_pass:
-        receipt_reason = "reviews_vote"
-    elif not goal_pass:
-        receipt_reason = "goal"
-    else:
-        receipt_reason = "unknown"
-    receipt = {
-        "task_id": task_id,
-        "state": "ready_to_commit" if ready else "stuck",
-        "reason": receipt_reason,
-        "reply": reply_info,
-        "fingerprint": worktree_fingerprint(worktree),
-        "acceptance_fingerprint": acceptance_fingerprint(task),
-        "standard_fingerprint": standard_fingerprint(task),
-        "worktree": worktree,
-        "branch": branch,
-        "implementation": implementation,
-        "build": build_result,
-        "test": test_result,
-        "reviews": review_results,
-        "review_unavailable": [
-            {"command": str(item.get("command"))[:120],
-             "output": (item["result"].get("output") or "")[:300]}
-            for item in review_unavailable
-        ],
-        "review_votes": review_votes,
-        "review_fingerprint_drift": review_fp_drift,
-        "acceptance_reviews": acceptance_reviews,
-        "approval_policy": task.get("approval_policy", "legacy_all"),
-        "independence": independence,
-        "review_waived": no_review,
-        "warnings": warnings,
-        "attempts": attempts,
-        "goal": {"goal": task.get("goal"), "status": goal_status, "check": goal_result},
-        "escalation": escalation,
-        "feedback": feedback_info,
-        "changes": changes,
-        "violations": violations,
-        "cost": cost_so_far,
-        "cost_source": "caller" if cost_so_far is not None else "unknown",
-        "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
-        "cost_ceiling": cost_ceiling,
-        "attempts_used": attempts_used + len(attempts),
-        "attempts_total": len(ledger.get("attempts") or []),
-        "updated_at": utc_now(),
-    }
-    evidence_dir = directory / "evidence"
-    write_receipt(evidence_dir / "receipt.json", receipt, reason=receipt_reason)
-    if feedback_info is None:
-        feedback_line = "none"
-    else:
-        feedback_line = f"exit {feedback_info['exit']}（side_effects {len(feedback_info['side_effects'])}，未采用）"
-    lines = [
-        "# 天明渡航次报告",
-        "",
-        f"- Task: `{task_id}`",
-        f"- State: `{receipt['state']}`",
-        f"- Build: {'PASS' if build_result['ok'] else 'FAIL'}",
-        f"- Test: {'PASS' if test_result['ok'] else 'FAIL'}",
-        f"- Reviews: {'WAIVED（approval_policy=none）' if no_review else ('PASS' if reviews_pass else 'FAIL')}",
-        f"- Acceptance votes: {'WAIVED' if no_review else ('PASS' if acceptance_pass else 'FAIL')}",
-        f"- Goal: `{goal_status}`" + ("" if goal_result is None else f"（exit {goal_result['exit']}）"),
-        f"- Attempts: {len(attempts)}/{max_attempts}",
-        f"- Fingerprint: `{receipt['fingerprint']}`",
-        f"- Escalation: `{escalation['verdict']}`" + (f"（{', '.join(escalation['triggers'])}）" if escalation["triggers"] else ""),
-        f"- Feedback: {feedback_line}",
-        f"- Violations: {len(violations)}",
-    ]
-    # 独立性声明（1.13.0）：⚠️ 弱证据要把话说在前面，⛔ 不许让回执读起来像「多方评审通过」。
-    if independence and independence["level"] == "same_vendor":
-        lines.append(
-            f"- Independence: `same_vendor` ⚠️ {independence['same_vendor_seats']} 席与实现器同一 "
-            "(provider, model)；新进程无上下文买到的是「隔离」，不是独立；本卡放行不含跨厂商证据")
-    elif independence and independence["level"] == "advisory_single_model":
-        lines.append(
-            "- Independence: `advisory_single_model` ⚠️ 单模型串行，评审只作建议、不参与放行；"
-            "放行靠人签字（commit 必须人工确认）")
-    elif independence and independence["level"] == "undeclared":
-        lines.append(
-            "- Independence: `undeclared` 卡上没同时给 reviewer_models 与 sailor_model，未做同源判定")
-    (evidence_dir / "result.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    save_task(repo, task, receipt["state"], evidence=receipt, worktree=worktree, branch=branch)
-    log(directory, f"result {receipt['state']}",
-        event="result", state=receipt["state"], attempts_used=len(attempts),
-        fingerprint=receipt.get("fingerprint"))
-    # 收尾结论另打一份到 stdout：log() 的回显走 stderr（那是日志该去的地方），
-    # 但「这张卡最后怎么了」是命令的返回值，不是过程噪音——CI 和 `| tail` 都只收 stdout。
-    # ⛔ --json 时不打：stdout 要留给那份 JSON。
-    if not as_json:
-        print(f"result {receipt['state']}", flush=True)
-        # 靠岸说明（2026-11-25 用户令）：ready_to_commit 时不能只说「要不要交」——
-        # 那人一定会回头再问「天明渡干了什么、现在这版什么情况」。当场把任务、
-        # 改动、闸门、评审票、检视命令一次摆齐；同时落盘 arrival.md 供事后检视。
-        # ⛔ 只在靠岸时打；stuck 的卡有 result.md + status 细说停因，别混在一起。
-        if receipt["state"] == "ready_to_commit":
-            report = arrival_report(receipt, task)
+        evidence_dir = directory / "evidence"
+        write_receipt(evidence_dir / "receipt.json", receipt, reason=receipt_reason)
+        if feedback_info is None:
+            feedback_line = "none"
+        else:
+            feedback_line = f"exit {feedback_info['exit']}（side_effects {len(feedback_info['side_effects'])}，未采用）"
+        # 2026-11-29 分栏：result.md 只放**可独立核的事实**；评审结论／升级判词／独立性声明
+        # 另写 verdict.md。旧版全塞一份，评审下一轮读到自己的 `- Reviews: FAIL` 就当证据，
+        # 形成循环引用（浮龟卡六轮）。review_bridge 仍剥旧卡里的结论行，双保险。
+        lines = [
+            "# 天明渡航次报告（事实）",
+            "",
+            f"- Task: `{task_id}`",
+            f"- State: `{receipt['state']}`",
+            f"- Build: {'PASS' if build_result['ok'] else 'FAIL'}",
+            f"- Test: {'PASS' if test_result['ok'] else 'FAIL'}",
+            f"- Goal: `{goal_status}`" + ("" if goal_result is None else f"（exit {goal_result['exit']}）"),
+            f"- Attempts: {len(attempts)}/{max_attempts}",
+            f"- Fingerprint: `{receipt['fingerprint']}`",
+            f"- Feedback: {feedback_line}",
+            "",
+            "> 评审结论与独立性声明见 `verdict.md`；本件只列闸门实跑结果，⛔ 不含上一轮评审意见。",
+        ]
+        verdict_lines = [
+            "# 航次结论（不作为下一轮评审证据）",
+            "",
+            f"- Task: `{task_id}`",
+            f"- State: `{receipt['state']}`",
+            f"- Reviews: {'WAIVED（approval_policy=none）' if no_review else ('PASS' if reviews_pass else 'FAIL')}",
+            f"- Acceptance votes: {'WAIVED' if no_review else ('PASS' if acceptance_pass else 'FAIL')}",
+            f"- Escalation: `{escalation['verdict']}`" + (f"（{', '.join(escalation['triggers'])}）" if escalation["triggers"] else ""),
+            f"- Violations: {len(violations)}",
+        ]
+        # 独立性声明（1.13.0）：⚠️ 弱证据要把话说在前面，⛔ 不许让回执读起来像「多方评审通过」。
+        if independence and independence["level"] == "same_vendor":
+            verdict_lines.append(
+                f"- Independence: `same_vendor` ⚠️ {independence['same_vendor_seats']} 席与实现器同一 "
+                "(provider, model)；新进程无上下文买到的是「隔离」，不是独立；本卡放行不含跨厂商证据")
+        elif independence and independence["level"] == "advisory_single_model":
+            verdict_lines.append(
+                "- Independence: `advisory_single_model` ⚠️ 单模型串行，评审只作建议、不参与放行；"
+                "放行靠人签字（commit 必须人工确认）")
+        elif independence and independence["level"] == "undeclared":
+            verdict_lines.append(
+                "- Independence: `undeclared` 卡上没同时给 reviewer_models 与 sailor_model，未做同源判定")
+        verdict_lines.append("")
+        verdict_lines.extend(gaps_section(gaps)[1:])
+        (evidence_dir / "result.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (evidence_dir / "verdict.md").write_text("\n".join(verdict_lines) + "\n", encoding="utf-8")
+        save_task(repo, task, receipt["state"], evidence=receipt, worktree=worktree, branch=branch)
+        log(directory, f"result {receipt['state']}",
+            event="result", state=receipt["state"], attempts_used=len(attempts),
+            fingerprint=receipt.get("fingerprint"))
+        # 收尾结论另打一份到 stdout：log() 的回显走 stderr（那是日志该去的地方），
+        # 但「这张卡最后怎么了」是命令的返回值，不是过程噪音——CI 和 `| tail` 都只收 stdout。
+        # ⛔ --json 时不打：stdout 要留给那份 JSON。
+        if not as_json:
+            print(f"result {receipt['state']}", flush=True)
+            # 靠岸说明（2026-11-25 用户令）：ready_to_commit 时不能只说「要不要交」——
+            # 那人一定会回头再问「天明渡干了什么、现在这版什么情况」。当场把任务、
+            # 改动、闸门、评审票、检视命令一次摆齐；同时落盘 arrival.md 供事后检视。
+            # ⛔ 只在靠岸时打；stuck 的卡有 result.md + status 细说停因，别混在一起。
+            if receipt["state"] == "ready_to_commit":
+                report = arrival_report(receipt, task, directory=directory)
+                try:
+                    (evidence_dir / "arrival.md").write_text(report + "\n", encoding="utf-8")
+                except OSError:
+                    pass  # 报告写不进去不该让靠岸报废
+                print(report, flush=True)
+            # 航海日志（2026-11-25 用户令）：run 靠岸也要有 status 那块船位／星位／天光。
+            # 之前这块只挂在 status 上，run 跑完只有靠岸说明——用户一直说「航海日志没显示」，
+            # 根因就在这里。save_task 刚把最终 state/evidence 写回 task.json，读回来喂给同一块。
+            # ⛔ --json 不打（stdout 留给机器）；--voice plain 时 nautical_block 返回空列表。
             try:
-                (evidence_dir / "arrival.md").write_text(report + "\n", encoding="utf-8")
-            except OSError:
-                pass  # 报告写不进去不该让靠岸报废
-            print(report, flush=True)
-        # 航海日志（2026-11-25 用户令）：run 靠岸也要有 status 那块船位／星位／天光。
-        # 之前这块只挂在 status 上，run 跑完只有靠岸说明——用户一直说「航海日志没显示」，
-        # 根因就在这里。save_task 刚把最终 state/evidence 写回 task.json，读回来喂给同一块。
-        # ⛔ --json 不打（stdout 留给机器）；--voice plain 时 nautical_block 返回空列表。
-        try:
-            final_record = read_json(directory / "task.json")
-            for line in nautical_block(final_record, final_record.get("evidence") or {},
-                                       resolve_sources(final_record, directory),
-                                       read_delivery(directory), label="run"):
-                print(line, flush=True)
-        except (OSError, ValueError):
-            pass  # 航海日志是语气块，读不到不该让靠岸报废
-    if as_json:
-        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+                final_record = read_json(directory / "task.json")
+                for line in nautical_block(final_record, final_record.get("evidence") or {},
+                                           resolve_sources(final_record, directory),
+                                           read_delivery(directory), label="run"):
+                    print(line, flush=True)
+            except (OSError, ValueError):
+                pass  # 航海日志是语气块，读不到不该让靠岸报废
+        if as_json:
+            print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        # 终态自动回收（B1）：只落在真终态（committed／cancelled），⛔ 不碰 ready_to_commit
+        # （那是待签字的一步，收了就没东西可签——理由见 AUTOCLEAN_STATES 上方那段）。
+        # ⛔ 只读日志、不改裁决：回收失败不影响本次返回值。
+        if receipt["state"] in AUTOCLEAN_STATES:
+            try:
+                reclaimed, freed = autoclean_task(repo, task_id)
+                if reclaimed and not as_json:
+                    print("回收  worktree 已收（{}）".format(human_size(freed)), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                log(directory, "autoclean skipped: {}".format(exc))
+    finally:
+        if _lane_record is not None:
+            try:
+                _lane_capacity.release_lane(repo, _lane_record)
+                log(directory, "航道占位已释放", event="lane_released")
+            except Exception as exc:  # noqa: BLE001
+                log(directory, "航道释放异常（进程退出后由死账清理兜底）：%s" % exc)
     if ready:
         return EXIT_OK
     return REASON_EXIT.get(receipt_reason, EXIT_FAIL)
@@ -4155,7 +8852,7 @@ def _vote_line(review_item):
     return "；".join(parts)
 
 
-def arrival_report(receipt, task):
+def arrival_report(receipt, task, directory=None):
     """靠岸说明：把回执里的证据聚成一段人能直接检视的话。
 
     2026-11-25 用户令：货到岸时不能只说「要不要交」——那样人一定会回头再问
@@ -4198,6 +8895,9 @@ def arrival_report(receipt, task):
         f"goal={last.get('goal', 'not_declared')}"
     )
     lines.append(f"轮次  {len(attempts)} 轮；指纹 `{receipt.get('fingerprint', '')}`")
+    gaps = receipt.get("gaps") or []
+    if gaps:
+        lines.append(f"没验  {len(gaps)} 条（不影响放行；逐条在 result.md「没验的」）")
     # 评审票原文：legacy_all 的 reviews 是 list(diff_task 同款)，majority 的在 ["votes"]。
     reviews = receipt.get("reviews") or []
     vote_items = reviews if isinstance(reviews, list) else (reviews.get("votes") or [])
@@ -4207,6 +8907,9 @@ def arrival_report(receipt, task):
     unavailable = receipt.get("review_unavailable") or []
     if unavailable:
         lines.append(f"⚠️ 有 {len(unavailable)} 席没跑成（额度/鉴权）；放行靠的是其余席，")
+
+    if directory is not None:
+        lines.extend(quarantine_notice(directory))
 
     # ④ 怎么检视
     lines.append("检视  diff --task " + task_id + "        看逐文件改动")
@@ -4300,7 +9003,143 @@ def diff_task(repo, task_id, patch=False, as_json=False):
     return 0
 
 
-def commit_task(repo, task_id):
+def quarantine_catches(directory):
+    """读无证渔获台账，供靠岸与 status 提醒；坏行跳过，不影响裁决。"""
+    path = Path(directory) / "evidence" / "quarantine" / "manifest.jsonl"
+    catches = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return catches
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get("path"):
+            catches.append(item)
+    return catches
+
+
+def quarantine_notice(directory, heading="无证渔获"):
+    """人读提醒：越界不放行，但质量与潜在价值必须让用户看见。"""
+    catches = quarantine_catches(directory)
+    if not catches:
+        return []
+    lines = [f"{heading}  {len(catches)} 件（无证捕捞已拦，未进本次提交；有时会有意外惊喜）"]
+    for item in catches[-5:]:
+        quality = (item.get("quality") or {}).get("one_line") or "质量待核"
+        lines.append(f"      · {item.get('path')}｜{quality}")
+        target = item.get("diff") or item.get("archive")
+        if target:
+            lines.append(f"        查看  {target}")
+    if len(catches) > 5:
+        lines.append(f"      其余 {len(catches) - 5} 件见 evidence/quarantine/manifest.jsonl")
+    lines.append("      存档不等于采纳；要收进哪件，请查看后明确选择。")
+    return lines
+
+
+def _block_and_archive(directory, repo_root, path, reason, record):
+    """拦下一个越界/受保护的改动：**先存档，再抛**。
+
+    2026-11-28 用户令：「对于你觉得超出修改范围、应该拦下的内容，有一个存档
+    （不要全部自动删除），然后提醒用户有个违规修改，但是质量如何如何，
+    达到了什么什么效果（简述），需要查看吗？」
+
+    判据：**违规 ≠ 无价值。** 裁决照旧（不签、不提交），但被拦的东西要留证——
+    删了就没有第二次判断的机会；而实测有些「违规改动」本身写得比原版好
+    （61127LD 的 check.yml：把硬编码 114 改成现读+地板，方向是对的）。
+
+    ⛔ 存档不是放行：回执里仍记 violations，卡仍停在 stuck。
+    ⛔ 存档失败不许顶掉裁决：拦还是要拦，只是少一份证据。
+    """
+    try:
+        import quarantine as _q
+        rec = _q.quarantine(directory / "evidence", repo_root, path, reason,
+                            note=f"卡 {record.get('id')} 的 {reason}")
+        q = rec.get("quality") or {}
+        # 一行提醒：说清「拦了什么、质量如何、怎么查看」
+        log(directory,
+            "⛔ 无证捕捞：拦下一件无证渔获（%s）：%s｜%s｜存档 %s（要看：cat %s）"
+            % ("受保护路径" if reason == "protected_path" else "越界",
+               path, q.get("one_line") or "无显著特征",
+               rec.get("archive") or "（仅 diff）",
+               rec.get("diff") or rec.get("archive") or "-"))
+        return rec
+    except Exception as exc:  # noqa: BLE001
+        log(directory, "存档失败（裁决不受影响，仍拦）：%s" % exc)
+        return None
+
+
+def _external_commit_roots(record):
+    """从 `allowed_paths` 反推「改动实际落在哪个 git 仓」。
+
+    2026-11-28 加：`allowed_paths` 全在 `--repo` 之外时，worktree 里没有改动，
+    commit 必须去目标仓做。这里只负责**找仓**，⛔ 不做白名单判断（那在调用方逐路径做）。
+
+    返回去重后的 git 仓根列表，按 allowed_paths 出现顺序。
+
+    ⚠️ 2026-11-28 修：mirror 卡实测把**主仓**（`~/dia-skills`）也算了进来——
+    因为它的 `allowed_paths` 里有 `skills/浮龟Vudgio/` 这类主仓内的路径。
+    主仓的改动是宿主改引擎留下的，⛔ 不该被这张卡顺手提交。
+    判据：主仓由调用方传入并排除（见 commit_task 里的 `_repo_root` 过滤）。
+    """
+    roots = []
+    for p in record.get("allowed_paths") or []:
+        path = Path(str(p))
+        # 逐级上溯找 .git（限 6 层，⛔ 不扫到根）
+        for base in [path, *path.parents[:6]]:
+            if (base / ".git").exists():
+                if base not in roots:
+                    roots.append(base)
+                break
+    return roots
+
+
+def _write_delivery_state(record_path, record, commit_result, land_result, external_repo=False):
+    if isinstance(commit_result, list):
+        commit_result = {"commits": commit_result}
+    elif isinstance(commit_result, str) and commit_result.strip().lower() not in {
+            "", "none", "skip", "skipped", "not_run", "not-run"}:
+        commit_result = {"commit": commit_result}
+    projection = runtime_policy.delivery_projection(commit_result, land_result, external_repo=external_repo)
+    record["commit_status"] = projection["commit"]
+    record["land_status"] = projection["land"]
+    record["delivery"] = projection
+    write_json(record_path, record)
+    return projection
+
+
+def _commit_entries(value):
+    if not isinstance(value, list):
+        return []
+    return [dict(item) for item in value
+            if isinstance(item, dict) and item.get("repo") and item.get("commit")]
+
+
+def _finalize_external_commits(repo, directory, record_path, record, worktree, done):
+    record["commits"] = done
+    record["commit"] = ",".join(str(item["commit"]) for item in done)
+    _write_delivery_state(record_path, record, done, "not_applicable", external_repo=True)
+    save_task(repo, record, "committed", worktree=str(worktree), branch=record.get("branch"))
+    try:
+        index_path = repo / DEFAULT_STORE / "tasks.json"
+        index = read_json(index_path)
+        for entry in index.get("tasks") or []:
+            if entry.get("id") == record["id"]:
+                entry["state"] = "committed"
+                entry["commit"] = record["commit"]
+        write_json(index_path, index)
+    except (OSError, ValueError, TypeError) as exc:
+        log(directory, f"index sync skipped: {exc}")
+    section("入港", "commit")
+    print("%s：已提交 %d 个目标仓（%s）  [committed]"
+          % (record["id"], len(done), record["commit"]))
+    print(f"{record['id']}：未接入 --repo 正本；改动不在本仓任务分支上，请在各目标仓按自己的流程接入。")
+    return 0
+
+
+def commit_task(repo, task_id, message=None, land=None):
     directory = task_dir(repo, task_id)
     record_path = directory / "task.json"
     if not record_path.exists():
@@ -4308,64 +9147,566 @@ def commit_task(repo, task_id):
     record = read_json(record_path)
     if record.get("state") != "ready_to_commit":
         raise RuntimeError("task is not ready_to_commit")
+    prior_done = _commit_entries(record.get("commits"))
     worktree = Path(record["worktree"])
     if not worktree.exists():
         raise RuntimeError("worktree is missing")
-    changes = changed_paths(worktree)
+    # 2026-11-28 修：worktree 里的引擎过程件（loop.jsonl／loop.log／evidence/ 回执）
+    # 不是实现器的改动，⛔ 不该进提交闸。与 scan_violations 用同一份判据。
+    changes = [c for c in changed_paths(worktree) if not _is_engine_artifact(c)]
+    # 61127MA：忽略规则继承自主仓时，__pycache__ 也可能出现在 changed_paths；
+    # 与 scan_violations 共用 `_is_tool_cache`（一处定义、两处共用），
+    # ⛔ 不提交、⛔ 不判业务越界。
+    changes = [c for c in changes if not _is_tool_cache(c)]
+    # 2026-11-28 修（三张卡全撞上）：`allowed_paths` 全在 `--repo` **之外**时，
+    # worktree 里永远没有改动 —— 因为改的是另一个仓（`~/gitty/L4ST-afk` 等），
+    # worktree 只是主仓的检出。旧版在这里直接 `raise no changes to commit`，
+    # 于是这三张卡全都「commit 不起来只好手工 git commit」。
+    # 修法：worktree 无改动时，回落到**目标仓**（allowed_paths 里那些仓的 git 根）。
+    # ⛔ 不是放宽白名单：下面逐路径的 allowed_paths / protected_paths 检查照旧。
+    commit_root = worktree
+    multi_roots = []
     if not changes:
+        # ⛔ 排除主仓本身：它的改动是宿主改引擎留下的，不该被这张卡顺手提交。
+        _repo_root = Path(repo).resolve()
+        targets = [r for r in _external_commit_roots(record)
+                   if r.resolve() != _repo_root]
+        # 多仓卡（如 mirror 那张改 5 个镜像仓）：逐仓提交，⛔ 只提第一个。
+        # ⚠️ 2026-11-28 修：`changed_paths` 返回的是**相对路径**（`AGENTS.md`），
+        # 而 `allowed_paths` 是**绝对路径**（`/Users/nath/gitty/L4ST-afk/AGENTS.md`），
+        # `is_within` 比不中 ⇒ 每张卡都 `outside allowlist: AGENTS.md` 卡死。
+        # 这里统一拼成绝对路径再比（⛔ 不改 is_within 的语义，它按前缀比是对的）。
+        def _abs(root, names):
+            # ⛔ 不用 .resolve()：macOS 上 /var 是 /private/var 的符号链接，
+            # resolve 会把路径改写成 /private/var/...，而卡上的 allowed_paths 写的是 /var/...
+            # ⇒ is_within 前缀比不中 ⇒ 每张卡都 `outside allowlist`（2026-11-28 实测踩到）。
+            # 只用 os.path.normpath 做纯字符串归一（去 ./、折叠 ..），不碰符号链接。
+            out = []
+            for n in names:
+                p = n if os.path.isabs(n) else str(Path(root) / n)
+                out.append(os.path.normpath(p))
+            return out
+
+        pending = [(r, _abs(r, changed_paths(r))) for r in targets]
+        pending = [(r, ch) for r, ch in pending if ch]
+        if len(pending) > 1 or (pending and prior_done):
+            multi_roots = pending
+            log(directory, "worktree 无改动；目标仓 %d 个都要提：%s"
+                % (len(pending), ", ".join(str(r) for r, _ in pending)))
+        elif pending:
+            commit_root, changes = pending[0]
+            log(directory, "worktree 无改动，改在目标仓 %s（allowed_paths 在 --repo 之外）"
+                % commit_root)
+    if not changes and not multi_roots:
+        if prior_done:
+            return _finalize_external_commits(
+                repo, directory, record_path, record, worktree, prior_done)
         raise RuntimeError("no changes to commit")
+
+    # 多仓：逐仓 add+commit，最后记一个总回执（每仓的短 sha 都写进 record["commits"]）
+    if multi_roots:
+        body0 = message or f"aurora: {record.get('name') or task_id}"
+        done = [dict(item) for item in prior_done]
+        for root, ch in multi_roots:
+            for path in ch:
+                if not is_within(path, record["allowed_paths"]):
+                    _block_and_archive(directory, root, path, "outside_allowlist", record)
+                    raise RuntimeError(f"outside allowlist: {path}")
+                if is_within(path, record["protected_paths"]):
+                    _block_and_archive(directory, root, path, "protected_path", record)
+                    raise RuntimeError(f"protected path: {path}")
+            rel = [os.path.relpath(x, str(root)) for x in ch]
+            a = run_git(root, "add", "--", *rel)
+            if a.returncode != 0:
+                raise RuntimeError(f"{root}: {a.stderr.strip()}")
+            mf = directory / ("commit-message-%s.txt" % root.name)
+            mf.write_text(body0 if body0.endswith("\n") else body0 + "\n", encoding="utf-8")
+            c = run_git(root, "commit", "-F", str(mf))
+            if c.returncode != 0:
+                raise RuntimeError(f"{root}: {c.stderr.strip()}")
+            sha = (run_git(root, "rev-parse", "--short", "HEAD").stdout or "").strip()
+            if not sha:
+                sha = (c.stdout or "").strip().splitlines()[0] if (c.stdout or "").strip() else ""
+            if not sha:
+                raise RuntimeError(f"{root}: commit succeeded but no sha was reported")
+            done.append({"repo": str(root), "commit": sha, "files": len(ch)})
+            record["commits"] = done
+            write_json(record_path, record)
+            log(directory, "committed %s @ %s（%d 文件）" % (root.name, sha, len(ch)))
+        return _finalize_external_commits(
+            repo, directory, record_path, record, worktree, done)
     # 验收指纹对账：ready_to_commit 之后再动 worktree，提交的就不是验收过的东西（2026-11-23 补）
     reviewed = (record.get("evidence") or {}).get("fingerprint")
-    if reviewed and worktree_fingerprint(worktree) != reviewed:
+    # 指纹只对 worktree 有意义：目标仓（allowed_paths 在 --repo 之外）没有验收指纹可比。
+    if commit_root == worktree and reviewed and worktree_fingerprint(worktree) != reviewed:
         raise RuntimeError("content_changed_after_review: worktree 内容与验收时的指纹不一致；"
                            "先 run --resume 重验，别直接 commit")
-    for path in ignored_paths(worktree):
-        if not any(is_within(path, root) for root in record["allowed_paths"]):
+    # 2026-12-01（61128VG 实测）：`ignored_paths()` 返回**相对路径**（`cli-anything/x/internal-reviews/`），
+    # 而卡上 allowed_paths 是**绝对路径**；直接比前缀永远不中 ⇒ 明明在白名单内的被忽略目录
+    # 也被判 `ignored_path_outside_allowlist`，提交卡死。与下面 changes 循环同一修法：
+    # 先拼主仓再比，⛔ 不拼 worktree。
+    for path in ignored_paths(commit_root):
+        _probe = path if os.path.isabs(path) else os.path.normpath(str(Path(repo) / path))
+        if not (any(is_within(_probe, root) for root in record["allowed_paths"])
+                or any(is_within(path, root) for root in record["allowed_paths"])):
             raise RuntimeError(f"ignored_path_outside_allowlist: {path}")
     for path in changes:
-        if not any(is_within(path, record["allowed_paths"]) for path_root in record["allowed_paths"]):
-            raise RuntimeError("outside allowlist")
-        if any(is_within(path, record["protected_paths"]) for protected in record["protected_paths"]):
-            raise RuntimeError("protected path")
-    add = run_git(worktree, "add", "--", *changes)
+        # 61127MA：与 scan_violations 同一判据——changed_paths 是相对路径，
+        # 卡上 allowed/protected 常是主仓绝对路径；提交闸也必须先拼主仓再比，
+        # ⛔ 不把 worktree 拼进去（那永远对不上主仓白名单）。
+        _probe = path if os.path.isabs(path) else os.path.normpath(str(Path(repo) / path))
+        # 2026-11-27 修：这里原写 `for path_root in ...`，生成器变量叫 path_root、表达式里用的却是
+        # `root` ⇒ 每次 commit 必 NameError。之前几张卡都「commit 不起来只好手工 git commit」，
+        # 根因就是这一行，不是交互终端的问题。
+        # is_within 的第二个参数是**白名单列表**：传字符串会按字符迭代，等于把每个字母当根，
+        # 那样 `b.txt` 里的 `b` 就成了允许根——漏判比报错更危险。
+        if not (is_within(_probe, record["allowed_paths"]) or is_within(path, record["allowed_paths"])):
+            _block_and_archive(directory, commit_root, path, "outside_allowlist", record)
+            raise RuntimeError(f"outside allowlist: {path}")
+        if is_within(_probe, record["protected_paths"]) or is_within(path, record["protected_paths"]):
+            _block_and_archive(directory, commit_root, path, "protected_path", record)
+            raise RuntimeError(f"protected path: {path}")
+    rel_changes = [os.path.relpath(x, str(commit_root)) if os.path.isabs(x) else x
+                   for x in changes]
+    add = run_git(commit_root, "add", "--", *rel_changes)
     if add.returncode != 0:
         raise RuntimeError(add.stderr.strip())
-    message = f"aurora: {record['name'] if 'name' in record else task_id}"
-    commit = run_git(worktree, "commit", "-m", message)
+    body = message or f"aurora: {record['name'] if 'name' in record else task_id}"
+    # 用 -F 落临时文件传正文：`-m` 里带反引号/换行会被 shell 解释（2026-11-27 手工提交绕的坑）。
+    msg_file = directory / "commit-message.txt"
+    msg_file.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
+    commit = run_git(commit_root, "commit", "-F", str(msg_file))
     if commit.returncode != 0:
         raise RuntimeError(commit.stderr.strip())
+    short = (run_git(commit_root, "rev-parse", "--short", "HEAD").stdout or "").strip()
+    record["commit"] = short
     save_task(repo, record, "committed", worktree=str(worktree), branch=record.get("branch"))
+    # 索引同步：以前只改 task.json，`.aurora/tasks.json` 里那张卡停在上一个状态，
+    # 人只能两份文件手改对齐（2026-11-27 六张卡全这么过来的）。
+    try:
+        index_path = repo / DEFAULT_STORE / "tasks.json"
+        index = read_json(index_path)
+        for entry in index.get("tasks") or []:
+            if entry.get("id") == task_id:
+                entry["state"] = "committed"
+                entry["commit"] = short
+        write_json(index_path, index)
+    except (OSError, ValueError, TypeError) as exc:
+        log(directory, f"index sync skipped: {exc}")
     head = commit.stdout.strip().splitlines()[0] if commit.stdout.strip() else "ok"
-    log(directory, f"committed {head}")
-    short = (run_git(worktree, "rev-parse", "--short", "HEAD").stdout or "").strip()
+    log(directory, f"committed {short or head}")
     section("入港", "commit")
-    print(f"{task_id}：已提交 {short or head}  [committed]")
+    print(f"{task_id}：已提交 {short or head} 到任务分支 {record.get('branch') or '?'}  [committed]")
+    if commit_root == worktree:
+        outcome = auto_land(repo, task_id, directory, enabled=(land is not False))
+        record = read_json(record_path)
+        _write_delivery_state(record_path, record, short, outcome)
+        if outcome in ("blocked", "skipped"):
+            print(f"{task_id}：提交成功，但尚未接入正本；分支已保留，处理后重跑 "
+                  f"`aurora land --task {task_id}`。 [delivery=partial]")
+            return EXIT_DELIVERY_PARTIAL
+    else:
+        _write_delivery_state(record_path, record, short, "not_applicable", external_repo=True)
+        print(f"{task_id}：未接入 --repo 正本；改动已提交到外部仓 {commit_root}。 [delivery=complete]")
     return 0
 
 
-def worktree_dirty_files(worktree_path):
+def autocommit_task(repo, task_id, message=None, land=None):
+    """自动提交（2026-11-29 教师令折中案）：只在条件全满足时替人按下那颗签字钮。
+
+    ⛔ 不改 commit_task 的任何判据——它仍逐路径查白名单/保护路径、指纹对账、
+    工具缓存过滤；这里只做「这张卡是否被授权自动提交 + 是否落在 git 管辖内」的
+    前置闸门，过了就调同一个 commit_task。默认提交后就地接入正本；⛔ 没有 push 入口。
+
+    授权条件（全满足才提交，否则返回 3 并说清缺哪条）：
+      1. 卡上显式 `auto_commit: true`（默认 false，签字闸不动）
+      2. `risk: low`（低风险；高风险的卡别想借自动提交绕过复核）
+      3. 状态 ready_to_commit（四证据已由 run_task 判定全绿）
+      4. 无外部仓改动（allowed_paths 指向的仓排除主仓后为空——那些 commit_task 会去
+         外部仓提交，超出「git 能回滚」的本地语境，⛔ 交给人工签字）
+      5. 工作区有实际业务改动（没东西可提交不算成功）
+    """
+    directory = task_dir(repo, task_id)
+    record_path = directory / "task.json"
+    if not record_path.exists():
+        print("autocommit: 任务不存在", file=sys.stderr)
+        return 3
+    record = read_json(record_path)
+    refused = []
+    if record.get("auto_commit") is not True:
+        refused.append("卡未声明 auto_commit: true（这是签字闸的显式豁免，默认不给）")
+    if str(record.get("risk") or "high").lower() != "low":
+        refused.append("risk 不是 low（自动提交只给低风险卡）")
+    if record.get("state") != "ready_to_commit":
+        refused.append(f"状态是 {record.get('state')}，不是 ready_to_commit（四证据未全绿）")
+    _repo_root = Path(repo).resolve()
+    external = [r for r in _external_commit_roots(record) if r.resolve() != _repo_root]
+    if external:
+        refused.append("改动落在外部仓（%s）⇒ 超出本地 git 回滚语境，请人工签字"
+                       % ", ".join(str(r) for r in external[:3]))
+    worktree = Path(record.get("worktree") or "")
+    if not worktree.exists():
+        refused.append("worktree 不存在")
+    else:
+        changes = [c for c in changed_paths(worktree)
+                   if not _is_engine_artifact(c) and not _is_tool_cache(c)]
+        if not changes:
+            refused.append("worktree 没有可提交的业务改动")
+    if refused:
+        for reason in refused:
+            print("autocommit 拒：" + reason, file=sys.stderr)
+        log(directory, "AUTOCOMMIT_DECLINED " + "；".join(refused), event="autocommit_declined")
+        return 3
+    # 全过：记下这是自动签字，再走同一个 commit_task（判据零改动）。
+    log(directory, "AUTOCOMMIT 条件全满足，替人签字提交并默认接入正本（⛔ 不 push）",
+        event="autocommit_granted")
+    rc = commit_task(repo, task_id, message=message, land=land)
+    if rc in (0, EXIT_DELIVERY_PARTIAL):
+        _final = read_json(record_path)
+        _worktree = shlex.quote(str(_final.get("worktree") or ""))
+        _landed = _final.get("landed") or {}
+        _commit = str(_final.get("commit") or "")
+        _this_landed = any(_commit.startswith(str(done)) or str(done).startswith(_commit)
+                           for done in (_landed.get("commits") or []) if done)
+        if _this_landed:
+            _undo = f"git -C {shlex.quote(str(repo))} revert {shlex.quote(str(_landed['head']))}"
+            _where = "已接入正本"
+        else:
+            _undo = f"git -C {_worktree} reset --soft HEAD~1"
+            _where = "仅提交到任务分支，尚未接入正本"
+        log(directory, f"自动提交完成 sha={_final.get('commit') or '?'}；{_where}；撤销：{_undo}",
+            event="autocommit_done")
+        print(f"提示：自动提交完成（{_where}），⛔ 没有 push；要撤回：{_undo}")
+    return rc
+
+
+# ── 落地 land：把卡上已提交的活直接接入正本（2026-11-30 教师令）──────────────
+#
+# 现场：`commit` 只往 worktree 的分支上提交，卡进 `committed` 就停在那里，正本
+#（`--repo` 当前检出的那条分支）永远看不到这批活。2026-11-29 那批来雪亭互学改进
+# 就卡在 `aurora/mutual-learning-lescio-p1` 上：隔天要人先认出「这笔在哪」，再看
+#「能不能整支合」——而那条分支还混着别的卡，最后只能手工挑 20 个文件搬进正本。
+#
+# 修法：提交之后就地 cherry-pick 进正本（默认开，`AURORA_NO_LAND=1` 或卡上
+# `land: false` 关掉）。三条不硬来的边界：
+#   ① 正本暂存区有任何未提交改动 ⇒ 不动（cherry-pick 与别人的手工暂存会互相污染）；
+#   ② 这批要改的文件正是正本里未提交的脏文件 ⇒ 不动（会把别人的活卷进提交）；
+#   ③ cherry-pick 冲突 ⇒ `--abort` 回滚干净、分支原样保留，报「可解冲突后 aurora land」。
+# ⛔ 不做 merge、⛔ 不强推、⛔ 不回滚别人的提交；落完只改 task.json 的 `landed` 字段，
+# 状态仍是 `committed`（状态机不为这个功能新增一态）。
+
+
+def _porcelain_paths(repo):
+    """`git status --porcelain` 拆成 (暂存区改动, 工作区未暂存改动)。⛔ 只读。"""
+    result = run_git(repo, "status", "--porcelain")
+    staged, unstaged = [], []
+    if result.returncode != 0:
+        return staged, unstaged
+    for line in (result.stdout or "").splitlines():
+        if not line.strip() or len(line) < 4:
+            continue
+        code, path = line[:2], line[3:].strip()
+        if " -> " in path:  # 重命名：取新路径
+            path = path.split(" -> ", 1)[1].strip()
+        if code.strip() == "??":  # 未跟踪不算脏到这里：land 只看会不会互相覆盖
+            continue
+        if code[0] not in "  ":
+            staged.append(path)
+        elif code[1] not in "  ":
+            unstaged.append(path)
+    return staged, unstaged
+
+
+def _branch_only_commits(repo, branch):
+    """分支上相对正本 HEAD 的独有提交（旧→新）。返回 (分叉点, [sha])。⛔ 只读。"""
+    base = run_git(repo, "merge-base", "HEAD", branch)
+    if base.returncode != 0:
+        raise RuntimeError(f"merge-base failed: {(base.stderr or '').strip()}")
+    point = (base.stdout or "").strip()
+    if not point:
+        raise RuntimeError("merge-base 空：正本 HEAD 与分支没有共同祖先")
+    listed = run_git(repo, "rev-list", "--reverse", "{}..{}".format(point, branch))
+    if listed.returncode != 0:
+        raise RuntimeError(f"rev-list failed: {(listed.stderr or '').strip()}")
+    return point, [x for x in (listed.stdout or "").split() if x]
+
+
+def _pending_commits(repo, branch, landed_commits=()):
+    """分支上尚未接入正本的提交（patch-id 等价或已登记落地均跳过）。
+
+    为什么不用 `rev-list base..branch`：落地之后正本 HEAD 前进，分叉点没变，
+    那串提交仍然「独有」——第二次 land 会把同一份改动再 cherry-pick 一遍。
+    `git cherry` 按 patch-id 比；手工解冲突会改变 patch-id，另用 landed 账去重。
+    """
+    result = run_git(repo, "cherry", "HEAD", branch)
+    if result.returncode != 0:
+        raise RuntimeError(f"git cherry failed: {(result.stderr or '').strip()}")
+    landed_commits = [str(sha) for sha in landed_commits if sha]
+    pending = []
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("+"):
+            sha = line.split()[1]
+            if not any(sha.startswith(done) or done.startswith(sha) for done in landed_commits):
+                pending.append(sha)
+    return pending
+
+
+def _commits_paths(repo, commits):
+    """这批待接入提交一共碰了哪些文件（相对仓根的路径集合）。⛔ 只读。"""
+    paths = set()
+    for sha in commits:
+        result = run_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
+        if result.returncode != 0:
+            raise RuntimeError(f"diff-tree failed: {(result.stderr or '').strip()}")
+        paths.update(x for x in (result.stdout or "").splitlines() if x.strip())
+    return paths
+
+
+def land_task(repo, task_id, as_json=False, quiet=False):
+    """把这张卡已提交的活 cherry-pick 进正本当前分支。返回 0 成功／3 前置未满足。"""
+    directory = task_dir(repo, task_id)
+    record_path = directory / "task.json"
+    if not record_path.exists():
+        raise FileNotFoundError("task not initialized")
+    record = read_json(record_path)
+    branch = record.get("branch")
+    if not branch:
+        raise RuntimeError("这张卡没有本仓分支（改动在外部仓的卡，落地走那家仓自己的流程）")
+    landed = record.get("landed") or {}
+    base, _all = _branch_only_commits(repo, branch)
+    commits = _pending_commits(repo, branch, landed.get("commits") or [])
+    payload = {"task": task_id, "branch": branch, "base": base[:7], "commits": []}
+
+    if not commits:
+        payload["result"] = "already"
+        payload["note"] = ("正本已接入这批改动（上次接入 %s），无需重复接入"
+                           % (landed.get("head") or "?")) if landed \
+            else "正本已接入等价改动，无需重复接入"
+        payload["delivery"] = _write_delivery_state(
+            record_path, record, record.get("commit") or "skipped", "already")
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        elif not quiet:
+            print(f"{task_id}：{payload['note']}")
+        return 0
+
+    staged, unstaged = _porcelain_paths(repo)
+    if staged:
+        payload["result"] = "blocked"
+        payload["reason"] = "正本暂存区有未提交改动：%s" % ", ".join(staged[:6])
+        log(directory, "land blocked: repo index dirty (%d)" % len(staged), event="land_blocked")
+        payload["delivery"] = _write_delivery_state(
+            record_path, record, record.get("commit") or "skipped", "blocked")
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"{task_id}：落地未执行——{payload['reason']}。"
+                  f"先把正本那几处提交或 stash 掉，再 `aurora land --task {task_id}`",
+                  file=sys.stderr)
+        return 3
+
+    touched = _commits_paths(repo, commits)
+    overlap = sorted(touched & set(unstaged))
+    if overlap:
+        payload["result"] = "blocked"
+        payload["reason"] = "正本里这些文件有未提交改动：%s" % ", ".join(overlap[:6])
+        log(directory, "land blocked: overlap with dirty (%s)" % ", ".join(overlap[:6]),
+            event="land_blocked")
+        payload["delivery"] = _write_delivery_state(
+            record_path, record, record.get("commit") or "skipped", "blocked")
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"{task_id}：落地未执行——{payload['reason']}。", file=sys.stderr)
+            for path in overlap[:20]:
+                print(f"    {path}", file=sys.stderr)
+            print(f"  分支 {branch} 原样保留；处理完正本再 `aurora land --task {task_id}`",
+                  file=sys.stderr)
+        return 3
+
+    for sha in commits:
+        picked = run_git(repo, "cherry-pick", sha)
+        if picked.returncode != 0:
+            aborted = run_git(repo, "cherry-pick", "--abort")
+            if aborted.returncode != 0:
+                run_git(repo, "cherry-pick", "--quit")
+            payload["result"] = "blocked"
+            payload["conflict"] = sha[:7]
+            payload["reason"] = "cherry-pick %s 冲突，已 abort：%s" % (
+                sha[:7], (picked.stderr or "").strip().splitlines()[-1:] or "")
+            log(directory, "land conflict at %s（当前提交已 abort，此前接入点已落账）" % sha[:7],
+                event="land_conflict")
+            record = read_json(record_path)
+            payload["delivery"] = _write_delivery_state(
+                record_path, record, record.get("commit") or "skipped", "blocked")
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                retained = "；此前已接入提交保留" if payload["commits"] else ""
+                print(f"{task_id}：接入冲突（{sha[:7]}），当前冲突提交已回滚{retained}，"
+                      f"分支 {branch} 原样保留。", file=sys.stderr)
+                print(f"  正路子：在 worktree 里 `git rebase HEAD` 到正本，或手工解完再 "
+                      f"`aurora land --task {task_id}`", file=sys.stderr)
+            return 3
+        short = (run_git(repo, "rev-parse", "--short", sha).stdout or "").strip() or sha[:7]
+        payload["commits"].append(short)
+        head = (run_git(repo, "rev-parse", "--short", "HEAD").stdout or "").strip()
+        record = read_json(record_path)
+        record["landed"] = {"branch": branch, "base": (landed.get("base") or base[:7]),
+                            "commits": list(dict.fromkeys(
+                                [*(landed.get("commits") or []), *payload["commits"]])),
+                            "head": head, "at": utc_now()}
+        _write_delivery_state(record_path, record, record.get("commit") or "skipped", "blocked")
+        log(directory, "land checkpoint %s @ %s" % (short, head), event="land_checkpoint")
+
+    head = (run_git(repo, "rev-parse", "--short", "HEAD").stdout or "").strip()
+    record = read_json(record_path)  # 重读：cherry-pick 期间别拿旧 record 覆盖别的字段
+    record["landed"] = {"branch": branch, "base": (landed.get("base") or base[:7]),
+                        "commits": list(dict.fromkeys(
+                            [*(landed.get("commits") or []), *payload["commits"]])),
+                        "head": head, "at": utc_now()}
+    payload["delivery"] = _write_delivery_state(
+        record_path, record, record.get("commit") or "skipped", "landed")
+    save_task(repo, record, record.get("state") or "committed", branch=branch)
+    log(directory, "landed into 正本 %s（%d 提交，来自 %s）"
+        % (head, len(payload["commits"]), branch), event="landed")
+    payload["result"] = "landed"
+    payload["head"] = head
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    elif not quiet:
+        # 卡是消耗品（写卡六）：收工这行捎带一句判据上提，免得「卡里新立的边界」随卡一起烂在 .aurora 里。
+        log(directory, f"岸上收工：已接入正本 {head}（{len(payload['commits'])} 个提交，cherry-pick 自 {branch}）；"
+                       "判据记得上提 references（卡本身不入库）",
+            event="host_land", head=head, commits=len(payload["commits"]))
+        print(f"{task_id}：已接入正本 {head}（{len(payload['commits'])} 个提交，cherry-pick 自 {branch}）")
+    return 0
+
+
+def auto_land(repo, task_id, directory, enabled=True, quiet=False):
+    """提交之后的自动落地；返回 landed／already／skipped／blocked，不连坐已成功的提交。"""
+    branch = (read_json(directory / "task.json").get("branch") or "?")
+    retry = f"aurora land --task {task_id}"
+    if not enabled:
+        reason = "--no-land"
+        log(directory, f"land skipped: {reason}", event="land_skipped")
+        if not quiet:
+            print(f"{task_id}：按 {reason} 仅提交到任务分支 {branch}，未接入正本；接入：`{retry}`")
+        return "skipped"
+    if os.environ.get("AURORA_NO_LAND") == "1":
+        reason = "AURORA_NO_LAND=1"
+        log(directory, f"land skipped: {reason}", event="land_skipped")
+        if not quiet:
+            print(f"{task_id}：按 {reason} 仅提交到任务分支 {branch}，未接入正本；接入：`{retry}`")
+        return "skipped"
+    try:
+        record = read_json(directory / "task.json")
+    except (OSError, ValueError):
+        record = {}
+    if record.get("land") is False:
+        reason = "卡上 land=false"
+        log(directory, f"land skipped: {reason}", event="land_skipped")
+        if not quiet:
+            print(f"{task_id}：按 {reason} 仅提交到任务分支 {branch}，未接入正本；接入：`{retry}`")
+        return "skipped"
+    try:
+        if land_task(repo, task_id, quiet=quiet) != 0:
+            return "blocked"
+        record = read_json(directory / "task.json")
+        head = (run_git(repo, "rev-parse", "--short", "HEAD").stdout or "").strip()
+        return "landed" if (record.get("landed") or {}).get("head") == head else "already"
+    except Exception as exc:  # noqa: BLE001 —— 落地失败只记一笔，别把提交判成失败
+        print(f"{task_id}：落地跳过：{exc}（分支仍在，可 `{retry}`）", file=sys.stderr)
+        log(directory, f"land blocked: {exc}", event="land_blocked")
+        return "blocked"
+
+
+def worktree_is_sparse(worktree_path):
+    """这个 worktree 是不是稀疏检出的（B4b，2026-11-27 加）。⛔ 只读。"""
+    if not worktree_path or not Path(worktree_path).exists():
+        return False
+    result = run_git(Path(worktree_path), "config", "--bool", "core.sparseCheckout")
+    return result.returncode == 0 and (result.stdout or "").strip() == "true"
+
+
+def worktree_dirty_files(worktree_path, base=None):
     """worktree 里有未提交改动吗？返回文件清单（空列表＝干净）。
 
     2026-11-24 加（D3）。防的事故：`git worktree remove --force` 会连未提交改动一起丢，
     而人往往不知道里面还有东西——夜间跑完，早上 clean 一下，昨天的半成品就没了。
     ⛔ 只读，不碰盘。
+
+    2026-11-27 补两条（B4b，稀疏检出后必须与全量判定一致）：
+      ① **未跟踪目录要展开**（`-uall`）：稀疏 worktree 里新写的子树默认会被折叠成一行
+         `?? dir/`，看着是一行、实际可能是一整棵新目录；展开后才能与全量的判定对齐。
+      ② **已提交但未合入的改动也算脏**（给了 `base` 时）：稀疏 worktree 里文件没检出
+         不代表没改过——agent 完全可以 `sparse-checkout add` 后改了再 commit。
+         只看 `status` 会把这种 worktree 误判成「干净」而回收掉，连分支一起删掉。
+         `base` 必须是**分叉点**（merge-base），不是 worktree 自己的 HEAD——
+         `HEAD..HEAD` 永远是 0，拿它当基线等于没查。
+         ⛔ `base` 由调用方按 state 决定给不给：`committed` 的卡本来就要保留分支，
+         那时「有提交」是正常态，不该当脏。
     """
     if not worktree_path or not Path(worktree_path).exists():
         return []
-    result = run_git(Path(worktree_path), "status", "--porcelain")
+    path = Path(worktree_path)
+    result = run_git(path, "status", "--porcelain", "-uall")
     if result.returncode != 0:
         # 读不出状态时按「脏」处理：宁可不动，也不要盲删。
         return ["<status unreadable: " + (result.stderr or "").strip()[:200] + ">"]
-    return [line for line in (result.stdout or "").splitlines() if line.strip()]
+    dirty = [line for line in (result.stdout or "").splitlines() if line.strip()]
+    if base:
+        ahead = run_git(path, "rev-list", "--count", "{}..HEAD".format(base))
+        if ahead.returncode != 0:
+            # 比不了也按脏处理：⛔ 不把「没法确认」读成「干净」。
+            dirty.append("<ahead unreadable: " + (ahead.stderr or "").strip()[:200] + ">")
+        else:
+            try:
+                count = int((ahead.stdout or "0").strip() or 0)
+            except ValueError:
+                count = 0
+            if count:
+                dirty.append("<{} commit(s) ahead of {}".format(count, base))
+    return dirty
 
 
-def clean_task(repo, task_id, force=False, interactive=None):
+def worktree_fork_point(repo, worktree_path):
+    """worktree 分支与主仓 HEAD 的分叉点（B4b 的基线）。算不出就返回 None。
+
+    ⛔ 只读。为什么不用 worktree 自己的 HEAD：`HEAD..HEAD` 恒为 0，
+    拿它当基线等于没查「有没有提交过东西」。
+    ⛔ 也不能把仓库路径当 commit-ish 传给 merge-base——那会被当成一个不存在的 ref。
+    先取主仓 HEAD 的 sha，再拿它跟 worktree 的 HEAD 求分叉点。
+    """
+    if not worktree_path or not Path(worktree_path).exists():
+        return None
+    head = run_git(repo, "rev-parse", "HEAD")
+    if head.returncode != 0:
+        return None
+    repo_head = (head.stdout or "").strip()
+    if not repo_head:
+        return None
+    result = run_git(Path(worktree_path), "merge-base", "HEAD", repo_head)
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "").strip() or None
+
+
+def clean_task(repo, task_id, force=False, interactive=None, dry_run=False, quiet=False):
     """回收 worktree 与分支。
 
     脏保护（2026-11-24 加，D3）：worktree 里有未提交改动时，
     ⛔ 既不 remove 也不删分支——打印清单 + 给出后续选项，让人自己决定。
     只有 `--force` **且**交互确认为真才回收。`--force` 单独不够：
     非交互（stdin 关掉／不是 tty）一律不动盘。
+
+    2026-11-27 补三个参数（B 组）：
+      - `dry_run`：只列不动盘（`clean --all-clean` 必须先干跑）。
+      - `quiet`：批量时逐条不刷屏，只回一个结果字。
+      - `base` 判定：非 `committed` 的卡把 HEAD 基线一并交给 `worktree_dirty_files`，
+        稀疏 worktree 里「已提交但未合并」的改动也算脏（B4b）。
+    ⛔ 脏保护与 evidence 保护一条不改：本函数只碰 worktree 目录与分支。
     """
     directory = task_dir(repo, task_id)
     record_path = directory / "task.json"
@@ -4374,9 +9715,33 @@ def clean_task(repo, task_id, force=False, interactive=None):
     record = read_json(record_path)
     worktree = record.get("worktree")
     branch = record.get("branch")
+    state = record.get("state")
+    # `committed` 的卡本来就要保留分支，「有提交」是正常态，⛔ 不当脏。
+    # 其余状态用**分叉点**当基线：worktree 里已提交但未合入的改动也算脏（B4b）。
+    #
+    # 2026-11-28 补：`run --cost` 会把已 `committed` 的卡改回 `stuck`（成本闸停卡），
+    # 于是 base 被算上，而 worktree 里那 1 个 commit 是**已交付的活**，不是半成品。
+    # 判据不能用回执（`run --cost` 会把 receipt 整个重写成 {state,reason}，fingerprint 与
+    # changes 都丢），改用**分支本身**：分支上已有提交 ⇒ 活已落盘，ahead 不算脏。
+    _branch_has_commits = False
+    if branch and worktree:
+        # 2026-11-29 修判据：`rev-list --count <branch>` 数的是**分支尖端可达的全部提交**，
+        # 历史底座也计入 ⇒ 任何分支都 >0，判据恒真，B4b 的 base 永远 None（岔路里的
+        # 未合入提交漏判脏）。改为数「分叉点..branch」的独有提交——那才是「活已落盘」。
+        _fork = worktree_fork_point(repo, worktree)
+        if _fork:
+            _ahead = run_git(repo, "rev-list", "--count", "{}..{}".format(_fork, branch))
+            _branch_has_commits = (_ahead.returncode == 0
+                                   and int((_ahead.stdout or "0").strip() or 0) > 0)
+    base = None if (state == "committed" or _branch_has_commits) else worktree_fork_point(repo, worktree)
     if worktree:
-        dirty = worktree_dirty_files(worktree)
+        dirty = worktree_dirty_files(worktree, base=base)
         if dirty:
+            if dry_run:
+                if not quiet:
+                    print(f"DRY 跳过 {task_id}：worktree 有 {len(dirty)} 处未提交改动，原样保留",
+                          file=sys.stderr)
+                return EXIT_CLEAN_DIRTY
             if interactive is None:
                 interactive = sys.stdin.isatty()
             confirmed = False
@@ -4406,6 +9771,24 @@ def clean_task(repo, task_id, force=False, interactive=None):
                 log(directory, f"clean skipped: worktree dirty ({len(dirty)} files)",
                     event="clean_skipped", reason="worktree_dirty", files=len(dirty))
                 return EXIT_CLEAN_DIRTY
+        if dry_run:
+            if not quiet:
+                print(f"DRY 可收 {task_id}：worktree 干净，将回收目录与分支", file=sys.stderr)
+            return 0
+        # 2026-11-29 补（防呆闸）：`ready_to_commit` 的卡，若分支上还没有提交
+        #（活只躺在 worktree 未暂存区），clean 会把它连活一起清掉并把 state 写成
+        # `cancelled`（假记录）——61128SA 实踩。闸只拦这种「真会丢活」的形态；
+        # 分支上已有提交的卡（活已落盘，只差 state 归位）仍按原路径回收。
+        # autoclean 名单故意不含 `ready_to_commit`（见 AUTOCLEAN_STATES 注释），本闸同口径。
+        if state == "ready_to_commit" and not _branch_has_commits and not force:
+            print(f"clean 拒收 {task_id}：state=ready_to_commit，改动还没签字（commit）。",
+                  file=sys.stderr)
+            print(f"  正路：aurora commit --task {task_id} --yes（进 committed 后再收）", file=sys.stderr)
+            print(f"  确认不要这趟的改动：aurora clean --task {task_id} --force（交互终端输 yes）",
+                  file=sys.stderr)
+            log(directory, "clean blocked: ready_to_commit needs commit signature",
+                event="clean_blocked", reason="awaiting_commit")
+            return EXIT_CLEAN_DIRTY
         lock = repo_lock(repo)
         try:
             result = run_git(repo, "worktree", "remove", str(worktree))
@@ -4413,6 +9796,8 @@ def clean_task(repo, task_id, force=False, interactive=None):
             release_lock(lock)
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip())
+    elif dry_run:
+        return 0
     if branch and record.get("state") != "committed":
         lock = repo_lock(repo)
         try:
@@ -4422,18 +9807,310 @@ def clean_task(repo, task_id, force=False, interactive=None):
                 raise RuntimeError(f"branch_delete_failed: {branch}: {deleted.stderr.strip()}")
         finally:
             release_lock(lock)
+    # 2026-11-28 补：`save_task(..., worktree=None)` 是「不覆盖」，不是「清空」——
+    # 它只在非 None 时写。于是收完目录，task.json 里的 worktree 指针还指着已删的路径，
+    # 库里积了 12 张这样的卡（`committed` 却带一个不存在的 worktree）。
+    # 先把它置空再交给 save_task：`dict(task)` 会带着这个 None 一起落盘。
     if record.get("state") == "committed":
-        save_task(repo, record, "committed", worktree=None, branch=branch)
+        save_task(repo, record, "committed", branch=branch, clear_worktree=True)
     else:
-        save_task(repo, record, "cancelled", worktree=None, branch=None)
+        save_task(repo, record, "cancelled", clear_worktree=True)
     log(directory, "worktree cleaned")
     return 0
+
+
+def autoclean_enabled(repo):
+    """终态自动回收开没开（B1b，2026-11-27 加）。
+
+    开关三条（优先级从高到低）：`AURORA_NO_AUTOCLEAN=1` 环境变量（本次关）＞
+    `.aurora/crew.json` 的 `autoclean: false` ＞ 默认开。
+    ⛔ 不许做成隐式默认且无从查证：`status` 会把当前开关状态印出来。
+    """
+    if os.environ.get("AURORA_NO_AUTOCLEAN", "").strip() in ("1", "true", "on"):
+        return False
+    try:
+        crew_cfg = crew.load(repo) or {}
+    except Exception:
+        return True
+    value = crew_cfg.get("autoclean")
+    if isinstance(value, bool):
+        return value
+    return True
+
+
+AUTOCLEAN_STATES = ("committed", "cancelled")
+
+# ⛔ 为什么 `ready_to_commit` 不在自动回收名单里（与卡面文字的一处有意偏差，2026-11-27）：
+# 卡面写的是「ready_to_commit／committed／cancelled 且 worktree 干净就回收」，但 `ready_to_commit`
+# 恰恰是**还没终态**的那一步——`commit` 要从这个 worktree 取改动、还要对指纹，
+# 而 `clean_task` 对非 `committed` 的卡会把 state 写成 `cancelled`。
+# 在那个点自动回收 = 人一回头就没东西可签，卡还被静默改成「已取消」。
+# 那不是「回收磁盘」，是把待签字的活弄丢——直接撞底线二（现有行为不被改坏）。
+# 所以自动回收只落在真正终态的两态；`ready_to_commit` 的 worktree 由人 commit 后自然进入
+# `committed`，那时才收。`stuck` 同样不收（可能留现场待人看）。
+
+
+def autoclean_task(repo, task_id, enabled=None):
+    """任务进终态且 worktree 干净时，自动回收 worktree 与分支（B1，2026-11-27 加）。
+
+    为什么要有这一层：并行 worktree 只增不减，`.aurora` 实测 3.8 GB／129,539 文件。
+    卡跑完人往往忘了 `clean`，磁盘就一直在涨。
+
+    四条硬约束（⛔ 一条不改）：
+      1. **复用 `clean_task`**：⛔ 不另写第二套回收逻辑——脏保护、分支保留、
+         `clean_skipped`／`worktree_dirty` 事件与 `EXIT_CLEAN_DIRTY` 全走同一条路。
+      2. `committed` 保留分支（`clean_task` 现有语义就是如此）。
+      3. `stuck` ⛔ 不自动回收——可能留现场待人看。
+      4. 日志里点名 task_id 与释放体积，便于事后核对。
+
+    ⛔ evidence 一件不删：`clean_task` 只碰 worktree 目录与分支。
+    返回 (是否回收, 释放字节数)。
+    """
+    if enabled is None:
+        enabled = autoclean_enabled(repo)
+    if not enabled:
+        return False, 0
+    directory = task_dir(repo, task_id)
+    record_path = directory / "task.json"
+    if not record_path.exists():
+        return False, 0
+    try:
+        record = read_json(record_path)
+    except (OSError, ValueError):
+        return False, 0
+    if record.get("state") not in AUTOCLEAN_STATES:
+        return False, 0
+    worktree = record.get("worktree")
+    if not worktree or not Path(worktree).exists():
+        return False, 0
+    # 先量体积再回收（回收后就量不到了）。
+    freed = 0
+    for path in Path(worktree).rglob("*"):
+        try:
+            if path.is_file():
+                freed += path.stat().st_size
+        except OSError:
+            continue
+    # 非交互、不 force：脏的卡会走 clean_task 的脏保护分支（返回 EXIT_CLEAN_DIRTY）。
+    code = clean_task(repo, task_id, force=False, interactive=False)
+    if code == 0:
+        log(directory, "autoclean: 终态自动回收 {}（释放 {}）".format(task_id, human_size(freed)),
+            event="autoclean", state=record.get("state"), freed_bytes=freed)
+        return True, freed
+    return False, 0
+
+
+def clean_all(repo, dry_run=True, interactive=None):
+    """批量回收：逐条走现有脏保护（B3，2026-11-27 加）。
+
+    规矩：
+      - **必须先干跑**：`dry_run=True` 时只列不动盘（CLI 默认就是干跑）。
+      - 干净的收，脏的跳过并列出——脏保护原样不动，⛔ 不因为「批量」就放宽确认。
+      - 真删仍只在交互终端下进行（沿用 D3 的 interactive 判定）。
+    ⛔ evidence 一件不删：每条都走 `clean_task`，它只碰 worktree 目录与分支。
+    """
+    tasks_root = repo / DEFAULT_STORE / "tasks"
+    if not tasks_root.is_dir():
+        print("没有任务目录：{} 不存在".format(tasks_root), file=sys.stderr)
+        return 0
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    cleaned, skipped, empty = [], [], []
+    for directory in sorted(tasks_root.iterdir()):
+        record_path = directory / "task.json"
+        if not directory.is_dir() or not record_path.exists():
+            continue
+        try:
+            record = read_json(record_path)
+        except (OSError, ValueError):
+            continue
+        task_id = str(record.get("id") or directory.name)
+        worktree = record.get("worktree")
+        if not worktree or not Path(worktree).exists():
+            empty.append(task_id)
+            continue
+        code = clean_task(repo, task_id, force=False, interactive=interactive, dry_run=dry_run)
+        if code == 0:
+            cleaned.append(task_id)
+        elif code == EXIT_CLEAN_DIRTY:
+            skipped.append(task_id)
+    verb = "可收" if dry_run else "已收"
+    print("{} {} 张：{}".format(verb, len(cleaned), "、".join(cleaned) if cleaned else "（无）"))
+    if skipped:
+        print("跳过 {} 张（worktree 脏，原样保留）：{}".format(len(skipped), "、".join(skipped)),
+              file=sys.stderr)
+    if empty:
+        print("无 worktree {} 张：{}".format(len(empty), "、".join(empty)))
+    if dry_run and cleaned:
+        print("\n这是干跑，盘上一件未动。真收：`aurora clean --all-clean --yes`（需在交互终端）",
+              file=sys.stderr)
+    return 0 if not skipped else EXIT_CLEAN_DIRTY
+
+
+def clean_orphans(repo, prune=False):
+    """孤儿登记清理（B5，2026-11-27 加）：先只列，确认后才 prune。
+
+    ⛔ 第一步里就 prune；⛔ prune 掉路径仍存在的条目（`git worktree prune` 自己就只清
+    路径不在的，但本件在调用前再筛一道，把「哪些会被清」先印出来）。
+    """
+    orphans = orphan_worktrees(repo)
+    if not orphans:
+        print("没有孤儿登记：登记在册的 worktree 路径都在盘上")
+        return 0
+    print("登记在册但路径已不在：{} 条".format(len(orphans)))
+    for item in orphans:
+        print("  {}  {}".format(item["branch"] or "（无分支）", item["path"]))
+    if not prune:
+        print("\n这是只读第一步，一条都没清。确认后：`aurora clean --orphans --prune`", file=sys.stderr)
+        return 0
+    lock = repo_lock(repo)
+    try:
+        result = run_git(repo, "worktree", "prune")
+    finally:
+        release_lock(lock)
+    if result.returncode != 0:
+        print("prune 失败：{}".format((result.stderr or "").strip()), file=sys.stderr)
+        return EXIT_FAIL
+    print("已 prune {} 条孤儿登记".format(len(orphans)))
+    return 0
+
+
+def _optional_enhancements(repo):
+    """只读探测**已经接上**的可选增强（C 组优雅降级，2026-11-28）。
+
+    核心能力只依赖 Python 3 与 Git。这里复用 `crew_harness.detect_harnesses()`：
+    找到已知 CLI 时，`crew assign` 会启用自动识别与候选推荐；找不到就退回手填命令。
+    ⛔ 不装包、不联网、不改配置、不收集凭据；⛔ 不把「装了 CLI」说成「模型可用」。
+    返回 [(名称, 是否可用, 缺失说明)]，顺序固定，便于 doctor 逐条打印。
+    """
+    try:
+        import crew_harness
+        found = crew_harness.detect_harnesses()
+        names = "、".join(item["name"] for item in found)
+        return [("harness 选角自动探测", bool(found), names or "PATH 里已知的 harness CLI")]
+    except Exception:  # noqa: BLE001 - 探测失败退回手填，核心不受影响
+        return [("harness 选角自动探测", False, "crew_harness 或 PATH 里已知的 harness CLI")]
+
+
+def doctor(repo, as_json=False):
+    """只读诊断：哪里没接好 + 怎么修（A·B4，2026-11-27 加）。
+
+    查四件：四席可用性／路径可写／演示卡可跑／当前 harness 日志通道。
+    ⛔ 不改配置、不收集凭据、不装包、不联网。每条问题都带 `fix:`——拒绝必带出路。
+    """
+    checks = []
+
+    def add(level, name, detail, fix=None):
+        checks.append({"level": level, "name": name, "detail": detail, "fix": fix})
+
+    # ① 四席可用性（浅探活：只查可执行文件，不跑模型、不花钱）
+    try:
+        crew_cfg = crew.load(repo)
+    except Exception as exc:  # noqa: BLE001
+        crew_cfg = None
+        add("warn", "船员配置", "读不出来：{}".format(exc),
+            "检查 {} 是不是合法 JSON".format(crew.crew_path(repo)))
+    if not crew_cfg:
+        add("error", "船员配置", "还没选角（{} 不存在）".format(crew.crew_path(repo)),
+            "`aurora crew assign --say \"船长用 <模型>\" --say \"水手 <模型>\"`")
+    else:
+        missing = crew.missing_roles(crew_cfg)
+        if missing:
+            add("error", "必填角色", "缺：{}".format("、".join(missing)),
+                "`aurora crew assign` 补上这两席（缺了发船会在船员闸被拦）")
+        try:
+            shallow = crew.probe(crew_cfg, deep=False)
+        except Exception as exc:  # noqa: BLE001
+            shallow = {"roles": {}}
+            add("warn", "四席探活", "浅探活跑不起来：{}".format(exc),
+                "先跑 `aurora crew probe` 看具体哪一席报错")
+        for role, info in (shallow.get("roles") or {}).items():
+            if info.get("ok"):
+                add("ok", "席位 {}".format(role), "可执行文件在：{}".format(info.get("exe") or "?"))
+            else:
+                add("error", "席位 {}".format(role), info.get("reason") or "不可用",
+                    "`aurora crew assign --say \"{} 用 <另一个模型>\"` 换一席，"
+                    "或先把那个 CLI 装进 PATH".format(role))
+
+    # ② 路径可写：doctor 声明只读，⛔ 不建 .aurora、不落探针文件。
+    # 已存在的库查库目录；新库查最近的现有父目录。os.access 只是提示，不冒充写入实测。
+    store = repo / DEFAULT_STORE
+    probe_dir = store if store.is_dir() else repo
+    while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = probe_dir.parent
+    if not probe_dir.is_dir():
+        add("error", "库路径", "找不到可检查的现有目录：{}".format(probe_dir),
+            "先确认 --repo 指向一个真实目录")
+    elif os.access(probe_dir, os.W_OK):
+        add("ok", "库路径权限", "{} 当前可写（只读检查，未落探针）".format(probe_dir))
+    else:
+        add("error", "库路径权限", "{} 当前不可写".format(probe_dir),
+            "检查目录权限，或把仓库换到一个可写位置")
+    try:
+        repo_head = run_git(repo, "rev-parse", "--show-toplevel")
+        if repo_head.returncode == 0:
+            add("ok", "git 仓库", (repo_head.stdout or "").strip())
+        else:
+            add("error", "git 仓库", "这里不是 git 仓库，开不了 worktree",
+                "`git init` 后先做一次提交（worktree 要从 HEAD 开）")
+    except Exception as exc:  # noqa: BLE001
+        add("error", "git 仓库", "git 跑不起来：{}".format(exc), "确认 git 在 PATH 里")
+
+    # ③ 演示卡可跑（只查在不在、形状对不对，⛔ 不真跑）
+    demo = SKILL_ROOT / "tasks.example.json"
+    if not demo.exists():
+        add("warn", "演示卡", "{} 不在（发布包里应该有）".format(demo),
+            "从仓库重新取一份 tasks.example.json")
+    else:
+        try:
+            body = read_json(demo)
+            tasks = body.get("tasks") or []
+            for item in tasks:
+                validate_task(item)
+            add("ok", "演示卡", "{} 张，字段校验通过".format(len(tasks)))
+        except (OSError, ValueError) as exc:
+            add("error", "演示卡", "读不出或字段不对：{}".format(exc),
+                "`init --file tasks.example.json` 前先修那份 JSON")
+
+    # ④ 可选增强（try-detect；缺了静默降级，只在诊断里记一行）
+    for name, available, missing in _optional_enhancements(repo):
+        if available:
+            add("ok", "可选增强", "{} 可用：{}（crew assign 自动识别与候选推荐）".format(name, missing))
+        else:
+            add("warn", "可选增强", "增强未启用：缺 {}（{}）".format(missing, name),
+                "核心能力不受影响；想要增强就自行装 {}，⛔ doctor 不代装".format(missing))
+
+    # ⑤ 当前 harness 日志通道
+    mirror = os.environ.get("AURORA_LOG_STDOUT", "").strip()
+    if mirror in ("0", "false", "off"):
+        add("warn", "日志通道", "AURORA_LOG_STDOUT 被关了：GUI harness 里会看不见日志",
+            "去掉 AURORA_LOG_STDOUT=0；或改用 `aurora logs --task <id>` 轮询")
+    else:
+        add("ok", "日志通道", "stdout 镜像开（GUI harness 能看见）；stderr 始终有")
+
+    if as_json:
+        print(json.dumps({"checks": checks}, ensure_ascii=False, indent=2))
+        return 0 if not any(item["level"] == "error" for item in checks) else EXIT_FAIL
+
+    mark = {"ok": "✓", "warn": "!", "error": "✗"}
+    errors = 0
+    print("── 天明渡体检（只读：不改配置、不收集凭据）──")
+    for item in checks:
+        if item["level"] == "error":
+            errors += 1
+        print("{} {}  {}".format(mark.get(item["level"], "?"), item["name"], item["detail"]))
+        if item.get("fix"):
+            print("    fix：{}".format(item["fix"]))
+    print("\n结论 " + ("PASS" if errors == 0 else "{} 处没接好（按上面的 fix 逐条补）".format(errors)))
+    return 0 if errors == 0 else EXIT_FAIL
 
 
 def _load_one_task(repo, task_id):
     """给新子命令共用：卡集里取一张卡，并确认它已经 init（有 task.json 才谈得上写状态）。"""
     _, tasks = load_tasks(repo)
     task = next((item for item in tasks if item["id"] == task_id), None)
+    if task is None:
+        task = card_from_disk(repo, task_id)  # 并集口径：索引缺卡不等于没这张卡
     if task is None:
         available = [item["id"] for item in tasks]
         raise AuroraError(
@@ -4604,13 +10281,328 @@ def cmd_logs(repo, task_id, tail=30, since=None, as_json=False):
     return 0
 
 
+# ── 航次码账与卡面前置闸（2026-12-01，aurora-guard-p1）────────────────────────
+# 两件事，都做成**可机判的闸**，⛔ 不做成「日志里提醒一句」：
+#   ① `codes`：一条命令看清全库航次码，撞号／格式异常即 rc=2；`--fix` 只动 pending 未发船的卡。
+#   ② `cardcheck`：改卡面前先问一句「这张卡入港了没有」，非 pending 直接 rc=3 并指向 supersede。
+# 病灶见 cards/aurora-guard-p1.md：宿主把**已入港**的卡当未竟卡去改卡面（改动只能整件回滚），
+# 同时两张卡撞同一个航次码 61128VF 而 `status` 照常显示、没人报错。
+
+CARD_LOCKED_HINT = "已入港，改卡面无效；要改请开 `{task_id}` 同族 supersede 新卡"
+
+
+def card_locked_message(task_id, state):
+    """非 pending 卡的统一话术：`intake` 与 `cardcheck` 复述**同一句**，⛔ 各写一套。
+
+    以前 `intake` 只说「id 已在库（state=committed）」，读起来像「换个 id 就行」，
+    于是有人直接去改那张卡的卡面——改完才发现那张卡早就靠岸，改动只能整件回滚。
+    """
+    # 开头仍留「已在库」四个字：既有用例与人的既有读法都靠它认「这张卡在库里」，
+    # 新加的是后面那半句「改卡面无效、走 supersede」。⛔ 不是把旧话术换掉，是补上出路。
+    return ("id「{}」已在库（state={}）；{}；具体做法：新开 `{}-p2`（或 `{}-p3`…）"
+            "并在新卡 `origin` 里引用旧卡，⛔ 不要改旧卡卡面").format(
+                task_id, state, CARD_LOCKED_HINT.format(task_id=task_id), task_id, task_id)
+
+
+def _codes_rows(repo):
+    """扫全库，给每张卡一行：code／task_id／state／是否已 pin／格式是否合法／建卡时间。"""
+    tasks_root = Path(repo) / DEFAULT_STORE / "tasks"
+    rows = []
+    if not tasks_root.exists():
+        return rows
+    # 先收已 pin 的码当占用表，再给未 pin 的卡算「将会拿到什么号」——顺序不能反，
+    # 否则两张未 pin 的卡会算出同一个号，`codes` 自己先撞一次。
+    taken = {}
+    raw = []
+    for directory in sorted(tasks_root.iterdir()):
+        record_path = directory / "task.json"
+        if not directory.is_dir() or not record_path.exists():
+            continue
+        try:
+            record = read_json(record_path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        pinned = str(record.get("voyage_code") or "").strip()
+        try:
+            st = record_path.stat()
+            born = getattr(st, "st_birthtime", None)
+            if born is None:
+                born = st.st_mtime
+        except OSError:
+            born = 0.0
+        raw.append((directory, record, pinned, born))
+        if pinned:
+            taken.setdefault(pinned, str(record.get("id") or directory.name))
+    for directory, record, pinned, born in raw:
+        task_id = str(record.get("id") or directory.name)
+        code = pinned or voyage_code(directory, taken=taken)
+        if not pinned and code:
+            taken.setdefault(code, task_id)
+        rows.append({
+            "task_id": task_id,
+            "code": code,
+            "state": record.get("state") or "pending",
+            "pinned": bool(pinned),
+            "format_ok": voyage_code_format_ok(code) if code else False,
+            "born": born,
+            "sailed": bool(record.get("current_run")),
+            "prev": record.get("voyage_code_prev"),
+            "directory": directory,
+        })
+    return rows
+
+
+def _codes_conflicts(rows):
+    """把行分成「撞号组」与「格式异常」，返回 (by_code, conflicts, bad_format)。"""
+    by_code = {}
+    for row in rows:
+        if not row["code"]:
+            continue
+        by_code.setdefault(row["code"], []).append(row)
+    conflicts = {code: group for code, group in by_code.items() if len(group) > 1}
+    bad_format = [row for row in rows if row["code"] and not row["format_ok"]]
+    return by_code, conflicts, bad_format
+
+
+def _fresh_voyage_code(directory, taken):
+    """按本卡建卡时间重算一枚**没被占用**的号（`codes --fix` 用；⛔ 不看旧号）。"""
+    path = Path(directory) / "task.json"
+    try:
+        st = path.stat()
+        born = getattr(st, "st_birthtime", None)
+        if born is None:
+            born = st.st_mtime
+        dt = datetime.fromtimestamp(born)
+    except OSError:
+        return None
+    prefix = _voyage_prefix(dt)
+    for idx in range(26 * 27):
+        code = prefix + _voyage_seq(idx)
+        if code not in taken:
+            return code
+    return None
+
+
+def _codes_fix(repo, rows):
+    """只重排「state=pending 且未发船」的撞号／格式异常卡；其余一律打印「历史码不改」。
+
+    ⛔ 这是本卡的红线：已入港卡（committed／cancelled／任何跑过的卡）的号**一个字都不动**。
+    重排留痕写 `voyage_code_prev`，事后能答「这号原来是什么、什么时候改的」。
+    """
+    _by_code, conflicts, bad_format = _codes_conflicts(rows)
+    # 谁留谁走：同一组里建卡最早的那张留（号本来就是先给它的），其余 pending 未发船的走；
+    # 非 pending 的一律留并打印「历史码不改」。未 pin 的卡不参与——它 pin 时会自己绕开。
+    movers = []
+    for code, group in sorted(conflicts.items()):
+        ordered = sorted(group, key=lambda row: (row["born"], row["task_id"]))
+        # 先给「已入港」的每一张都留一句话：⛔ 不因为它是这一组里最早的就默默不动。
+        for row in ordered:
+            if row["pinned"] and (row["state"] != "pending" or row["sailed"]):
+                print("历史码不改  {}  {}（state={}{}）".format(
+                    code, row["task_id"], row["state"],
+                    "，已发船" if row["sailed"] else ""))
+        # 留号的那张：**已入港的卡优先**——它那个号是历史码，谁都动不了，pending 卡必须让开。
+        # 本组全是 pending 时，留建卡最早的那张（号本来就是先给它的）。
+        keeper = next((row for row in ordered
+                       if row["pinned"] and (row["state"] != "pending" or row["sailed"])),
+                      None) or next((row for row in ordered if row["pinned"]), None)
+        for row in ordered:
+            if row is keeper or not row["pinned"]:
+                continue
+            if row["state"] != "pending" or row["sailed"]:
+                continue
+            movers.append((row, code))
+    for row in bad_format:
+        if not row["pinned"]:
+            continue
+        if row["state"] != "pending" or row["sailed"]:
+            print("历史码不改  {}  {}（state={}{}，格式异常但已入港）".format(
+                row["code"], row["task_id"], row["state"],
+                "，已发船" if row["sailed"] else ""))
+            continue
+        if any(row["task_id"] == item["task_id"] for item, _c in movers):
+            continue
+        movers.append((row, row["code"]))
+
+    if not movers:
+        print("没有可重排的卡（撞号／格式异常若都在已入港卡上，只能人工确认后另开工单）")
+        return 0
+
+    moved_ids = {row["task_id"] for row, _code in movers}
+    taken = {row["code"] for row in rows if row["code"] and row["task_id"] not in moved_ids}
+    changed = 0
+    for row, old_code in movers:
+        task_id = row["task_id"]
+        new_code = _fresh_voyage_code(row["directory"], taken)
+        if not new_code:
+            print("重排失败  {}  {}：同小时桶已满（⛔ 不硬塞）".format(old_code, task_id),
+                  file=sys.stderr)
+            continue
+        record_path = row["directory"] / "task.json"
+        try:
+            record = read_json(record_path)
+        except (OSError, ValueError) as exc:
+            print("重排失败  {}  {}：读不出卡（{}）".format(old_code, task_id, exc), file=sys.stderr)
+            continue
+        record["voyage_code_prev"] = old_code
+        record["voyage_code"] = new_code
+        write_json(record_path, record)
+        taken.add(new_code)
+        changed += 1
+        print("重排  {} → {}  {}（voyage_code_prev={}）".format(old_code, new_code, task_id, old_code))
+    # 已入港卡占着号、pending 卡让开了，冲突仍可能在 ⇒ 明说，⛔ 不假装修完。
+    print("重排 {} 张".format(changed))
+    return changed
+
+
+def cmd_codes(repo, as_json=False, fix=False):
+    """`codes`：一条命令看清全库航次码，撞号／格式异常即 rc=2。
+
+    为什么要它：`status` 逐卡显示航次号，两张卡同号时**看起来一切正常**——没人会去
+    逐行比对 40 个六位码。撞号是「编号」问题，就该有一条只回答编号的命令。
+    """
+    rows = _codes_rows(repo)
+    if fix:
+        _codes_fix(repo, rows)
+        rows = _codes_rows(repo)   # 修完复扫：读数以盘上为准，⛔ 不拿内存里的结果冒充
+    _by_code, conflicts, bad_format = _codes_conflicts(rows)
+    if as_json:
+        payload = {
+            "tasks": [
+                {
+                    "code": row["code"],
+                    "task_id": row["task_id"],
+                    "state": row["state"],
+                    "pinned": row["pinned"],
+                    "format_ok": row["format_ok"],
+                    "conflict_with": sorted(
+                        other["task_id"] for other in _by_code.get(row["code"], [])
+                        if other["task_id"] != row["task_id"]) if row["code"] in conflicts else [],
+                    "voyage_code_prev": row["prev"],
+                }
+                for row in rows
+            ],
+            "conflicts": len(conflicts),
+            "format_errors": len(bad_format),
+            "ok": not conflicts and not bad_format,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload["ok"] else EXIT_FAIL
+    print("── 航次码账（codes）──")
+    if not rows:
+        print("还没有任何卡（.aurora/tasks/ 是空的）")
+        return 0
+    for row in sorted(rows, key=lambda item: (item["code"] or "~", item["task_id"])):
+        code = row["code"] or "（无号）"
+        line = "  {:<9} {:<40} {}".format(code, row["task_id"], row["state"])
+        marks = []
+        if row["code"] in conflicts:
+            others = sorted(other["task_id"] for other in conflicts[row["code"]]
+                            if other["task_id"] != row["task_id"])
+            marks.append("✗ 撞号（与 {} 同号）".format("、".join(others)))
+        if row["code"] and not row["format_ok"]:
+            marks.append("✗ 格式异常")
+        if not row["pinned"]:
+            marks.append("· 未固定（上面是将会分配的号）")
+        if row["prev"]:
+            marks.append("· 曾用号 {}".format(row["prev"]))
+        if marks:
+            line += "  " + "  ".join(marks)
+        print(line)
+    print("共 {} 张卡 · 撞号 {} 组 · 格式异常 {} 张".format(len(rows), len(conflicts), len(bad_format)))
+    if conflicts or bad_format:
+        print("⇒ 撞号／格式异常一律 rc=2。可重排的只有 pending 未发船的卡："
+              "`aurora codes --fix`（已入港卡的历史码一个字都不动）")
+        return EXIT_FAIL
+    print("⇒ 航次码全库唯一，格式合法（rc=0）")
+    return 0
+
+
+def cmd_cardcheck(repo, paths, as_json=False):
+    """`cardcheck`：改卡面前的前置闸——这张卡入港了没有？
+
+    退出码（可机判，⛔ 不是「打印一句提醒」）：
+      0  pending：可以改
+      3  已入港（committed／cancelled 等非 pending）：⛔ 改卡面无效，指向 supersede
+      4  卡面本身不成立（缺 id／JSON 读不出）或库里根本没有这张卡
+    """
+    results = []
+    worst = 0
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_absolute():
+            # 相对路径先按**当前目录**解（人就在 cards/ 边上敲命令），那儿没有才按库根解。
+            # ⛔ 不静默落到一个不存在的路径上：两条都试过还是没有，就照实报「读不出卡面」。
+            here = Path.cwd() / path
+            path = here if here.exists() else Path(repo) / path
+        entry = {"path": str(path), "task_id": None, "state": None, "verdict": None, "message": ""}
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            entry.update(verdict="unreadable", message="读不出卡面：{}".format(exc))
+            results.append(entry)
+            worst = max(worst, EXIT_PREFLIGHT)
+            continue
+        try:
+            card, _note = _card_from_text(text, str(path))
+        except ValueError as exc:
+            entry.update(verdict="invalid_card", message=str(exc))
+            results.append(entry)
+            worst = max(worst, EXIT_PREFLIGHT)
+            continue
+        task_id = str(card.get("id") or "").strip()
+        if not task_id:
+            entry.update(verdict="missing_id", message="卡面缺 id：先补 id 再谈改不改")
+            results.append(entry)
+            worst = max(worst, EXIT_PREFLIGHT)
+            continue
+        entry["task_id"] = task_id
+        record_path = Path(repo) / DEFAULT_STORE / "tasks" / task_id / "task.json"
+        if not record_path.exists():
+            entry.update(verdict="not_in_library", state=None,
+                         message="库里没有 `{}`：这是新卡，走 `aurora intake --file {}` 收进来"
+                                 .format(task_id, path.name))
+            results.append(entry)
+            worst = max(worst, EXIT_PREFLIGHT)
+            continue
+        state = state_of(repo, task_id)
+        entry["state"] = state
+        if state == "pending":
+            entry.update(verdict="pending", message="pending：卡面可改（改完记得 `intake --force` 重收）")
+        else:
+            entry.update(verdict="locked", message=card_locked_message(task_id, state))
+            worst = max(worst, EXIT_NEEDS_HUMAN)
+        results.append(entry)
+    if as_json:
+        print(json.dumps({"cards": results, "exit": worst}, ensure_ascii=False, indent=2))
+        return worst
+    for entry in results:
+        head = entry["task_id"] or entry["path"]
+        print("卡面  {}".format(head))
+        print("  文件  {}".format(entry["path"]))
+        if entry["state"]:
+            print("  状态  {}".format(entry["state"]))
+        print("  判定  {}".format(entry["message"]))
+    if worst == EXIT_NEEDS_HUMAN:
+        print("⇒ rc=3：有卡已入港，改卡面无效（改动走 supersede 新卡）")
+    elif worst == EXIT_PREFLIGHT:
+        print("⇒ rc=4：卡面本身不成立或库里没有这张卡（先修卡面／先收卡）")
+    else:
+        print("⇒ rc=0：都是 pending，可以改")
+    return worst
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Aurora crossing controlled engineering loop")
-    parser.add_argument("--repo", default=".", help="repository root")
+    parser.add_argument("--repo", default=None,
+                        help="repository root（缺省：从当前目录向上找已有 .aurora；找不到才在当前目录建）")
     parser.add_argument("--json", action="store_true",
                         help="机器可读输出（给脚本/CI 用）；默认是人读摘要")
     parser.add_argument("--quiet", action="store_true",
-                        help="关掉实时航海日志（默认打到 stderr，每行一条；--json 时自动关）")
+                        help="关掉实时航海日志（默认打到 stderr，每行一条；--json 时自动关）；"
+                             "`status` 下还收窄成首屏：1 行状态 + ≤3 个下一步选项，细节进 .aurora/FIRST_RUN.md")
     parser.add_argument("--log-stdout", action="store_true",
                         help="航海日志同时打到 stdout（GUI harness／只收 stdout 的会话用；**1.26.2 起默认就是开的**，"
                              "这条只为兼容旧脚本；关它用 --no-log-stdout 或 AURORA_LOG_STDOUT=0。--json 时无效）")
@@ -4620,7 +10612,44 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     init_parser = sub.add_parser("init")
     init_parser.add_argument("--file", required=True)
+    init_parser.add_argument("--force", action="store_true",
+                             help="已在库的卡也重铺（⛔ 仅限 pending：跑过、签过字的卡不重置）")
+    intake_parser = sub.add_parser("intake", help="收一张航卡入库（一张一个文件，校验通过才进库）")
+    intake_parser.add_argument("--file", action="append", default=None,
+                               help="航卡文件（可重复给多次）：Markdown 里带 ```json 围栏，或纯 JSON")
+    intake_parser.add_argument("--dir", default=None,
+                               help="收一个目录下的全部 .md／.json（默认 cards/inbox）")
+    intake_parser.add_argument("--force", action="store_true",
+                               help="id 已存在且状态仍是 pending 时才替换（⛔ 不会覆盖跑过或已签字的卡）")
+    intake_parser.add_argument("--dry-run", dest="intake_dry", action="store_true",
+                               help="只看收不收，不写库")
+    intake_parser.add_argument("--no-chain", dest="no_chain", action="store_true",
+                               help="不收技能连锁（⛔ 默认会给卡挂一段建议位 skills）")
+    preflight_parser = sub.add_parser("preflight", help="发船前的批次预检（只读：不改状态、不发船）")
+    preflight_parser.add_argument("--tasks", default=None, help="逗号分隔；缺省=全部 pending")
+    preflight_parser.add_argument("--json", dest="preflight_json", action="store_true",
+                                  help="（预留）当前总是人读摘要")
+    preflight_parser.add_argument("--skills-mode", default=None, choices=("scan", "manifest", "off"),
+                                  help="连锁索引怎么来：扫本地库／只认发布包清单／不挂")
+    skills_parser = sub.add_parser("skills", help="技能连锁索引：扫库、出清单、给一张卡试算")
+    skills_parser.add_argument("--root", default=None, help="技能库根目录（默认本技能所在库）")
+    skills_parser.add_argument("--build", action="store_true", help="扫库并写 chain.manifest.json")
+    skills_parser.add_argument("--extra", default=None, help="额外条目 JSON（CLI 类），与扫到的合并")
+    skills_parser.add_argument("--list", dest="skills_list", action="store_true", help="列出索引")
     sub.add_parser("dry-run")
+    doctor_parser = sub.add_parser("doctor", help="只读体检：四席可用性／路径可写／演示卡／日志通道")
+    doctor_parser.add_argument("--json", dest="json_sub", action="store_true")
+    patrol_parser = sub.add_parser("patrol", help="内置轻巡狩：资源／进程／航道占位；默认只读")
+    patrol_parser.add_argument("--json", dest="json_sub", action="store_true")
+    patrol_parser.add_argument("--execute", action="store_true",
+                               help="安全拓宽：清死占位、回收终态干净 worktree、唤醒依赖；不杀进程")
+    board_parser = sub.add_parser("board", help="全员号令板：看消息／发协调消息（不产生裁决）")
+    board_parser.add_argument("--task", default=None)
+    board_parser.add_argument("--json", dest="json_sub", action="store_true")
+    board_parser.add_argument("--post", default=None, help="协调摘要；须同时给 --kind 与 --to")
+    board_parser.add_argument("--kind", default="blocked", choices=["blocked", "interface_declared", "resource_request", "review_returned"])
+    board_parser.add_argument("--to", action="append", default=None, help="接收者 task id／@all，可重复")
+    board_parser.add_argument("--wait-key", default=None)
     status_parser = sub.add_parser("status")
     status_parser.add_argument("--task", default=None,
                                help="不给就列出所有卡的一行摘要")
@@ -4634,6 +10663,26 @@ def build_parser():
                                help="摘要下面的语气块：nautical（默认，航海日志）／plain（关掉）")
     status_parser.add_argument("--plain", dest="voice_plain", action="store_true",
                                help="等价于 --voice plain")
+    brief_parser = sub.add_parser(
+        "brief", help="执航号入口：船号/航次号（如 61128VF／荣新号）→ 卡的上下文简报。"
+                      "给任何会话（含非宿主）快速接上执航上下文")
+    brief_parser.add_argument("--ref", required=True,
+                              help="航次号／船号／卡 id，可混写（如 \"61128VF\" 或 \"荣新号 61129AB\"）")
+    brief_parser.add_argument("--json", dest="json_sub", action="store_true",
+                              help="吐原始 task.json；默认是人读简报")
+    codes_parser = sub.add_parser(
+        "codes", help="航次码账：列 code／task_id／state，撞号或格式异常即 rc=2（--fix 只重排 pending 未发船的卡）")
+    codes_parser.add_argument("--json", dest="json_sub", action="store_true",
+                              help="机器可读输出（给脚本/CI 用）")
+    codes_parser.add_argument("--fix", action="store_true",
+                              help="重排撞号／格式异常的 pending 未发船卡（写 voyage_code_prev 留痕）；"
+                                   "⛔ 已入港卡的历史码一个字都不动")
+    cardcheck_parser = sub.add_parser(
+        "cardcheck", help="改卡面前的前置闸：这张卡入港了没有（非 pending 退 3 并指向 supersede）")
+    cardcheck_parser.add_argument("--path", action="append", default=None, required=True,
+                                  help="卡面文件（cards/**.md，可重复给多次）")
+    cardcheck_parser.add_argument("--json", dest="json_sub", action="store_true",
+                                  help="机器可读输出（给脚本/CI 用）")
     logs_parser = sub.add_parser("logs", help="看一张卡的航海日志尾巴（GUI harness 里 run 是黑盒，用它轮询）")
     logs_parser.add_argument("--task", required=True)
     logs_parser.add_argument("--tail", type=int, default=30, help="最后多少行（默认 30）")
@@ -4651,8 +10700,39 @@ def build_parser():
                                  "只有标准没变但你想重来时需显式加）")
     run_parser.add_argument("--json", dest="json_sub", action="store_true",
                             help="机器可读输出（给脚本/CI 用）；默认是人读摘要")
+    run_parser.add_argument("--detach", action="store_true",
+                            help="独立会话发船并启监视器；外层调用超时不会带走引擎")
     run_parser.add_argument("--no-view", action="store_true",
                             help="本次不自动打开只读航海日志 GUI（等价于 AURORA_VIEW=0）")
+    watch_parser = sub.add_parser("watch", help="跟踪状态／停滞／引擎中断；--follow 可持续输出事件")
+    watch_parser.add_argument("--task", required=True)
+    watch_parser.add_argument("--pid", type=int, default=None, help="要监视的独立引擎 PID")
+    watch_parser.add_argument("--follow", action="store_true", help="前台持续输出，直到终态")
+    watch_parser.add_argument("--interval", type=float, default=5.0, help="轮询间隔秒数（默认 5）")
+    wait_parser = sub.add_parser(
+        "wait", help="阻塞到一张卡到终态（只读：不 build／不 run／不写状态）")
+    wait_parser.add_argument("--task", required=True)
+    wait_parser.add_argument("--timeout", type=float, default=3600.0,
+                             help="最长等多少秒（默认 3600）；超时退 4 并打当前状态")
+    wait_parser.add_argument("--interval", type=float, default=5.0,
+                             help="轮询间隔秒数（默认 5，下限 1；⛔ 不忙等）")
+    wait_parser.add_argument("--json", dest="json_sub", action="store_true",
+                             help="机器可读输出（给脚本／CI 用）")
+    inbox_parser = sub.add_parser(
+        "inbox", help="取件口：列未读取件单；--read 清读（只读写 .aurora/inbox/）")
+    inbox_parser.add_argument("--read", action="store_true", help="把取件单标为已读")
+    inbox_parser.add_argument("--task", default=None, help="配合 --read：只清这一张")
+    inbox_parser.add_argument("--json", dest="json_sub", action="store_true",
+                              help="机器可读输出（给脚本／CI 用）")
+    view_parser = sub.add_parser("view", help="启动／复用常驻只读航海日志 GUI（启动器退出后页面继续存活）")
+    view_parser.add_argument("--task", default=None, help="启动后选中这张卡")
+    view_parser.add_argument("--port", type=int, default=None,
+                             help="显式端口；缺省固定 8870（也可用 AURORA_VIEW_PORT）")
+    view_parser.add_argument("--host", default=None,
+                             help="监听地址；缺省 0.0.0.0（也可用 AURORA_VIEW_HOST）")
+    view_parser.add_argument("--no-browser", action="store_true", help="只启动／打印地址，不弹浏览器")
+    view_parser.add_argument("--stop", action="store_true",
+                             help="关闭匹配的查看器；默认按 --repo，配 --port 只关该口")
     reply_parser = sub.add_parser("reply")
     reply_parser.add_argument("--task", required=True)
     reply_parser.add_argument("--text", required=True, help="人对这张卡的答复（park 之后续跑时注入 $AURORA_REPLY）")
@@ -4664,11 +10744,46 @@ def build_parser():
     commit_parser = sub.add_parser("commit")
     commit_parser.add_argument("--task", required=True)
     commit_parser.add_argument("--yes", action="store_true")
+    commit_parser.add_argument("-m", "--message", default=None,
+                               help="提交正文（缺省 `aurora: <卡名>`）；走 -F 落文件，反引号与换行不会被 shell 吃")
+    commit_parser.add_argument("--no-land", dest="no_land", action="store_true",
+                               help="只提交、不接入正本（默认提交后就地 cherry-pick 进正本当前分支）")
+    ac_parser = sub.add_parser("autocommit",
+                               help="低风险卡的自动签字提交并接入正本（须 auto_commit:true＋risk:low；无 push）")
+    ac_parser.add_argument("--task", required=True)
+    ac_parser.add_argument("-m", "--message", default=None, help="提交正文")
+    ac_parser.add_argument("--no-land", dest="no_land", action="store_true",
+                           help="只提交、不接入正本")
+    land_parser = sub.add_parser(
+        "land", help="把一张已提交的卡接入正本（cherry-pick 分支独有提交；冲突不硬来）")
+    land_parser.add_argument("--task", required=True)
+    land_parser.add_argument("--json", action="store_true")
     clean_parser = sub.add_parser("clean")
-    clean_parser.add_argument("--task", required=True)
+    clean_parser.add_argument("--task", default=None,
+                              help="收这一张；不给 --task 时须给 --all-clean 或 --orphans")
     clean_parser.add_argument(
         "--force", action="store_true",
         help="worktree 有未提交改动时仍要回收（须在交互终端里输入 yes 确认）")
+    clean_parser.add_argument("--all-clean", dest="all_clean", action="store_true",
+                              help="批量：逐条走脏保护，干净的收、脏的跳过（默认干跑）")
+    clean_parser.add_argument("--dry-run", dest="clean_dry", action="store_true",
+                              help="只列不动盘（--all-clean 默认就是干跑，这条是显式写法）")
+    clean_parser.add_argument("--yes", action="store_true",
+                              help="--all-clean 真收的开关（仍需交互终端）")
+    clean_parser.add_argument("--orphans", action="store_true",
+                              help="列「登记在册但路径不存在」的 worktree（只读第一步）")
+    clean_parser.add_argument("--prune", action="store_true",
+                              help="配合 --orphans：确认后真 prune（⛔ 不会清路径仍存在的条目）")
+    hold_parser = sub.add_parser("hold", help="临时停航：整族卡或单卡暂停发船（⛔ 不动 state）")
+    hold_parser.add_argument("--skill", dest="scope_skill", default=None,
+                             help="停这一族：skills/<名>（如 天明渡Aurora）")
+    hold_parser.add_argument("--scope", default=None, help="直接给作用域：skill:<名>／task:<id>")
+    hold_parser.add_argument("--task", default=None, help="只停这一张卡")
+    hold_parser.add_argument("--reason", default="", help="为什么停、等什么再开")
+    hold_parser.add_argument("--until-hours", dest="until_hours", type=float, default=None,
+                             help="到点自动解禁（小时）；不给就一直停到人撤")
+    hold_parser.add_argument("--release", action="store_true", help="撤掉这条停航")
+    hold_parser.add_argument("--list", dest="list_only", action="store_true", help="看停航簿")
     sources_parser = sub.add_parser("sources", help="看／记来源游标（读到哪，不是跑到哪）")
     sources_parser.add_argument("--task", required=True)
     sources_parser.add_argument("--ok", default=None, metavar="NAME=CURSOR",
@@ -4686,10 +10801,10 @@ def build_parser():
     atmos_parser.add_argument("--task", required=True)
     atmos_parser.add_argument("--lang", choices=["zh", "en"], default="zh",
                               help="zh＝中文（默认）；en＝英文，地名走威妥玛式（Wenchow／Chekiang）")
-    atmos_parser.add_argument("--slot", choices=["flavor", "anomaly", "place", "star", "light"],
+    atmos_parser.add_argument("--slot", choices=["flavor", "anomaly", "place", "star", "light", "hail_echo"],
                               default="flavor",
-                              help="flavor＝风物（默认）；anomaly＝异象；place＝船位地名；star＝星位；light＝天光"
-                                   "（⛔ 呼号是真值，不可写）")
+                              help="flavor＝风物（默认）；anomaly＝异象；place＝船位；star＝星位；light＝天光；"
+                                   "hail_echo＝呼号回声（显示层附言，⛔ 呼号真值由状态机出、不可写）")
     atmos_parser.add_argument("--set", dest="set_text", default=None, help="写入的那一句（会过校验）")
     atmos_parser.add_argument("--clear", action="store_true", help="撤掉本卡这一槽的现场写作，回落固定池")
     atmos_parser.add_argument("--print-prompt", dest="prompt_only", action="store_true",
@@ -4697,8 +10812,9 @@ def build_parser():
     atmos_parser.add_argument("--json", dest="json_sub", action="store_true")
     crew_parser = sub.add_parser("crew", help="船员：选角／看配置／探活（角色偏好存在 .aurora/crew.json）")
     crew_parser.add_argument("action", nargs="?", default="show",
-                             choices=["show", "assign", "probe", "reset", "models"],
-                             help="show＝看配置（默认）；assign＝选角；probe＝探活；reset＝清空重选")
+                             choices=["show", "assign", "probe", "landing", "reset", "models"],
+                             help="show＝看配置（默认）；assign＝选角；probe＝探活；"
+                                  "landing＝GUI 席落档复核（核 --file 里的 __AUR_LANDING__ 行）；reset＝清空重选")
     crew_parser.add_argument("--sailor", default=None, help="水手：首轮实现命令")
     crew_parser.add_argument("--fix", dest="sailor_fix", default=None, help="水手：失败后修复命令")
     crew_parser.add_argument("--captain", default=None, help="船长：唯一有通过权的评审命令")
@@ -4723,6 +10839,11 @@ def build_parser():
                              help="只把「我读成了什么」摆出来，不落盘、不探活")
     crew_parser.add_argument("--role", default=None,
                              help="crew models 用：按哪个角色给推荐（sailor／captain／mate／second_mate）")
+    # crew landing 用（2026-11-27 补：探活理由里一直让跑这条，子命令却不存在）
+    crew_parser.add_argument("--file", dest="landing_file", default=None,
+                             help="crew landing：宿主读回的文本文件（末行 __AUR_LANDING__{...}）")
+    crew_parser.add_argument("--text", dest="landing_text", default=None,
+                             help="crew landing：直接把读回文本传进来（省一个文件）")
     crew_parser.add_argument("--json", dest="json_sub", action="store_true")
     forks_parser = sub.add_parser("forks", help="有限二叉树：口径未定时两臂都做，默认臂继续，最后整棵树交给用户挑")
     forks_parser.add_argument("action", nargs="?", default="status",
@@ -4755,6 +10876,20 @@ def build_parser():
     forks_parser.add_argument("--caught", dest="caught", action="store_true",
                               help="advise：这个错能被闸当场抓住（返工便宜，通常不值得分）")
     forks_parser.add_argument("--json", dest="json_sub", action="store_true")
+    improve_parser = sub.add_parser(
+        "improve", help="受控递归改进账本：观察→复现→提案→人工批准→影子→金丝雀→采纳／回退")
+    improve_parser.add_argument(
+        "action", choices=["observe", "reproduce", "propose", "approve", "implement",
+                           "shadow", "canary", "adopt", "reject", "revert", "list", "show", "verify"])
+    improve_parser.add_argument("--id", dest="improvement_id", default=None, help="改进候选 id")
+    improve_parser.add_argument("--actor", default=None, help="事件行动者；approve／adopt 固定为 host")
+    improve_parser.add_argument("--payload", default=None, help="事件 payload JSON 文件（≤1 MiB）")
+    improve_parser.add_argument("--state", default=None, choices=list(improvement.STATES),
+                                help="list：按状态过滤")
+    improve_parser.add_argument("--target-layer", default=None,
+                                choices=sorted(improvement.TARGET_LAYERS),
+                                help="list：按目标层过滤")
+    improve_parser.add_argument("--json", dest="json_sub", action="store_true")
     approve_parser = sub.add_parser("approve", help="批一次动作（一次性凭证，不改卡）")
     approve_parser.add_argument("--task", required=True)
     approve_parser.add_argument("--command", dest="action", required=True,
@@ -4782,6 +10917,9 @@ def maybe_passthrough(repo):
                 repo = Path(head[head.index("--repo") + 1]).resolve()
             elif "--repo" in rest:
                 repo = Path(rest[rest.index("--repo") + 1]).resolve()
+            else:
+                # 与主入口同一条规矩（D3）：没给 --repo 就向上找已有库，⛔ 不在子目录开平行库。
+                repo = find_store_root(Path.cwd()) or Path.cwd().resolve()
             return passthrough(script, repo, rest)
     return None
 
@@ -4795,6 +10933,101 @@ def passthrough(script_name, repo, rest):
     if "--repo" not in argv:
         argv = ["--repo", str(repo)] + argv
     return subprocess.run([sys.executable, str(script), *argv], check=False).returncode
+
+
+def cmd_improve(repo: Path, args) -> int:
+    action = args.action
+    as_json = bool(getattr(args, "json", False))
+    if action == "list":
+        rows = improvement.list_candidates(
+            root=repo, state=args.state, target_layer=args.target_layer)
+        if as_json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        elif not rows:
+            print("没有改进候选")
+        else:
+            for row in rows:
+                print("{}\t{}\t{}\t{}".format(
+                    row["improvement_id"], row["state"], row["target_layer"], row["title"]))
+        return 0
+    if action == "verify":
+        report = improvement.replay_verify(root=repo)
+        if as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif report["ok"]:
+            print("改进账本校验通过：{} 个事件，{} 个候选".format(
+                report["event_count"], report["candidate_count"]))
+        else:
+            print("改进账本校验失败：{}".format(report.get("error", "unknown")), file=sys.stderr)
+        return 0 if report["ok"] else 1
+    if not args.improvement_id:
+        raise improvement.ImprovementError("缺 --id：改进候选必须有稳定身份")
+    if action == "show":
+        candidate = improvement.get(args.improvement_id, root=repo)
+        if candidate is None:
+            raise improvement.ImprovementError("unknown improvement_id: %s" % args.improvement_id)
+        if as_json:
+            print(json.dumps(candidate, ensure_ascii=False, indent=2))
+        else:
+            print("{}\t{}\t{}\t{}".format(
+                candidate["improvement_id"], candidate["state"],
+                candidate["target_layer"], candidate["title"]))
+        return 0
+    if not args.payload:
+        raise improvement.ImprovementError("缺 --payload：该动作需要事件 payload JSON 文件")
+    payload = improvement.load_payload(args.payload)
+    event_type = "start_implementation" if action == "implement" else action
+    actor = args.actor
+    candidate = None
+    if action == "observe":
+        proposer = payload.get("proposer")
+        if not isinstance(proposer, str) or not proposer.strip():
+            raise improvement.ImprovementError("observe payload 必须包含 proposer")
+        if actor and actor != proposer:
+            raise improvement.ImprovementError("observe actor 必须等于 proposer")
+        actor = proposer
+    elif action == "approve":
+        if actor != "host":
+            raise improvement.ImprovementError("approve 必须显式由 --actor host 发起")
+        if set(payload) != {"host_signature_ref", "approved_by"}:
+            raise improvement.ImprovementError("approve payload 必须且只能包含 host_signature_ref 与 approved_by")
+        if payload["approved_by"] != "host":
+            raise improvement.ImprovementError("approve payload 的 approved_by 必须是 host")
+        candidate = improvement.approve(
+            args.improvement_id, payload["host_signature_ref"], "host", root=repo)
+    elif action == "adopt":
+        if actor != "host":
+            raise improvement.ImprovementError("adopt 必须显式由 --actor host 发起")
+        required = {"result", "evidence", "host_signature_ref", "approved_by"}
+        optional = {"release_policy_version", "external_patch_ref"}
+        if not required.issubset(payload) or set(payload) - required - optional:
+            raise improvement.ImprovementError(
+                "adopt payload 必须包含 result／evidence／host_signature_ref／approved_by，"
+                "且只能附带 release_policy_version／external_patch_ref")
+        if payload["approved_by"] != "host":
+            raise improvement.ImprovementError("adopt payload 的 approved_by 必须是 host")
+        candidate = improvement.adopt(
+            args.improvement_id,
+            payload["result"],
+            payload["evidence"],
+            "host",
+            root=repo,
+            host_signature_ref=payload["host_signature_ref"],
+            release_policy_version=payload.get("release_policy_version"),
+            external_patch_ref=payload.get("external_patch_ref"),
+        )
+    elif not actor:
+        raise improvement.ImprovementError("该动作需要 --actor")
+    if candidate is None:
+        candidate = improvement.transition(
+            args.improvement_id, event_type, actor, payload, root=repo)
+    if as_json:
+        print(json.dumps(candidate, ensure_ascii=False, indent=2))
+    else:
+        print("{}\t{}\t{}\t{}".format(
+            candidate["improvement_id"], candidate["state"],
+            candidate["target_layer"], candidate["title"]))
+    return 0
 
 
 def cmd_forks(repo: Path, args) -> int:
@@ -4968,18 +11201,70 @@ def cmd_crew(repo: Path, args) -> int:
         else:
             print(crew.describe(state))
             for role, res in (result.get("roles") or {}).items():
-                mark = "✓" if res.get("ok") else "✗"
+                # 待核（GUI 席）既不是 ✓ 也不是 ✗：没核过 ≠ 不可用，⛔ 不拿 ✗ 填这个空。
+                mark = ("✓" if res.get("ok") is True
+                        else ("…" if (res.get("pending_host") or res.get("unverifiable")) else "✗"))
                 line = f"  {mark} {role}: {res.get('exe') or res.get('reason', '?')}"
                 # 深度探活时把落档模型打出来——这才是「点名成功」的证据，
                 # ⛔ 只打 exe 等于又回到「可执行文件在就算活」的假阳性。
                 m = res.get("model") or {}
-                if m.get("ok"):
+                if res.get("pending_host"):
+                    line += "  [待宿主核：档位只认界面落档]"
+                elif res.get("unverifiable"):
+                    line += "  [核不到落档：放行并记账（回执不带模型身份）]"
+                elif m.get("ok"):
                     line += f"  [{m.get('provider')}/{m.get('model')}]"
                 elif m:
                     line += f"  [{m.get('reason', '模型探活失败')}]"
                 print(line)
-            print(("✓ 全员可用" if result.get("ok") else "✗ 有角色不可用，需重新选角"))
+                # 探活失败给修法（A·B3）：⛔ 不只报「不可用」。
+                if not res.get("ok") and res.get("fix"):
+                    print("      fix：{}".format(res["fix"]))
+            pending = result.get("pending_host") or []
+            unver = result.get("unverifiable") or []
+            if result.get("ok") and (pending or unver):
+                extra = []
+                if pending:
+                    extra.append("… 待宿主核 {} 席：{}（发船不拦，档位未自证）"
+                                 .format(len(pending), "、".join(pending)))
+                if unver:
+                    extra.append("… 核不到落档 {} 席：{}（发船不拦，已记账）"
+                                 .format(len(unver), "、".join(unver)))
+                print("✓ 无不可用席；" + "；".join(extra))
+            else:
+                print(("✓ 全员可用" if result.get("ok") else "✗ 有角色不可用，按上面的 fix 逐席处理"))
         return 0 if result.get("ok") else 1
+
+    if action == "landing":
+        state = crew.load(repo)
+        if not state:
+            print("还没有船员配置：先 `aurora crew assign`", file=sys.stderr)
+            return EXIT_FAIL
+        role = (args.role or "").strip()
+        if not role:
+            print("crew landing 要给 --role（sailor／captain／mate／second_mate）", file=sys.stderr)
+            return EXIT_FAIL
+        if args.landing_file:
+            try:
+                readback = Path(args.landing_file).read_text(encoding="utf-8")
+            except OSError as exc:
+                print(f"读回文件读不出来：{exc}", file=sys.stderr)
+                return EXIT_FAIL
+        elif args.landing_text:
+            readback = args.landing_text
+        else:
+            print("crew landing 要给 --file 或 --text（读回的正文，末行带 __AUR_LANDING__）",
+                  file=sys.stderr)
+            return EXIT_FAIL
+        res = crew.landing(state, role, readback, repo=repo)
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif res.get("ok"):
+            print(f"✓ {role} 落档核过：{res.get('provider')}/{res.get('model')}（记在 {res.get('landed_at')}）")
+            print("  台账仍要逐字写清「读的是界面标签」，⛔ 别把这一行当档位证明本身")
+        else:
+            print(f"✗ {role} 落档没核过：{res.get('reason')}", file=sys.stderr)
+        return 0 if res.get("ok") else EXIT_FAIL
 
     if action == "assign":
         state = crew.load(repo) or json.loads(json.dumps(crew.CREW_SCHEMA))
@@ -5034,9 +11319,10 @@ def cmd_crew(repo: Path, args) -> int:
                     print(f"✗ {role}：候选全不可用，这条角色没配上", file=sys.stderr)
                     return 1
                 cand, cmd, probe = chosen
-                state.setdefault(role, {})["command"] = cmd
-                state.setdefault(role, {})["model"] = {"provider": cand["provider"],
-                                                       "model": cand["model"]}
+                # 换首选＝旧首选自动降 fallback[0]，旧链顺位后移（2026-11-29 教师令）
+                state[role] = crew.rotate_on_assign(state.get(role) or {}, cmd,
+                                                    {"provider": cand["provider"],
+                                                     "model": cand["model"]})
                 print(f"✓ {role} → {cand['provider']}/{cand['model']}"
                       f"（探活落档已核）")
         # 命名参数优先；没给的保留原值（⛔ 不静默清空）
@@ -5109,7 +11395,8 @@ def cmd_crew(repo: Path, args) -> int:
         # 落盘
         for key in ("sailor", "captain", "mate", "second_mate"):
             if given.get(key):
-                state.setdefault(key, {})["command"] = given[key]
+                # 命名参数换首选同样走降位（旧首选→fallback[0]，旧链后移）
+                state[key] = crew.rotate_on_assign(state.get(key) or {}, given[key])
         if given.get("sailor_fix"):
             state.setdefault("sailor", {})["fix_command"] = given["sailor_fix"]
         # 模型二元组（可选，JSON）——四个角色都收
@@ -5124,6 +11411,11 @@ def cmd_crew(repo: Path, args) -> int:
         state["probed_at"] = utc_now()
         probe_res = crew.probe(state)
         state["probe_ok"] = probe_res.get("ok")
+        # 软限制：船长与大副最好不要同一模型（意见多样性）。只告警不拦——
+        # 单通道用户没得选，硬拦会把人挡在门外（2026-11-29 教师令）。
+        for a, b, m in crew.model_conflicts(state):
+            print(f"⚠️ {a} 与 {b} 用了同一个模型 {m}——两席同源会稀释分歧信号，"
+                  f"建议换掉一个（软限制，不拦）", file=sys.stderr)
 
         miss = crew.missing_roles(state)
         if miss:
@@ -5154,7 +11446,8 @@ def cmd_crew(repo: Path, args) -> int:
                           "missing": crew.missing_roles(state)},
                          ensure_ascii=False, indent=2))
     else:
-        print(crew.describe(state))
+        # 生效配置视图（A·B6）：每席的命令（抹凭据）＋模型二元组。
+        print(crew.describe_effective(state))
         miss = crew.missing_roles(state)
         if miss:
             print(f"  缺必填角色：{', '.join(miss)}")
@@ -5162,6 +11455,8 @@ def cmd_crew(repo: Path, args) -> int:
         for role, res in (probe_res.get("roles") or {}).items():
             mark = "✓" if res.get("ok") else "✗"
             print(f"  {mark} {role}: {res.get('exe') or res.get('reason', '?')}")
+            if not res.get("ok") and res.get("fix"):
+                print("      fix：{}".format(res["fix"]))
     return 0
 
 
@@ -5181,7 +11476,20 @@ def main():
         and os.environ.get("AURORA_LOG_STDOUT", "").strip() not in ("0", "false", "off")
     set_echo(not args.json and not getattr(args, "quiet", False),
              mirror_stdout=(not args.json) and mirror)
-    repo = Path(args.repo).resolve()
+    repo = Path(args.repo).resolve() if args.repo else Path.cwd().resolve()
+    # 库根向上查找（2026-11-27 加，D3）：`--repo` 缺省是「当前目录」，在子目录里跑就会静默开出
+    # 一个平行库（病灶：skills/<技能>/.aurora 就是这么生出来的，同一张卡被重复收录）。
+    # 规矩：给了 --repo 就按它来（⛔ 不改显式语义）；没给则从 cwd 向上找已有库，
+    # 找到就沿用并说一声，找不到才在当前目录建库并打印「新建库于 <路径>」。
+    # ⛔ 不静默迁移既有库——搬家是另一件事。
+    if not args.repo:
+        found = find_store_root(Path.cwd())
+        if found is not None and found != repo:
+            print("库根  从 {} 向上找到已有库：{}（⛔ 不在当前目录另开一个）"
+                  .format(Path.cwd(), found), file=sys.stderr)
+            repo = found
+        elif found is None and args.command in ("init", "intake"):
+            print("新建库于 {}".format(repo / DEFAULT_STORE), file=sys.stderr)
     if args.command == "forks":
         return cmd_forks(repo, args)
     if args.command == "crew":
@@ -5201,35 +11509,142 @@ def main():
             return 2
         return subprocess.run([sys.executable, str(selftest)], check=False).returncode
     try:
+        if args.command == "improve":
+            return cmd_improve(repo, args)
         if args.command == "init":
-            return init(repo, args.file)
+            return init(repo, args.file, force=getattr(args, "force", False))
+        if args.command == "intake":
+            paths = list(args.file or [])
+            directory = Path(args.dir) if args.dir else (repo / INBOX)
+            if not directory.is_absolute():
+                directory = repo / directory
+            if not paths:
+                paths = sorted(str(item) for item in directory.glob("*")
+                               if item.suffix in (".md", ".json") and item.is_file())
+                if not paths:
+                    print("没有可收的卡：{} 下没有 .md／.json".format(directory), file=sys.stderr)
+                    return 2
+            return intake(repo, paths, force=args.force, dry=args.intake_dry,
+                          no_chain=args.no_chain)
+        if args.command == "preflight":
+            ids = [item.strip() for item in args.tasks.split(",") if item.strip()] if args.tasks else None
+            return preflight_batch(repo, ids, chain_mode=args.skills_mode)
+        if args.command == "skills":
+            root = Path(args.root) if args.root else skills_root_now()
+            if args.build:
+                extra = None
+                if args.extra:
+                    extra = json.loads(Path(args.extra).read_text(encoding="utf-8"))
+                data = skillchain.build_manifest(root, extra=extra)
+                target = root / skillchain.MANIFEST_NAME
+                write_json(target, data)
+                print("WROTE {}（{} 条）".format(target, len(data["skills"])))
+            if args.skills_list:
+                for entry in skillchain.index(root, "scan"):
+                    print("{}\t{}\t{}".format(entry["name"], entry["dir"], entry["kind"]))
+            if not args.build and not args.skills_list:
+                print("用 --build 出清单，或 --list 看索引", file=sys.stderr)
+                return 2
+            return 0
         if args.command == "dry-run":
             return dry_run(repo)
+        if args.command == "doctor":
+            return doctor(repo, as_json=getattr(args, "json", False))
+        if args.command == "patrol":
+            import patrol
+            report = patrol.inspect(repo, execute=bool(getattr(args, "execute", False)))
+            print(json.dumps(report, ensure_ascii=False, indent=2) if args.json
+                  else patrol.render(report))
+            return 0
+        if args.command == "board":
+            import coordination
+            if args.post:
+                if not args.task or not args.to:
+                    print("board --post 需要 --task 与至少一个 --to", file=sys.stderr)
+                    return 2
+                row = coordination.post(repo, args.task, args.to, args.kind, args.post,
+                                        task_id=args.task, wait_key=args.wait_key)
+                print(json.dumps(row, ensure_ascii=False, indent=2) if args.json
+                      else "board #{} {} → {}：{}".format(row["id"], row["sender"], ",".join(row["recipients"]), row["summary"]))
+                return 0
+            rows = coordination.read_board(repo, recipient=args.task)
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=2))
+            else:
+                for row in rows:
+                    print("#{} {} → {} [{}] {}".format(row["sequence"], row["sender"],
+                          ",".join(row["recipients"]), row["kind"], row["summary"]))
+                if not rows:
+                    print("号令板还没有消息")
+            return 0
+        if args.command == "brief":
+            return cmd_brief(repo, args)
         if args.command == "status":
             voice = "plain" if getattr(args, "voice_plain", False) else getattr(args, "voice", None)
             if not args.task:
                 return status_all(repo, as_json=getattr(args, "json", False),
                                   stale_days=getattr(args, "stale_days", 7),
-                                  portable=getattr(args, "portable", False), voice=voice)
+                                  portable=getattr(args, "portable", False), voice=voice,
+                                  quiet=bool(getattr(args, "quiet", False)))
             return status(repo, args.task, as_json=getattr(args, "json", False), voice=voice)
         if args.command == "reply":
             path, payload = write_reply(repo, args.task, args.text, args.sender)
             print(f"reply written: {path}")
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "codes":
+            return cmd_codes(repo, as_json=getattr(args, "json", False),
+                             fix=bool(getattr(args, "fix", False)))
+        if args.command == "cardcheck":
+            return cmd_cardcheck(repo, list(args.path or []),
+                                 as_json=getattr(args, "json", False))
         if args.command == "logs":
             return cmd_logs(repo, args.task, tail=args.tail, since=args.since,
                             as_json=getattr(args, "json", False))
+        if args.command == "view":
+            from aurora_view import ensure_view, stop_views
+            if args.stop:
+                stop_views(repo=repo, port=args.port)
+                return 0
+            ensure_view(repo, args.task, open_browser=not args.no_browser,
+                        port=args.port, host=args.host)
+            return 0
+        if args.command == "watch":
+            return watch_task(repo, args.task, pid=args.pid, follow=args.follow,
+                              interval=max(0.2, args.interval))
+        if args.command == "wait":
+            return cmd_wait(repo, args.task, timeout=args.timeout, interval=args.interval,
+                            as_json=getattr(args, "json", False))
+        if args.command == "inbox":
+            return cmd_inbox(repo, as_json=getattr(args, "json", False),
+                             read=bool(getattr(args, "read", False)),
+                             task_id=getattr(args, "task", None))
         if args.command == "run":
+            if getattr(args, "detach", False):
+                return launch_detached(repo, args.task, cost=args.cost, resume=args.resume,
+                                       rework=args.rework, as_json=getattr(args, "json", False),
+                                       no_view=args.no_view)
             # 默认打开只读 GUI；它是显示层，启动失败只能警告，⛔ 不能阻断或改变 run 裁决。
             if not getattr(args, "no_view", False):
                 try:
                     from aurora_view import ensure_view
-                    ensure_view(repo, args.task)
+                    ensure_view(repo, args.task,
+                                stream=sys.stderr if getattr(args, "json", False) else sys.stdout)
                 except Exception as exc:
                     print(f"航海日志 GUI 未启动（不影响本次 run）：{exc}", file=sys.stderr, flush=True)
+            else:
+                # 开船打印地址（2026-12-01，aurora-notify-p1）：--no-view 也要说一句，
+                # ⛔ 静默略过。--json 时不打：stdout 要留给机器读的 JSON。
+                if not getattr(args, "json", False):
+                    print_view_skipped()
             return run_task(repo, args.task, args.cost, resume=getattr(args, "resume", False),
                             rework=getattr(args, "rework", False),
+                            as_json=getattr(args, "json", False))
+        if args.command == "hold":
+            _scope = args.scope or (("skill:" + args.scope_skill) if args.scope_skill else None)
+            return hold_cli(repo, scope=_scope, task_id=args.task, reason=args.reason,
+                            release=args.release, list_only=args.list_only,
+                            until_hours=args.until_hours,
                             as_json=getattr(args, "json", False))
         if args.command == "sources":
             return sources_cli(repo, args.task, advance=args.ok, fail_name=args.fail_name,
@@ -5258,9 +11673,32 @@ def main():
                     file=sys.stderr,
                 )
                 return 3
-            return commit_task(repo, args.task)
+            return commit_task(repo, args.task, message=getattr(args, "message", None),
+                               land=False if getattr(args, "no_land", False) else None)
+        if args.command == "autocommit":
+            return autocommit_task(repo, args.task, message=getattr(args, "message", None),
+                                   land=False if getattr(args, "no_land", False) else None)
+        if args.command == "land":
+            return land_task(repo, args.task, as_json=getattr(args, "json", False))
         if args.command == "clean":
-            return clean_task(repo, args.task, force=getattr(args, "force", False))
+            if getattr(args, "orphans", False):
+                return clean_orphans(repo, prune=getattr(args, "prune", False))
+            if getattr(args, "all_clean", False):
+                # 先干跑再执行（B3）：默认干跑；真收要 --yes 且必须在交互终端。
+                dry = getattr(args, "clean_dry", False) or not getattr(args, "yes", False)
+                if not dry and not sys.stdin.isatty():
+                    print("clean --all-clean 真收必须来自交互终端；非交互只能干跑",
+                          file=sys.stderr)
+                    return EXIT_NEEDS_HUMAN
+                return clean_all(repo, dry_run=dry)
+            if not args.task:
+                print("clean 需要 --task，或 --all-clean／--orphans", file=sys.stderr)
+                return EXIT_FAIL
+            # 2026-11-28 修：`--task` 这条路原先没把 `--dry-run` 传下去，
+            # 于是 `clean --task X --dry-run` 静默地**真删**了 worktree（当天实测删掉一张）。
+            # 干跑必须真干跑：参数一路传到 clean_task 的 dry_run。
+            return clean_task(repo, args.task, force=getattr(args, "force", False),
+                              dry_run=getattr(args, "clean_dry", False))
     except AuroraError as exc:
         # 带出路的错误：先打错在哪，再打 fix；⛔ 不吞 fix。
         print(exc.render(), file=sys.stderr)

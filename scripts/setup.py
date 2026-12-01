@@ -29,6 +29,23 @@ except Exception:  # pragma: no cover
 STORE = ".aurora"
 DEMO_ID = "hello-aurora"
 
+# 首次运行必须让用户看见的执行权限选择（2026-11-28 用户令）。
+# ⛔ 只说明与建议，不替用户改宿主权限；YOLO 也不绕过天明渡自己的验收与提交闸。
+PERMISSION_NOTICE = (
+    "执行权限建议：若你接受宿主在当前任务目录内自动执行命令与改文件，最好开放 YOLO／自动批准；"
+    "否则航行中可能多次停下等你批准，看起来像卡住。"
+)
+PERMISSION_BOUNDARY = (
+    "边界：只在可信仓库、可信任务卡与明确路径边界内开放；YOLO 不等于允许越界写入、提交或推送，"
+    "天明渡的测试、评审、ready_to_commit 与人工签字闸照常生效。"
+)
+
+
+def print_permission_notice():
+    warn(PERMISSION_NOTICE)
+    dim(PERMISSION_BOUNDARY)
+    dim("请在你的宿主／agent 权限设置里自行选择；本向导不替你开启，也不读取或修改权限配置。")
+
 
 def hdr(text):
     print(f"\n── {text} ─────────────────────────────")
@@ -161,6 +178,12 @@ def first_run_doc(repo, cards, jobs):
         "3. `allowed_paths` 之外的任何写入都会阻断 `ready_to_commit`。",
         "4. `feedback_command` 只收建议，不进裁决；它的产物是 `evidence/feedback.md`。",
         "",
+        "## 首次运行的执行权限（先选，再发船）",
+        "",
+        f"- {PERMISSION_NOTICE}",
+        f"- {PERMISSION_BOUNDARY}",
+        "- 请在你的宿主／agent 权限设置里自行选择；setup 不替你开启。若选择逐次批准，长航次要预留人在场处理批准提示的时间。",
+        "",
         "## 三条命令",
         "",
         "```bash",
@@ -250,6 +273,7 @@ def main():
     print("\n天明渡 · 首次接入向导  （Aurora）")
     dim("本向导只做三件事：体检依赖、采集卡与路径、写配置并验证。")
     dim("⛔ 不收集凭据，不跑你的实现命令。")
+    print_permission_notice()
 
     # ── 1/5 体检 ─────────────────────────────────────────────
     hdr("1/5 体检")
@@ -387,7 +411,10 @@ def main():
 
             sailor = args.sailor or _ask("Q1 首轮实现命令？", allow_empty=False)
             sailor_fix = args.sailor_fix if args.sailor_fix is not None else _ask("Q1b 失败后修复命令？")
-            captain = args.captain or _ask("Q2 第一名独立评审命令？", allow_empty=False)
+            import crew as crewmod
+            captain = args.captain or _ask("Q2 第一名独立评审命令？",
+                                           default=crewmod.default_captain()["command"],
+                                           allow_empty=False)
             mate = args.mate or _ask("Q3 第二名独立评审命令？", allow_empty=False)
             second_mate = args.second_mate if args.second_mate is not None else _ask("Q4 可选的第三名评审命令？")
             goal = args.goal
@@ -415,9 +442,9 @@ def main():
             dim("这不是可选项——没有船长，卡永远到不了 ready，run 会被 preflight 拦下。")
             dim("选角（交互，只问两个必填）：")
             dim(f"  python3 scripts/aurora.py --repo {repo} crew assign")
-            dim("或一次给全：")
+            dim("或一次给全（船长缺省＝当前宿主，可不传 --captain）：")
             dim(f"  python3 scripts/aurora.py --repo {repo} crew assign "
-                "--sailor \"<实现命令>\" --captain \"<评审命令>\"")
+                "--sailor \"<实现命令>\"")
             dim("⛔ 别用 approval_policy=none 绕过——那等于没有评审，回执会记 review_waived。")
         else:
             ok(f"船员已配置：{crewmod.describe(existing)}")

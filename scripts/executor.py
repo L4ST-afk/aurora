@@ -21,8 +21,8 @@ ssh / deskfleet 是同一个接口的另两种实现，⛔ 在这层加任何业
     5 失败必留 handle：超时/崩溃后仍能读到最后一个 seq
     6 控制面消失不影响本地可读：事件与卡副本都落执行机本地目录
 
-事件形（JSONL，一行一条）
-    {"seq":12,"t":"…","attempt":2,"kind":"test","exit":1,"name":"pytest -q","tail":"…","log":"…"}
+事件形（JSONL，一行一条；identity 字段可选，event_seq 与 seq 同号）
+    {"seq":12,"event_seq":12,"t":"…","attempt":2,"kind":"test","exit":1,"name":"pytest -q","tail":"…","log":"…"}
 
 用法：
     python3 scripts/executor.py --self-test
@@ -41,15 +41,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import filelock  # noqa: E402
+import runtime_policy  # noqa: E402
 
 EVENTS_NAME = "events.jsonl"
 LOCK_NAME = ".events.lock"
 LOG_DIR = "logs"
-KINDS = ("start", "impl", "build", "test", "goal", "review", "exit")
-TAIL_BYTES = 4096
-# ⛔ 只留尾巴是错的（2026-11-25 实测）：`perch run --json` 的输出顺序是
-# 「正文在前、contextSnapshot 在后」，而 contextSnapshot 有几千字。只留最后 4096 字节
-# ⇒ 评审席说了什么被整段挤掉，日志里只剩 token 统计。**评审的理由比它的 token 数重要。**
+KINDS = ("start", "impl", "fix", "build", "test", "goal", "review", "panel", "feedback", "exit")
+# ⛔ 只留尾巴是错的（2026-11-25 实测）：旧值 TAIL_BYTES=4096 只留最后 4096 字节，
+# `perch run --json` 的输出顺序是「正文在前、contextSnapshot 在后」，而 contextSnapshot 有几千字，
+# 只留尾巴 ⇒ 评审席说了什么被整段挤掉，日志里只剩 token 统计。**评审的理由比它的 token 数重要。**
 # 改为头尾都留：头 60%、尾 40%，中间插一行说明截了多少字。
 KEEP_BYTES = 16000
 
@@ -71,6 +71,51 @@ def _now():
 
 def _canonical(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+_EVENT_IDENTITY_FIELDS = (
+    "task_id", "episode_id", "launch_id", "run_id", "attempt_id",
+    "decision_id", "policy_version", "evidence_bundle_hash",
+)
+
+
+def _event_identity_fields(*, task_id=None, episode_id=None, launch_id=None,
+                           run_id=None, attempt_id=None, decision_id=None,
+                           policy_version=None, evidence_bundle_hash=None):
+    """Build optional unified identity without rewriting legacy event keys."""
+    if all(value is not None for value in
+           (task_id, episode_id, launch_id, attempt_id)):
+        identity = runtime_policy.event_identity(
+            task_id=task_id, episode_id=episode_id, launch_id=launch_id,
+            run_id=run_id, attempt_id=attempt_id, policy_version=policy_version)
+        fields = {name: identity[name] for name in (
+            "task_id", "episode_id", "launch_id", "run_id", "attempt_id",
+            "decision_id", "policy_version")}
+    else:
+        # Partial identity is useful for older callers migrating field by field.
+        # Only an explicit launch may default run_id; never derive a fresh launch
+        # from a logical run supplied without task/episode coordinates.
+        fields = {}
+        for name, value in (("task_id", task_id), ("launch_id", launch_id),
+                            ("run_id", run_id), ("attempt_id", attempt_id)):
+            if value is not None:
+                fields[name] = str(value)
+        if episode_id is not None:
+            if isinstance(episode_id, bool):
+                raise ValueError("episode_id must be an integer")
+            try:
+                fields["episode_id"] = int(episode_id)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("episode_id must be an integer") from exc
+        if policy_version is not None:
+            fields["policy_version"] = str(policy_version)
+        if launch_id is not None and run_id is None:
+            fields["run_id"] = str(launch_id)
+    if decision_id is not None:
+        fields["decision_id"] = str(decision_id)
+    if evidence_bundle_hash is not None:
+        fields["evidence_bundle_hash"] = str(evidence_bundle_hash)
+    return fields
 
 
 # ── 卡指纹（不变量 1）────────────────────────────────────────────────────
@@ -112,17 +157,40 @@ def read_events(directory):
 
 
 def append_event(directory, kind, *, attempt=None, name=None, exit_code=None,
-                 tail="", log=None, handle=None):
-    """追加一条事件。seq 由账本自己推，⛔ 调用方不得自带 seq（撞号就乱序）。"""
+                 tail="", log=None, handle=None, task_id=None, episode_id=None,
+                 launch_id=None, run_id=None, attempt_id=None, decision_id=None,
+                 policy_version=None, evidence_bundle_hash=None, event_seq=None):
+    """追加一条事件。seq 由账本自己推，event_seq 是 seq 的统一别名。
+
+    新 identity 参数均为可选；完整坐标复用 runtime_policy.event_identity，
+    但保留旧 attempt 字段的原值与默认行为。调用方不得覆盖 seq。
+    """
     if kind not in KINDS:
         raise ValueError("unknown event kind: %r（只认 %s）" % (kind, "/".join(KINDS)))
+    if event_seq is not None and (isinstance(event_seq, bool)
+                                  or not isinstance(event_seq, int)):
+        raise ValueError("event_seq must be an integer")
+    identity_requested = any(value is not None for value in
+                             (task_id, episode_id, launch_id, run_id,
+                              attempt_id, policy_version))
+    if attempt_id is None and attempt is not None and identity_requested:
+        attempt_id = attempt
+    identity_fields = _event_identity_fields(
+        task_id=task_id, episode_id=episode_id, launch_id=launch_id,
+        run_id=run_id, attempt_id=attempt_id, decision_id=decision_id,
+        policy_version=policy_version, evidence_bundle_hash=evidence_bundle_hash)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     with iosafe_lock(directory):
         last, _bad = read_events(directory)
         seq = (last[-1]["seq"] + 1) if last else 1
-        event = {"seq": seq, "t": _now(), "attempt": attempt, "kind": kind,
-                 "exit": exit_code, "name": name, "tail": _keep_both_ends(tail)}
+        if event_seq is not None and event_seq != seq:
+            raise ValueError("event_seq must match ledger seq: expected %d, got %d"
+                             % (seq, event_seq))
+        event = {"seq": seq, "event_seq": seq, "t": _now(), "attempt": attempt,
+                 "kind": kind, "exit": exit_code, "name": name,
+                 "tail": _keep_both_ends(tail)}
+        event.update(identity_fields)
         if log:
             event["log"] = str(log)
         # 完整日志另存执行机本地（事件里只留尾巴与路径）——先落文件再写事件行，
@@ -170,13 +238,47 @@ def last_seq(directory):
 # ── local 实现（四函数）────────────────────────────────────────────────────
 
 
+def _handle_identity(handle):
+    return {name: handle[name] for name in _EVENT_IDENTITY_FIELDS
+            if handle.get(name) is not None}
+
+
 class LocalExecutor:
     """本机执行器：spawn 起子进程，read 读事件，collect 收结果，kill 中止。"""
 
     kind = "local"
 
     def spawn(self, card, command, cwd, timeout, env=None, directory=None,
-              stage="impl", attempt=None):
+              stage="impl", attempt=None, *, task_id=None, episode_id=None,
+              launch_id=None, run_id=None, attempt_id=None, decision_id=None,
+              policy_version=None, evidence_bundle_hash=None):
+        identity_requested = any(value is not None for value in
+                                 (task_id, episode_id, launch_id, run_id,
+                                  attempt_id, policy_version))
+        if attempt_id is None and attempt is not None and identity_requested:
+            attempt_id = attempt
+        if task_id is not None and episode_id is not None:
+            # A resume supplies the logical run_id but gets a fresh launch and
+            # attempt unless the caller explicitly pins them.
+            identity = runtime_policy.new_run_identity(
+                task_id, episode_id, run_id=run_id, launch_id=launch_id)
+            identity_fields = {name: identity[name] for name in (
+                "task_id", "episode_id", "launch_id", "run_id", "attempt_id",
+                "policy_version")}
+            if attempt_id is not None:
+                identity_fields["attempt_id"] = str(attempt_id)
+            if policy_version is not None:
+                identity_fields["policy_version"] = str(policy_version)
+        else:
+            identity_fields = _event_identity_fields(
+                task_id=task_id, episode_id=episode_id, launch_id=launch_id,
+                run_id=run_id, attempt_id=attempt_id, decision_id=decision_id,
+                policy_version=policy_version,
+                evidence_bundle_hash=evidence_bundle_hash)
+        if decision_id is not None:
+            identity_fields["decision_id"] = str(decision_id)
+        if evidence_bundle_hash is not None:
+            identity_fields["evidence_bundle_hash"] = str(evidence_bundle_hash)
         directory = Path(directory) if directory else Path(tempfile.mkdtemp(prefix="aurora-exec-"))
         directory.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
@@ -188,10 +290,13 @@ class LocalExecutor:
         handle = {"id": "local-%d-%d" % (os.getpid(), proc.pid), "pid": proc.pid,
                   "dir": str(directory), "card": fingerprint, "attempt": attempt,
                   "stage": stage, "started": started, "timeout": timeout}
+        handle.update(identity_fields)
+        identity = _handle_identity(handle)
         append_event(directory, "start", attempt=attempt, name=command,
-                     handle=handle["id"])
+                     handle=handle["id"], **identity)
         append_event(directory, "exit" if stage == "exit" else stage,
-                     attempt=attempt, name=command, handle=handle["id"], tail="")
+                     attempt=attempt, name=command, handle=handle["id"], tail="",
+                     **identity)
         return handle, proc
 
     def read(self, handle, since=0):
@@ -216,7 +321,8 @@ class LocalExecutor:
         if events:
             result["log"] = events[-1].get("log")
         append_event(handle["dir"], "exit", attempt=handle.get("attempt"),
-                     exit_code=proc.returncode, tail=result["output"], handle=handle["id"])
+                     exit_code=proc.returncode, tail=result["output"],
+                     handle=handle["id"], **_handle_identity(handle))
         if not card_unchanged(card, handle["card"]):
             result["invariant_violation"] = "card_changed"
         return result
@@ -227,7 +333,8 @@ class LocalExecutor:
         except (ProcessLookupError, PermissionError):
             pass
         append_event(handle["dir"], "exit", attempt=handle.get("attempt"),
-                     exit_code=None, tail="killed: %s" % reason, handle=handle["id"])
+                     exit_code=None, tail="killed: %s" % reason,
+                     handle=handle["id"], **_handle_identity(handle))
 
 
 # ── 一次性批准（2026-11-25 借 OpenMausBot 权限代理）────────────────────────
@@ -288,7 +395,7 @@ def consume_approval(directory, command, paths=None, attempt=None):
 # ── resume-brief（stuck 时必须可本地读出）────────────────────────────────
 
 BRIEF_FIELDS = ("task_id", "attempts", "failed_step", "failing_test", "last_event_seq",
-                "diff_path", "budget_left", "resume_cmd")
+                "diff_path", "budget_left", "resume_cmd", "event_read_status", "bad_event_lines")
 
 
 def write_resume_brief(directory, receipt=None, task=None):
@@ -302,13 +409,16 @@ def write_resume_brief(directory, receipt=None, task=None):
             task = json.loads((directory / "task.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             task = {}
-    events, _bad = read_events(directory)
+    events, bad = read_events(directory)
     brief = {
         "task_id": receipt.get("task_id") or task.get("id"),
         "attempts": receipt.get("attempts", task.get("attempts")),
         "failed_step": receipt.get("failed_step") or receipt.get("reason"),
         "failing_test": receipt.get("failing_test"),
         "last_event_seq": events[-1]["seq"] if events else 0,
+        # 坏行不能静默变成「没有事件」：恢复者必须知道账本是否完整。
+        "event_read_status": "degraded" if bad else "ok",
+        "bad_event_lines": bad,
         "diff_path": receipt.get("diff_path"),
         "budget_left": receipt.get("budget_left"),
         "resume_cmd": "aurora.py run --repo <repo> --task %s --resume"
@@ -342,11 +452,12 @@ def self_test():
              [x["seq"] for x in events] == [1, 2, 3, 4, 5] and bad == 0, events)
         case("E1b last_seq 与末条一致", last_seq(d) == 5, last_seq(d))
 
-        # E2 tail 有界 + 完整日志落本地
-        append_event(d, "test", attempt=1, name="big", exit_code=1, tail="y" * 9000)
+        # E2 tail 有界 + 完整日志落本地（头尾都留 16000，中间插一行说明截了多少）
+        append_event(d, "test", attempt=1, name="big", exit_code=1, tail="y" * 20000)
         events, _bad = read_events(d)
         last = events[-1]
-        case("E2 tail ≤ %d 字节" % TAIL_BYTES, len(last["tail"].encode("utf-8")) <= TAIL_BYTES,
+        case("E2 tail 有界（头尾都留，中间略去说明）",
+             "中间略去" in last["tail"] and len(last["tail"].encode("utf-8")) < 20000,
              len(last["tail"]))
         case("E2b 完整日志落在本地 logs/ 且文件在盘",
              last.get("log") and Path(last["log"]).is_file(), last.get("log"))
@@ -399,6 +510,13 @@ def self_test():
              set(BRIEF_FIELDS) <= set(brief) and path.is_file()
              and json.loads(path.read_text(encoding="utf-8"))["task_id"] == "AUR-1", brief)
         case("E8b 缺的字段留 null 不编", brief["failing_test"] is None, brief)
+        case("E8c 正常事件账显式完整", brief["event_read_status"] == "ok" and brief["bad_event_lines"] == 0, brief)
+        with (d / "t1" / EVENTS_NAME).open("a", encoding="utf-8") as fh:
+            fh.write("{broken\n")
+        degraded, _ = write_resume_brief(d / "t1", {"task_id": "AUR-1"}, {})
+        case("E8d 坏事件行显式降级且保留可读序号",
+             degraded["event_read_status"] == "degraded" and degraded["bad_event_lines"] == 1
+             and degraded["last_event_seq"] == 0, degraded)
 
         # E9–E11 一次性批准（借 OpenMausBot 权限代理）
         adir = tmp / "approve"
@@ -411,6 +529,83 @@ def self_test():
              consume_approval(adir, "npm run build --force", ["dist"], 2)["reason"] == "no_approval", "")
         issue_approval(adir, "rm -rf cache", [], 3, ttl_s=-1)
         case("E11 过期凭证不认", consume_approval(adir, "rm -rf cache", [], 3)["reason"] == "expired", "")
+
+        # E12–E17 unified runtime identity：旧字段不变，新坐标可回放。
+        legacy = append_event(tmp / "legacy", "test", attempt=7)
+        case("E12 legacy 默认保留且 event_seq 与 seq 同号",
+             legacy["seq"] == legacy["event_seq"] == 1
+             and legacy["attempt"] == 7 and "task_id" not in legacy
+             and "attempt_id" not in legacy
+             and legacy["name"] is None and legacy["exit"] is None, legacy)
+
+        identity_dir = tmp / "identity"
+        first = append_event(
+            identity_dir, "test", attempt=2, task_id="task-1", episode_id=3,
+            launch_id="launch-1", run_id="run-1", attempt_id="attempt-1",
+            decision_id="decision-1", policy_version="policy-test",
+            evidence_bundle_hash="sha256:abc", event_seq=1)
+        expected_identity = {
+            "task_id": "task-1", "episode_id": 3, "launch_id": "launch-1",
+            "run_id": "run-1", "attempt_id": "attempt-1",
+            "decision_id": "decision-1", "policy_version": "policy-test",
+            "evidence_bundle_hash": "sha256:abc",
+        }
+        case("E13 unified identity 字段原样落账",
+             first["seq"] == first["event_seq"] == 1
+             and first["attempt"] == 2
+             and all(first.get(key) == value
+                     for key, value in expected_identity.items()), first)
+
+        second = append_event(
+            identity_dir, "exit", attempt=3, task_id="task-1", episode_id=3,
+            launch_id="launch-2", run_id="run-1", attempt_id="attempt-2",
+            decision_id="decision-2")
+        case("E14 新 launch 不与逻辑 run 混同",
+             second["seq"] == second["event_seq"] == 2
+             and second["run_id"] == first["run_id"] == "run-1"
+             and second["launch_id"] == "launch-2" != first["launch_id"], second)
+
+        try:
+            append_event(identity_dir, "test", event_seq=99)
+            seq_rejected = False
+        except ValueError:
+            seq_rejected = True
+        case("E15 调用方不能覆盖账本 seq",
+             seq_rejected and last_seq(identity_dir) == 2, last_seq(identity_dir))
+
+        h4, p4 = ex.spawn(
+            card, "printf identity", work, 10, directory=d / "spawn4", attempt=4,
+            task_id="task-1", episode_id=3, launch_id="launch-4", run_id="run-4",
+            attempt_id="attempt-4", decision_id="decision-4",
+            policy_version="policy-test", evidence_bundle_hash="sha256:abc")
+        r4 = ex.collect(h4, p4, card)
+        evs4 = ex.read(h4, 0)
+        case("E16 LocalExecutor 全程透传 identity",
+             r4["exit_code"] == 0 and all(
+                 ev.get("task_id") == "task-1" and ev.get("episode_id") == 3
+                 and ev.get("launch_id") == "launch-4"
+                 and ev.get("run_id") == "run-4"
+                 and ev.get("attempt_id") == "attempt-4"
+                 and ev.get("decision_id") == "decision-4"
+                 and ev.get("policy_version") == "policy-test"
+                 and ev.get("evidence_bundle_hash") == "sha256:abc"
+                 for ev in evs4), evs4)
+
+        h5, p5 = ex.spawn(card, "true", work, 10, directory=d / "spawn5",
+                          task_id="task-1", episode_id=3, run_id="run-shared")
+        h6, p6 = ex.spawn(card, "true", work, 10, directory=d / "spawn6",
+                          task_id="task-1", episode_id=3, run_id="run-shared")
+        ex.collect(h5, p5, card)
+        ex.collect(h6, p6, card)
+        evs5, evs6 = ex.read(h5, 0), ex.read(h6, 0)
+        case("E17 省略 launch_id 时每次 spawn 都是新 launch",
+             h5["run_id"] == h6["run_id"] == "run-shared"
+             and h5["launch_id"] != h6["launch_id"]
+             and h5["attempt_id"] != h6["attempt_id"]
+             and evs5[0]["run_id"] == evs6[0]["run_id"] == "run-shared"
+             and evs5[0]["launch_id"] != evs6[0]["launch_id"]
+             and evs5[0].get("decision_id") and evs6[0].get("decision_id"),
+             {"h5": h5, "h6": h6})
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)

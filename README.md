@@ -9,15 +9,21 @@
 > 汽笛三响，长夜相将；
 > 天明十六铺，东海已渡港。
 
-长程执行 skill：夜里跨会话继续实现、测试、修复和审查，每轮停下来等你验。约束来自你写在卡上的验收命令与人工 commit 门，而不是模型自觉。
+**一句话定位**：受控工程任务的可恢复长程执行工位——夜里跨会话继续实现、测试、修复和审查，每趟停在 `ready_to_commit` 等你签字。约束来自你写在卡上的验收命令与人工 commit 门，而不是模型自觉。签字后默认提交并接入本地正本；⛔ 不自动提交、不 push、不远端 merge。
+
+**三句话看懂它**：
+
+1. **一张卡＝一件活。** 你写清楚「做什么、改哪些文件、怎么算做完」，它去干。
+2. **干在临时 worktree 里，不碰你的工作区。** 跑通了停在 `ready_to_commit` 等你签字。
+3. **没跑通就停在 `stuck`，但代码不丢。** `--resume` 接着跑，只复用已验证的实现；build／test／goal／独立评审／宿主签字始终重跑。
 
 ## 航线缘起
 
 旧时浙东沿海，“民主”号客轮午后自温州麻行码头起锚，出瓯江口，穿舟山群岛近海与夜雾，三百一十六海里、约二十二小时，次日天明靠泊上海十六铺。
 
-长程 AI 编码亦如一场夜航：夜幕下的模型有深不可测的算力，也潜藏着随时失控的幻觉与深海暗流。**天明渡（Aurora）** 是一套夜间无人值守的跨会话执行 Skill——它不依赖模型的“自觉”或自我表白，而是靠**舱界约束、路径白名单、退出码硬证据与人工靠岸门**，在黑夜里跨会话推进实现、测试、修复与盲审；每轮停下来，等你在黎明验收入港。
+长程 AI 编码亦如一场夜航：夜幕下的模型有深不可测的算力，也潜藏着随时失控的幻觉与深海暗流。**天明渡（Aurora）** 不依赖模型的“自觉”或自我表白，而是靠**舱界约束、路径白名单、退出码硬证据与人工靠岸门**，在黑夜里跨会话推进实现、测试、修复与盲审；每轮停下来，等你在黎明验收入港。
 
-## 航行法则与定位
+## 航行法则
 
 ### 1. 船线与舱界（约定与确定性）
 
@@ -31,7 +37,7 @@
 - **证据只认退出码**：build 与 test 必须留下真实进程退出码，评审席留下明确 `verdict`，不认任何“我觉得已经改好了”的文本宣称；另支持可选的目标证据（`goal_check`）与反馈说明（`feedback_command`）。
 - **前置预检（花钱前拒）**：`implement`/`build`/`test` 缺失、`review_commands` 为空这类“永远不可能 ready”的残缺卡，在**创建 worktree 与启动实现器之前**即拒收（`preflight_refused`），每条 refusal 必带一句 `fix:` 出路。`goal` 无 `goal_check` 不拒，只记 `goal_without_check` 警告；`approval_policy: "none"` 为显式豁免。
 - **不可篡改账本**：每条命令落盘 `evidence/ledger.jsonl`（`source: live`＋`counts_toward_ready`）；`receipt.fingerprint` 基于 worktree 实际改动与未跟踪文件内容算 sha256 前缀，是被测内容指纹，而非容易伪造的 commit hash。
-- **天明人工门**：默认不合并（merge）、不推送（push）；最终 `commit` 必须在交互式终端确认（非交互环境须显式声明 `AURORA_MANUAL_COMMIT=1`）。
+- **天明人工门**：最终 `commit` 必须在交互式终端确认（非交互环境须显式声明 `AURORA_MANUAL_COMMIT=1`）；确认后默认提交并本地接入正本，不推送（push）、不远端合并（merge）。`--no-land` 才只留在任务分支。
 
 ### 3. 船员编制与双层闸门（L0 & L1）
 
@@ -39,7 +45,7 @@
 
 | 船员角色 | 配置字段 | 职责与权限 |
 | :--- | :--- | :--- |
-| **水手（执行）** | `implement_command` / `fix_command` | 第 1 轮实现；第 2 轮起带报错现场修复 |
+| **水手（执行）** | `implement_command` / `fix_command` | 第 1 轮实现；第 2 轮起带报错现场修复。默认留空并继承全局，用户明确点名本卡角色才覆盖 |
 | **船长（主评审）** | `review_commands` | 常规航次的代码与结果审查，拥有通过权 |
 | **大副 / 二副（分歧席）** | `panel_commands`（≤3 席） | **无通过权**，仅在触发分歧闸时介入复核 |
 
@@ -80,8 +86,10 @@
  ready_to_commit ──► committed
     ▲                  ▲
     │                  │ commit --task <id> --yes（交互终端；
-    │                  │   非交互须 AURORA_MANUAL_COMMIT=1；无 push/merge）
-    └── stuck ──► run --resume（复用 worktree；能跳实现器就跳）
+    │                  │   非交互须 AURORA_MANUAL_COMMIT=1）
+   │                  │ 默认提交并接入本地正本；--no-land 才只留分支
+   │                  │ ⛔ 无 push／远端 merge
+    └── stuck ──► run --resume（复用已验证实现；五道闸重跑）
                   ├─ 验收标准改过 ⇒ 自动丢旧 worktree、按新标准重来
                   ├─ --rework ⇒ 标准没变也强制丢弃旧 worktree 重来
                   └─ 人给了答复 ⇒ 注入 $AURORA_REPLY
@@ -100,6 +108,8 @@ python3 scripts/setup.py --repo <repository>
 # 或使用主入口：
 python3 scripts/aurora.py setup --repo <repository>
 ```
+
+首屏会提示执行权限选择：可信仓库里建议开放 YOLO／自动批准以减少长航次的批准阻滞；是否开放由你决定，向导不改权限，测试／评审／提交／推送闸不受影响。每次 `run` 会分别打印可点击的本机与局域网 GUI 地址，固定 `.local` 名可得时也单列。
 
 按船员角色交互式装配：
 
@@ -121,16 +131,32 @@ python3 scripts/aurora.py --repo <repository> init --file tasks.example.json
 python3 scripts/aurora.py --repo <repository> dry-run
 # 2. 执行单次航程与查看账本状态
 python3 scripts/aurora.py --repo <repository> run --task <id>
+# 长航次用独立发船：启动器退出或外层任务超时不会带走引擎
+python3 scripts/aurora.py --repo <repository> run --task <id> --detach
 python3 scripts/aurora.py --repo <repository> status --task <id>
+# 主会话挂状态监听：状态变化、待签字、停滞、引擎中断都会输出事件
+python3 scripts/aurora.py --repo <repository> watch --task <id> --follow
 # 3. 晨间验收靠岸（交互式人工确认）
 python3 scripts/aurora.py --repo <repository> commit --task <id> --yes
 ```
 
-多张互不干扰的任务卡可并行夜航（仅在 `ready_to_commit` 之前并行，靠岸 `commit` 仍须逐卡人工确认）：
+多张互不干扰的任务卡可并行（仅在 `ready_to_commit` 之前并行，靠岸 `commit` 仍须逐卡人工确认）：
 
 ```bash
 python3 scripts/aurora_parallel.py --repo <repository> --jobs 2
+# 全天候自适应：每批后重采样，自动续发；不看白天／夜晚
+python3 scripts/aurora_parallel.py --repo <repository> --watch
+# 内置轻巡狩：默认只读；--execute 安全拓宽航道
+python3 scripts/aurora.py --repo <repository> patrol --execute
+# 独立协调页：/coordination；默认首页仍是现有航海日志
+# 常驻 GUI：启动器退出后继续存活；检阅完显式关闭
+python3 scripts/aurora.py --repo <repository> view --task <id>
+python3 scripts/aurora.py --repo <repository> view --stop
+# 公开航务板
+python3 scripts/aurora.py --repo <repository> board --json
 ```
+
+自适应调度按实时负载、可用内存、磁盘、任务声明的 `resources.memory_mb/disk_mb` 与真实冲突计算并发。未声明资源按 640 MB 内存／512 MB 盘估算；升档立即跟随当前资源，资源变紧或检测到用户活动时立即降档；活动读不出记 `unknown`，不谎称无人使用。成本上限和超时时长不再强制独航；改执行器、显式 `exclusive`、同坞与资源组仍串行。磁盘按 `st_blocks` 真实块占用，Docker.raw 等稀疏文件不按逻辑上限虚算；平台无此字段时回退逻辑大小并标注。轻巡狩报告陈旧占位、疑似无进度与资源瓶颈；安全执行只清确死占位、回收终态且干净的 worktree、唤醒已满足依赖，**不杀进程、不碰脏树、不删 evidence、不卸载服务、不改系统设置**。每卡有版本化 `plan.json` 与重规划触发器；公开航务板只协调不裁决，`depends_on` 未满足时等待、满足后自动唤醒。
 
 航程因分歧或耗尽重试进入 `stuck` 后，用 `--resume` 复用原 `worktree` 与已有代码继续推进：
 
@@ -138,12 +164,21 @@ python3 scripts/aurora_parallel.py --repo <repository> --jobs 2
 python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ```
 
-⛔ **切忌用 `init` 重跑搁浅任务**：`init` 重置整个卡集并丢失原有 `worktree` 绑定记录，再次 `run` 会报 `worktree already exists`。`--resume` 启动时比对验收标准指纹：标准改过就自动丢弃旧 worktree、按新标准重来并在日志说明；`--rework` 用于标准没变、仍想强制丢弃旧舱重来。
+⛔ **切忌用 `init` 重跑搁浅任务**：`init` 重置整个卡集并丢失原有 `worktree` 绑定记录，再次 `run` 会报 `worktree already exists`。`--resume` 启动时比对验收标准指纹：验收条款改过就自动丢弃旧 worktree、按新验收重来；仅路径／命令／席次／尝试上限改变时保留 worktree、新起预算段。`--rework` 用于强制丢弃旧舱重来。
+
+上一轮实现/build/test 已过、工作树指纹未变，或宿主交接单有效且本轮不跑实现器时，`--resume` 走**收尾直通**：不占实现器排队航道，日志记 `lane_skipped`；build/test/goal、独立评审、越界检查与船长签字照常。需要实现器参与时仍走原容量闸。航道不足只叠加 `lane_unavailable` 停因，保留上一轮 attempts、指纹与闸门证据。
+
+### 长航次的主动播报与断点恢复
+
+- `run --detach` 用新 session 启动引擎和监视器，stdio 写入日志；启动器被杀后引擎继续运行。`evidence/launch.json` 保存 PID、命令、日志和起始 mtime，登记锁＋真实 PID／run 锁双重查重，终态也不覆盖仍存活的 watcher。健康核对只认本轮新写入；JSON 真源原子替换。需要续跑时使用 `run --resume --detach`。
+- 每次状态变化都追加 `.aurora/notifications.jsonl`；阻塞、终态、待签字、停滞和中断才发系统强提醒。`watch --follow` 输出同一事件流，可由主会话持续监听；默认 1800 秒无阶段心跳报 `stage_stalled`，可用 `AURORA_STALL_NOTIFY_SECONDS` 调整。监听只报告，不改状态或裁决。
+- 宿主首次进入待签字时，引擎立即把 build/test/goal、改动清单、现有票、缺口和签字／续跑／提交命令写入 `evidence/waiting.md`，同时输出到 stderr；`run --json` 的 stdout 仍是纯 JSON。
+- 外层杀掉引擎且尚无回执时，`--resume` 只从成功实现或修复、其后的成功 build/test 活账恢复：命令必须一致，build/test 的测试前后指纹都必须等于当前工作树，且无漂移。恢复件记 `evidence/resume_plan.json`，保留 task／episode／逻辑 run 并生成新 launch／attempt，只免重跑实现器，build/test/goal/评审/宿主签字仍重跑；证据不足或工作树被改过就重跑实现器。⛔ 不凭静默或退出码猜测成功，也不伪造成功 receipt。
 
 ## 自检与验证
 
 ```bash
-python3 scripts/selftest.py    # 期望 SUMMARY 172/172
+python3 scripts/selftest.py    # 期望全绿 PASS（用例数以 SUMMARY 输出为准，⛔ 不在文档里写死）
 python3 scripts/aurora.py --repo . status --portable   # 换机器／换 agent 前查绝对路径
 python3 scripts/aurora.py --repo . sources --task <id>          # 各来源读到哪（游标账）
 python3 scripts/aurora.py --help
@@ -151,10 +186,10 @@ python3 scripts/aurora.py --help
 
 ## 已知限制与工程边界
 
-本工具保持极度克制的工程透明，以下边界条件在使用前请务必知悉：
+以下每条都是设计选择，不是待修的缺陷；使用前逐条知悉，⛔ 别把本件的承诺读到这些边界之外：
 
 1. **无内置模型耦合**：不内置任何特定供应商或模型适配器；未配置实现命令时仅返回 `adapter_missing`，绝不伪装成功。
-2. **绝不越权合并**：`commit` 仅作用于临时 `worktree` 分支，不执行自动 `merge` 或 `push`。
+2. **本地接入有边界**：`commit` 默认把任务分支上未等价合入的提交 cherry-pick 到 `--repo` 当前检出的正本；不 push、不做远端 merge。`--no-land` 可只留任务分支。
 3. **命令恒真防线**：`goal_check` 与 `feedback_command` 仅校验退出码与产物路径是否存在，无法从语义上阻止用户把脚本写成 `exit 0`（恒真）；本系统靠全量账本留痕约束，而非魔法拦截。
 4. **评审席非投票制**：分歧判定为“多席结论不一致或任一席位给出 `split` ⇒ 整体判定为 `split`”，并非少数服从多数。评审席只有检测权、没有通过权，`split` 不额外阻断卡的状态，诊断留给人定夺；深度为 1 的双路分叉探索（L2）尚未实现。
 5. **抖动归因局限**：`flaky_evidence` 仅比对同一命令在同一代码指纹下的 pass/fail 翻转记录，无法区分“代码本身不稳定”与“外部网络/资源抖动”；误判的代价仅为多触发一次评审席复核，不会导致错误放行。
@@ -167,10 +202,8 @@ python3 scripts/aurora.py --help
 12. **游标与投递只是账，不是裁决**：`sources.json` 记的是「各来源读到哪」，`evidence/delivery.json` 记的是「外部动作发出去没有」；两者都只进状态显示与回执，⛔ 不进 `ready` 合取。游标写成什么（时间戳／行号／sha）由卡上的命令自己解释，本件不设重叠窗口；`deliver` 也不校验你报的状态真假——它把「记错」变成「留痕可查」。
 13. **用户规则读不到就停，可选字段仍宽容**：`allowed_paths`／`protected_paths` 必须是「非空字符串列表」；卡内副本 `task.json` 存在却解析不了 ⇒ `run` 停 `hard_gate_unreadable`（退出码 8），⛔ 不退回默认值继续跑。但 `goal` 缺 `goal_check` 仍只是警告——**只对用户规则硬停，不对可选字段硬停**。
 14. **任务状态可搬，但认领制不做**：`.aurora/` 全在仓库内、走相对路径（`status --portable` 可查），换 agent／换机器读 `status --json` 即可接手；但「先查有没有同类任务、有则认领」属于调度器，本件是单机 `flock` 执行器，不引入跨机注册表与租约。
-
 15. **同模型多会话只隔离上下文，不是独立评审**：`independence_policy: multi_session` 允许同一 (provider, model) 多席，票有效但打标 `same_vendor`，且要**全票一致**才放行；回执与 `result.md` 会写明「本卡放行不含跨厂商证据」。买到的只是「多次互相看不见的判断」，买不到「同一权重、同一盲区」之外的分布；新进程与独立上下文要卡上的命令自己做到，本件看不出来。`single_model_serial` 则完全只作建议。
 16. **`status` 的航海日志是显示层**：只加不换，事实行与 `--json` 不变；`--plain` 可关。
-
 17. **克苏鲁彩蛋是确定性显示层**：航程中途约 4%、搁浅约 22% 的卡会多一行「异象」；seed 由 `task_id＋state＋停因` 哈希，同一状态永远同一句（⛔ 不是真随机，⛔ 不进裁决、`--json`／`--plain`／回执里都没有）。`AURORA_CTHULHU=always|never` 可强制。
 
 ## 许可

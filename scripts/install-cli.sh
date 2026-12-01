@@ -5,6 +5,9 @@
 #   sh scripts/install-cli.sh            # 装到 ~/.local/bin（推荐，不需要 sudo）
 #   sh scripts/install-cli.sh --uninstall
 #
+# ⛔ 不能 curl|sh：本脚本用 `dirname "$0"` 定位同目录的 scripts/aurora 并建符号链接，
+# 单独拿这份脚本去网上 curl 下来跑会找不到目标。要从仓库里 `sh scripts/install-cli.sh`。
+#
 # 为什么默认 ~/.local/bin 而不是 /usr/local/bin：
 #   /usr/local/bin 在 macOS 上常要 sudo，在 Linux 上也可能不属于当前用户。
 #   ~/.local/bin 不需要提权，且是 XDG 标准位置。⛔ 不擅自改你的 shell 配置——
