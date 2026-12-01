@@ -2984,6 +2984,27 @@ def main():
             direct.returncode == 0 and "Aurora" in direct.stdout
         )
 
+        # 从另一个工作目录经安装链接运行，避免从链接所在位置去找引擎。
+        bin_dir = repo / "cli prefix" / "bin"
+        install_env = dict(os.environ, AURORA_BIN_DIR=str(bin_dir))
+        install_env.pop("AURORA_SKILL_DIR", None)
+        installed = subprocess.run(
+            ["sh", str(launcher.with_name("install-cli.sh"))], cwd=repo, env=install_env,
+            capture_output=True, text=True,
+        )
+        installed_cli = bin_dir / "aurora"
+        if installed.returncode == 0 and installed_cli.is_symlink():
+            # 模拟用户在自己的 bin 目录里再挂一层相对链接。
+            alias = bin_dir.parent / "aurora"
+            alias.symlink_to(Path("bin") / "aurora")
+            through_link = subprocess.run(
+                [str(alias), "--version"], cwd=repo, env=install_env, capture_output=True, text=True,
+            )
+            installed_ok = through_link.returncode == 0 and through_link.stdout == ver.stdout
+        else:
+            installed_ok = False
+        total += 1; passed += test("installed launcher resolves chained links", installed_ok)
+
         # ── 借鉴批（2026-11-24）：按阶段续跑 / diff / 结构化日志 ──────────────
         # 这一批解决「续跑不重复付钱」和「改动看得见」，⛔ 不动裁决。
 
