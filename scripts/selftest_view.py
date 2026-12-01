@@ -116,14 +116,14 @@ class ViewLogicTest(unittest.TestCase):
         (self.evidence / "ledger.jsonl").write_text(
             "".join(json.dumps(row) + "\n" for row in ledger),
             encoding="utf-8")
-        current = [{"key": "sailor", "provider": "wb", "model": "glm-5.4"}]
+        current = [{"key": "sailor", "provider": "current-cli", "model": "current"}]
         with patch.object(aurora_view.channels, "CONFIG_PATH", catalog), patch.object(
                 aurora_view, "collect_crew", return_value=current):
             result = aurora_view.collect_state(self.repo)["tasks"][0]
         self.assertEqual(result["declared_sailor"], "sx/planned")
         self.assertEqual(result["actual_sailor"], "sx/repaired")
         self.assertEqual(result["actual_sailor_stage"], "fix")
-        self.assertEqual(result["current_sailor"], "wb/glm-5.4")
+        self.assertEqual(result["current_sailor"], "current-cli/current")
         self.assertEqual(result["actual_sailor_source"], "ledger")
         self.assertTrue(result["sailor_differs_from_current"])
         # 2026-11-30 教师令：卡头那行「本航次水手：…」冗余已删（船员区／报告里已有），
