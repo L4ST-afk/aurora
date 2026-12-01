@@ -1,0 +1,2 @@
+逐条核对后未发现阻断项。
+{"reviewer_id":"panel-prose","verdict":"pass","reason":"当前证据支持验收条款"}

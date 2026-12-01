@@ -1,5 +1,13 @@
 # Tianmingdu Aurora
 
+> 🔴 **Beta | 1.35.0-beta | Known bugs — do not treat as stable.**
+> This release folds the "sailing discipline" into the engine and is being validated on the author's own machines first. The main chain (worktree → implement → build/test → dual review → stop at `ready_to_commit`) works,
+> but edge cases are still shaking out — notably sparse checkout, review-channel degradation, and preemption when several overnight runs share one host.
+> Before pointing it at your real repository: run one full chain in a scratch repo (`aurora status` → `aurora run --task`) and confirm the sign-off gate and receipts behave as you expect.
+> Issues are welcome. We would rather publish slowly than pretend this is stable.
+
+<img src="assets/cover.jpg" alt="Tianmingdu Aurora — the white-hulled steamer Minzhu crossing a star-swirled night sea toward daybreak: a red moon and gold star-glints above ink-blue swells, the route and the word AURORA reflected in the water" width="720">
+
 > 午发麻行，夜入溟沧；
 > 雾深迷向，塔影为航；
 > 俟彼曙光，乃泊津梁。

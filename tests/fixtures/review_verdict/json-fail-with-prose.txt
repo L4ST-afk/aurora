@@ -1,0 +1,2 @@
+初审正文曾提到 verdict: pass，但最终复核推翻该结论。
+{"reviewer_id":"panel-prose","verdict":"fail","reason":"空输出加退出码0仍被误判通过"}

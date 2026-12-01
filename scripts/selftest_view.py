@@ -749,7 +749,7 @@ class ViewReaperTest(unittest.TestCase):
         self.assertIn("except OSError", floor_branch[:400])  # EDEADLK 走 404，不抛栈
 
     def test_default_floor_is_bundled_not_cloud(self):
-        """底图必须内化在技能里（1.30.13）：默认素材路径⛔ 指向坚果云等云盘，且文件确实在仓内。"""
+        """底图必须内化在技能里（1.30.13）：默认素材路径⛔ 指向云盘，且文件确实在仓内。"""
         floor = Path(aurora_view.DEFAULT_FLOOR)
         self.assertTrue(floor.is_file(), f"内置底图缺失：{floor}")
         self.assertTrue(floor.resolve().is_relative_to(aurora_view.SKILL_ROOT.resolve()))

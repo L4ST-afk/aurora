@@ -6,3 +6,10 @@ __pycache__/
 .perch/
 .DS_Store
 *.tar.gz
+
+# 快道后台补跑的全量结果（2026-11-29）：引擎运行时过程件，不进版本库
+deferred_test.json
+
+# 引擎运行时状态与自检锁（2026-12-01 加）
+.aurora/
+.aurora-selftest.lock
