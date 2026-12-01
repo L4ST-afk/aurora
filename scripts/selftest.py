@@ -4489,12 +4489,13 @@ def main():
     import crew_harness
     hs = crew_harness.detect_harnesses()
     cur = crew_harness.current_harness()
+    total += 1
     if not hs:
         # CI 的 runner 上没有任何 CLI 席位，这条不是回归，是没东西可认——照实跳过。
         skip_test("harness detection finds at least one harness and names the current one",
                   "本机没装任何可认的 CLI 席位（perch 等），无候选可验")
     else:
-        total += 1; passed += test(
+        passed += test(
             "harness detection finds at least one harness and names the current one",
             bool(len(hs) >= 1 and cur is not None and cur.get("exe"))
         )
@@ -7276,13 +7277,14 @@ def main():
         _alive = _view.poll() is None
         if _alive:
             _view.kill()
+        total += 1
         if _before != 1:
             # runner 上进程表里认不到这只 GUI（无桌面会话／解释器路径不同），
             # ⛔ 不把它算成「关不掉」，也不假装验过了。
             skip_test("GUI --stop 真能关：起一只、关掉、进程退出",
                       "本机进程表认不到刚起的 GUI（CI runner 无桌面会话），本条跳过")
         else:
-            total += 1; passed += test(
+            passed += test(
                 "GUI --stop 真能关：起一只、关掉、进程退出",
                 _before == 1 and any(pid == _view.pid for pid, _ in _killed) and not _alive,
             )
