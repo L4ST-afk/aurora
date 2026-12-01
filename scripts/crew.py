@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,23 @@ import time
 from pathlib import Path
 
 CREW_FILE = "crew.json"
+
+
+def default_captain() -> dict:
+    """默认船长＝当前宿主（哪个 agent 执行，哪个就是宿主）。
+
+    只在「尚未配置」时由 load() 补入；用户显式选过的船长永远优先。
+    host_seat 不替人判：没有 host-verdict.json 签字就投 abstain。
+    """
+    return {
+        "command": "python3 " + str(Path(__file__).resolve().with_name("host_seat.py"))
+                   + " --role captain --reviewer-id captain-host",
+        "model": {"provider": "host", "model": "宿主"},
+        "scope": "默认评审席（唯一通过权）＝当前执行宿主；未签字则 abstain",
+        "default": True,
+    }
+
+
 CREW_SCHEMA = {
     "version": 1,
     "sailor": {"command": "", "fix_command": "", "model": None},
@@ -77,6 +95,10 @@ ROLE_TO_FIELD = {
 
 # 只有这两个角色是必填（首航问话.md 第 78 行：只逼两个，水手与船长）
 REQUIRED_ROLES = ("sailor", "captain")
+
+# 每席 fallback 链上限（2026-11-29 教师批「最多 5 个」）：本机活通道就几个，
+# 超过 5 说明在堆积配置；超限从尾部淘汰（rotate_on_assign 内）。
+FALLBACK_CAP = 5
 
 
 def crew_path(repo: Path) -> Path:
@@ -99,7 +121,93 @@ def load(repo: Path) -> dict | None:
     if not isinstance(data, dict):
         return None
     data.setdefault("version", 1)
+    # 默认只补空缺，⛔ 不覆盖显式选角；不落盘，避免把「默认」写成用户选择。
+    if not ((data.get("captain") or {}).get("command") or "").strip():
+        data["captain"] = default_captain()
     return data
+
+
+def validate_card_crew(raw, where="crew"):
+    """卡级 `crew` 段的形状（1.30.9）：只认四个角色，每席是命令串或 {command, model}。
+
+    ⛔ 不在这里判「命令好不好用」——那是探活的事。这条只管「写没写对形状」，
+    因为卡是别的会话生成的，形状错的段会在发船前变成一个看不懂的报错。
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("{} must be an object of roles".format(where))
+    allowed = {"sailor", "captain", "mate", "second_mate"}
+    unknown = [key for key in raw if key not in allowed]
+    if unknown:
+        raise ValueError("{} 里不认这些角色：{}（只认 {}）".format(
+            where, ", ".join(map(str, unknown)), "／".join(sorted(allowed))))
+    for role, slot in raw.items():
+        if isinstance(slot, str):
+            if not slot.strip():
+                raise ValueError("{}.{} 是空命令".format(where, role))
+            continue
+        if not isinstance(slot, dict):
+            raise ValueError("{}.{} 必须是命令字符串或 {{command, model}}".format(where, role))
+        command = slot.get("command")
+        if command is not None and (not isinstance(command, str) or not command.strip()):
+            raise ValueError("{}.{}.command 必须是非空字符串".format(where, role))
+        model = slot.get("model")
+        if model is not None:
+            if (not isinstance(model, dict)
+                    or not isinstance(model.get("provider"), str)
+                    or not isinstance(model.get("model"), str)):
+                raise ValueError("{}.{}.model 必须是 {{provider, model}}".format(where, role))
+    return raw
+
+
+def merge_card_crew(base, task):
+    """卡上的 `crew` 段盖在全局那一份之上（1.30.9）。返回 (crew, overridden_roles, is_card_override)。
+
+    base=None 也表示「尚未配置」：仍补默认宿主船长，但不虚构水手。
+    
+
+    ⛔ 只盖、不合并字段：卡上写了某席，就以卡上那一席整段为准（免得「命令取自卡、模型取自全局」
+       这种半合并造出一对根本不存在于任何一处的组合）。没写的席仍用全局。
+    """
+    card = (task or {}).get("crew")
+    if not card:
+        if base is None:
+            return {"captain": default_captain()}, [], False
+        return base, [], False
+    merged = json.loads(json.dumps(base or CREW_SCHEMA))
+    if not ((merged.get("captain") or {}).get("command") or "").strip():
+        merged["captain"] = default_captain()
+    overridden = []
+    for role, slot in card.items():
+        merged[role] = {"command": slot} if isinstance(slot, str) else dict(slot)
+        overridden.append(role)
+    # 卡级船员的探活结果⛔ 不许写回全局 crew.json（那是另一条船的账）
+    merged["_card_override"] = True
+    merged["probe_cache"] = None
+    # 卡级→全局回落（2026-11-29 教师令）：卡上覆盖了某席、但该席推不下去时，
+    # 应回落到全局配置——按**单一角色**颗粒度，把全局该席追加为卡席 fallback
+    # 链的最后一环（卡自己的 fallback 优先，全局兜底）。⛔ 只对**卡上覆盖的席**做
+    # （未覆盖的席本来就是全局那席，给它接兜底＝自己→自己）；⛔ 不写回全局盘；
+    # 全局那席与卡席同命令时不重复收。
+    for role in overridden:
+        slot = merged.get(role) or {}
+        g_slot = (base or {}).get(role) or {}
+        g_cmd = (g_slot.get("command") or "").strip()
+        if not g_cmd or g_cmd == (slot.get("command") or "").strip():
+            continue
+        chain = [dict(a) for a in (slot.get("fallback") or [])]
+        if any((a.get("command") or "").strip() == g_cmd for a in chain):
+            continue
+        g_alt = {"command": g_cmd}
+        if g_slot.get("model"):
+            g_alt["model"] = dict(g_slot["model"])
+        chain.append(g_alt)
+        slot["fallback"] = chain[:FALLBACK_CAP]
+    return merged, sorted(overridden), True
+
+
+def load_for(repo: Path, task):
+    """发船时这一张卡该用哪套船员：全局打底，卡上覆盖。"""
+    return merge_card_crew(load(repo), task)
 
 
 def save(repo: Path, crew: dict) -> Path:
@@ -163,21 +271,46 @@ def probe_role(slot: dict) -> dict:
     command = (slot or {}).get("command") or ""
     exe = _first_token(command)
     if not exe:
-        return {"ok": False, "reason": "命令为空"}
+        return {"ok": False, "reason": "命令为空",
+                "fix": "给这一席填一条命令：`aurora crew assign --say \"<角色> 用 <模型>\"`"}
     found = shutil.which(exe)
     if not found and not Path(exe).exists():
-        return {"ok": False, "reason": f"找不到可执行文件 {exe!r}（PATH 里没有）"}
+        reason = f"找不到可执行文件 {exe!r}（PATH 里没有）"
+        return {"ok": False, "reason": reason, "fix": probe_fix_for(reason)}
 
     result = {"ok": True, "exe": found or exe}
 
     # ② 模型级探活（仅在角色声明了 model 时）
     declared = (slot or {}).get("model") or None
     if declared:
+        declared = dict(declared)
+        declared["_role"] = str((slot or {}).get("role") or "")
         model_result = probe_model(command, declared)
         result["model"] = model_result
+        if model_result.get("needs_gui_probe"):
+            # 2026-11-27 修：GUI 席的「档位只能宿主核」以前也写 ok=False，
+            # 界面照 ok 上色 ⇒ 显示成「未通过」，与 references/doubao-mode.md 的三态表
+            # （needs_gui_probe＝放行并标「待核」）自相矛盾。这里改成 ok=None + pending_host：
+            # 既不是通过、也不是不可用，⛔ 不拿 False 去填「还没核」这个空。
+            result["ok"] = None
+            result["pending_host"] = True
+            result["reason"] = model_result.get("reason", "档位待宿主读界面确认")
+            result["fix"] = probe_fix_for(result["reason"], model_result)
+            return result
+        if model_result.get("landing_unverifiable"):
+            # 「跑通了、落档核不到」既不是 ✓ 也不是 ✗（1.30.41）：references/crew.md 的
+            # 三态表写的是「放行并记账」，而 probe() 只按 ok is False 收硬失败 ⇒ 界面打 ✗。
+            # mcode 席就是这种：回执不带模型身份。这里同样改成 ok=None + unverifiable。
+            result["ok"] = None
+            result["unverifiable"] = True
+            result["reason"] = model_result.get("reason", "落档无法自证")
+            result["fix"] = probe_fix_for(result["reason"], model_result)
+            return result
         if not model_result.get("ok"):
             result["ok"] = False
             result["reason"] = model_result.get("reason", "模型探活失败")
+            # 探活失败给修法（A·B3）：⛔ 不只报「不可用」，每条都要能直接照做。
+            result["fix"] = probe_fix_for(result["reason"], model_result)
 
     # ③ 评审席能力探活：能不能读文件、能不能跑命令
     if (slot or {}).get("role") in REVIEW_ROLES or (slot or {}).get("needs_tools"):
@@ -186,6 +319,9 @@ def probe_role(slot: dict) -> dict:
         if not cap.get("ok"):
             result["ok"] = False
             result["reason"] = cap.get("reason", "评审席没有读/跑能力")
+            result["fix"] = ("评审席必须能读文件、能跑命令。修法：① 命令里加 `--mode agents`（⛔ 不是 ask）；"
+                             "② 豆包席改用电脑版 + 「本地电脑」档位 + 全部允许；"
+                             "③ 换一席能读 worktree 的 harness")
     return result
 
 
@@ -242,6 +378,61 @@ def probe_review_capability(command: str) -> dict:
 
 # 探活用的最小提示：只要两个字，够短，不烧钱
 PROBE_PROMPT = "只回两个字：在的"
+
+
+# 探活失败 → 具体修法（A·B3，2026-11-27 加）。
+# 为什么要有：以前只报「不可用」，人拿到一句结论不知道下一步敲什么。
+# ⛔ 这里只给修法文本，不改任何判定：`ok` 仍由 probe_model 算。
+PROBE_FIX = {
+    "model_fallback": (
+        "模型没落档（命令里写了 --model，回执却是 auto 或别的）。"
+        "修法：① 把角色命令里的 --model 换成该 harness 真有的名字（`aurora crew models --role <角色>` 看候选）；"
+        "② 或把 model 声明改成回执里实际那个；③ 换一席：`aurora crew assign --say \"<角色> 用 <另一个模型>\"`"
+    ),
+    "landing_unverifiable": (
+        "这一席跑通了、有正文，但该 harness 的回执不带模型身份，落档无法自证。"
+        "这不是「不可用」，是「核不到」——天明渡会放行并记账。"
+        "要真核：换一个回执带 provider/modelId 的 harness（perch 类），或接受「放行记账」这个状态。"
+    ),
+    "gui_probe": (
+        "豆包 GUI 席只能靠接管：⓪ 先把 App 停在「工作」首页——CLI 起手要点「新工作任务」，"
+        "找不到就直接 EXIT=2（⛔ 不是重试能好的，也不是档位问题）；"
+        "然后三步：① 用 general_computer_use 打开 AUR_SEAT 指的会话；"
+        "② 读会话头部模型标签；③ 把 __AUR_LANDING__{\"provider\":\"doubao\",\"model\":\"<标签>\"} "
+        "写进读回文件末行，再跑 `aurora crew landing --role <角色> --file <读回文件>` 复核。"
+        "⛔ 落档前这一席显示「待核」而不是「未通过」：没核过 ≠ 不可用，发船不拦它。"
+    ),
+    "worktree_unreadable": (
+        "评审席读不到本机 worktree（豆包浏览器窗口的「本地电脑」点不出来）。三步："
+        "① 改用豆包电脑版（com.bot.pc.doubao）而不是浏览器窗口；"
+        "② 在该 App 的「工作任务」会话里，档位选「本地电脑」；③ 权限设「全部允许」，再重跑探活。"
+    ),
+    "exe_missing": (
+        "命令第一个词在 PATH 里找不到。修法：① 把那个 CLI 装进 PATH 并 `which <名字>` 验一下；"
+        "② 或把角色命令改成绝对路径；③ 或换一席。"
+    ),
+    "timeout": (
+        "探活超时。修法：① 先手动跑一次那条命令看它是不是真在等网络；"
+        "② 换一个响应快的模型；③ 确认本地 relay／服务在跑。"
+    ),
+}
+
+
+def probe_fix_for(reason: str, model_result: dict | None = None) -> str:
+    """把探活失败翻成一条可执行的修法（A·B3）。⛔ 只读文本，不改判定。"""
+    model_result = model_result or {}
+    if model_result.get("needs_gui_probe"):
+        return PROBE_FIX["gui_probe"]
+    if model_result.get("landing_unverifiable"):
+        return PROBE_FIX["landing_unverifiable"]
+    text = str(reason or "")
+    if "超时" in text:
+        return PROBE_FIX["timeout"]
+    if "找不到可执行文件" in text:
+        return PROBE_FIX["exe_missing"]
+    if "模型没落档" in text or "落档" in text:
+        return PROBE_FIX["model_fallback"]
+    return "先手动跑一次该角色命令看报什么；`aurora crew probe` 有逐席明细"
 
 
 def _say(msg: str) -> None:
@@ -342,9 +533,11 @@ def _harness_of(command: str) -> str:
         # 判据看环境变量前缀 `AUR_GUI=1`；命令本体仍是 `cli-anything-doubao ask`，
         # 这样浅探活查可执行文件、断网降级都还能走 CLI，不会因为界面卡住而整席失效。
         return "doubao_gui"
-    if "review_bridge.py" in cmd:
+    if "review_bridge.py" in cmd or "host_seat.py" in cmd:
         # 评审桥席（2026-11-27 加）：命令自己就是桥，探活走 `--probe`，
         # 落档由桥打印 __AUR_LANDING__（⛔ 不读命令里的 --model）。
+        # 宿主席（1.30.41）同形状：`host_seat.py --probe` 也打 __AUR_LANDING__，
+        # 报 provider=host／model=宿主——它不是模型，是「票由人签」这个事实。
         return "bridge"
     if re.search(r"(^|[\s;&|/])perch(\.exe)?\s", cmd + " "):
         return "perch"
@@ -359,7 +552,9 @@ def _harness_of(command: str) -> str:
     if re.search(r"(^|[\s;&|/])opencode(\.exe)?\s", cmd + " "):
         return "opencode"
     if re.search(r"(^|[\s;&|/])mcode(\.exe)?\s", cmd + " "):
-        # mcode CLI 当前 401，探活也派不动；如实标出来，让上层报「这个 harness 现在不可用」
+        # mcode 席（1.30.41 改判）：不再是「一律 401 派不动」——经本机 OAuth 桥
+        # （:8994，吃 App 额度）配成 custom provider 后 node@26 可派活；
+        # 回执不带模型身份 ⇒ 判 landing_unverifiable（放行记账），由 _probe_mcode 真跑。
         return "mcode"
     if re.search(r"(^|[\s;&|/])cli-anything-doubao", cmd + " "):
         # 豆包桌面 harness（2026-11-26 加）：`cli-anything-doubao ask --mode work <提示>`。
@@ -376,7 +571,14 @@ def _model_ok(actual: str, expect: str) -> bool:
     """
     if actual == expect:
         return True
-    return bool(actual) and (actual.endswith("/" + expect) or expect.endswith("/" + actual))
+    if bool(actual) and (actual.endswith("/" + expect) or expect.endswith("/" + actual)):
+        return True
+    # GUI 席的标签是**显示名**，命令里的 tier 是**内部 id**：`Kimi Pro` 与 `kimi-pro`、
+    # `GLM-5.3-Flash` 与 `glm 5.3 flash` 是同一档。只做「空格/连字符/大小写」归一，
+    # ⛔ 不放过版本号与名字本身的差异（`flash` 与 `pro` 归一后仍不同）。
+    def _norm(text: str) -> str:
+        return "".join(ch for ch in str(text).lower() if ch not in " -_·／/")
+    return bool(actual) and bool(expect) and _norm(actual) == _norm(expect)
 
 
 def _landing_from_output(harness: str, output: str) -> tuple[str, str, bool]:
@@ -460,6 +662,11 @@ def _landing_from_output(harness: str, output: str) -> tuple[str, str, bool]:
                 return (str(obj.get("provider") or "doubao"),
                         str(obj.get("model") or ""), True)
         return "", "", False
+    if harness == "mcode":
+        # mcode 的 stdout 只有正文，没有 provider/modelId（2026-11-27 实测）：
+        # 有正文即已跑通；model 留空 ⇒ probe_model 判 landing_unverifiable。
+        # ⛔ 不拿命令里的 --model 顶账，那是 §2.384 的假阳性。
+        return ("mcode", "", bool(text.strip()))
     if harness == "doubao":
         # 豆包 CLI 回执是「答案正文 + 一行『· 用时 …／后端 …』」，没有 provider/model。
         # 有正文即已跑通；model 留空 ⇒ probe_model 判 landing_unverifiable。
@@ -467,6 +674,44 @@ def _landing_from_output(harness: str, output: str) -> tuple[str, str, bool]:
         has_text = bool(text.strip())
         return ("doubao", "", has_text)
     return "", "", False
+
+
+MCODE_NODE = "/opt/homebrew/opt/node@26/bin/node"
+MCODE_CLI = "/opt/homebrew/lib/node_modules/@minimax-ai/code/cli.js"
+MCODE_PREFIX = "custom_provider:provider-255348"
+
+
+def _probe_mcode(declared: dict, timeout: int) -> dict:
+    """mcode 席探活：真派一句最小问，判它能不能把话送出去。
+
+    为什么不再一句「401 派不动」拒掉（1.30.41）：本地 OAuth 桥把 mcode 救了回来，
+    但桥的额度是 App 的，授权不在这儿——所以这里只回答「通不通」，
+    ⛔ 不回答「落档对不对」。后者 mcode 的回执压根不报 ⇒ landing_unverifiable。
+    """
+    if not Path(MCODE_NODE).exists():
+        return {"ok": False, "reason": f"缺 node@26（{MCODE_NODE}）：mcode 在 node22/24 上"
+                                      "因 better-sqlite3 ABI 起不来"}
+    model = str(declared.get("model") or "")
+    model_id = model if "/" in model else f"{MCODE_PREFIX}/{model or 'MiniMax-M3'}"
+    cmd = (f'MCODE_APP_KEY="${{MCODE_APP_KEY:-oauth-relay}}" '
+           f'"{MCODE_NODE}" "{MCODE_CLI}" exec --cwd /tmp --prompt-mode work '
+           f'--model "{model_id}" "{PROBE_PROMPT}" < /dev/null')
+    try:
+        out, err, rc = _run_streaming(cmd, min(timeout, 180), "[mcode] probe")
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": f"mcode 探活超时（{min(timeout, 180)}s）"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "reason": f"mcode 探活起不来：{exc}"}
+    text = (out or "").strip()
+    if not text:
+        tail = (err or "").strip().splitlines()
+        return {"ok": False, "reason": (f"mcode 探活没回话（rc={rc}）："
+                                        f"{tail[-1][:120] if tail else '无输出'}")}
+    return {"ok": False, "landing_unverifiable": True,
+            "provider": "mcode", "model": "",
+            "reason": (f"mcode 回执不带模型身份字段，无法核落档（声明 "
+                       f"{declared.get('provider')}/{model}）；这一席跑通了"
+                       f"（回话「{text.splitlines()[0][:20]}」），但「落档对不对」不能自证")}
 
 
 def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
@@ -484,8 +729,11 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
 
     harness = _harness_of(command)
     if harness == "mcode":
-        return {"ok": False, "reason": ("mcode CLI 当前 401 派不动（本地AI通道 43 号档 §七）；"
-                                        "M3 要经 :8994 relay 直发，把命令换成 relay 配方")}
+        # 1.30.41：mcode 不再「一律 401 派不动」。2026-11-27 实测，经本机 OAuth 桥
+        # （:8994，吃 MiniMax Code App 的额度）配成 custom provider 之后，
+        # `node@26 cli.js exec --model custom_provider:<id>/MiniMax-M3` 能真派活；
+        # 未登录直连 `minimax/*` 才 401。探活走同一配方。
+        return _probe_mcode(declared, timeout)
     if harness == "unknown":
         return {"ok": False, "reason": "不认识的 harness，无法构造探活命令"}
 
@@ -506,9 +754,10 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
     if cmd is None:
         return {"ok": False, "reason": "无法从角色命令构造探活命令（找不到可替换的任务串）"}
 
-    _say(f"探活 {harness} {expect_provider}/{expect_model}（最多 {timeout}s，边跑边报）")
+    tag = (str(declared.get("_role") or "").strip() or "?")
+    _say(f"[{tag}] 探活 {harness} {expect_provider}/{expect_model}（最多 {timeout}s，边跑边报）")
     try:
-        _out, _err, _rc = _run_streaming(cmd, timeout, "probe")
+        _out, _err, _rc = _run_streaming(cmd, timeout, f"[{tag}] probe")
     except subprocess.TimeoutExpired:
         _say(f"探活超时（{timeout}s）")
         return {"ok": False, "reason": f"模型探活超时（{timeout}s）"}
@@ -528,7 +777,7 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
         hint = head[0][:120] if head else "（无输出）"
         return {"ok": False, "reason": f"探活没回可解析的落档：{hint}"}
 
-    if harness in ("opencode", "doubao") and not actual_model:
+    if not actual_model and (harness in ("opencode", "doubao", "mcode") or harness == "bridge"):
         # 跑通了但回执不报模型身份 ⇒ 落档无法自证。⛔ 不报 ok:true 冒充核过。
         return {"ok": False, "landing_unverifiable": True,
                 "reason": (f"{harness} 回执不带模型身份字段，无法核落档 "
@@ -703,6 +952,65 @@ def config_fingerprint(crew: dict | None) -> str:
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
+def landing(crew: dict, role: str, readback: str, repo: Path | None = None) -> dict:
+    """GUI 席落档复核：把宿主读回的 `__AUR_LANDING__` 行核一遍，核过才写进 probe_cache。
+
+    为什么单开一条路：GUI 席的档位子进程问不出来（`ask` 不带 --model、回执不带模型身份），
+    宿主读界面是**唯一**证据。以前探活理由里写着「跑 `aurora crew landing` 复核」，
+    但这条子命令根本不存在——提示指向空气，等于让人照着做还是红的。
+
+    口径（⛔ 一条不放宽）：
+      1. 只认读回文本里的 `__AUR_LANDING__{"provider":…,"model":…}` 行，
+         ⛔ 不拿 crew.json 里写的 tier／命令里的 AUR_TIER 当证据（写了不算核过）。
+      2. provider 逐字比（不分大小写），model 走 `_model_ok`：只放宽网关前缀，名字不放宽。
+      3. 核过才把这一席写 ok:true 并清掉 pending_host；核不过只报原因，⛔ 不顺手改成失败。
+    """
+    slot = (crew or {}).get(role) or {}
+    if not (slot.get("command") or "").strip():
+        return {"ok": False, "reason": f"没有 {role} 这一席（或命令为空）"}
+    declared = slot.get("model") or {}
+    if not isinstance(declared, dict) or not declared.get("model"):
+        return {"ok": False, "reason": f"{role} 没声明 model，落档无从比对"}
+    actual_provider, actual_model, ran_ok = _landing_from_output("doubao_gui", readback or "")
+    if not ran_ok or not actual_model:
+        return {"ok": False,
+                "reason": ("读回文本里没有可解析的 __AUR_LANDING__ 行；"
+                           "⛔ 不拿命令里写的档位当证据，重读一次界面标签再写")}
+    expect_provider = str(declared.get("provider") or "")
+    expect_model = str(declared.get("model") or "")
+    if actual_provider and expect_provider and actual_provider.lower() != expect_provider.lower():
+        return {"ok": False,
+                "reason": (f"provider 对不上：声明 {expect_provider}，界面 {actual_provider}"
+                           "（⛔ 名字不放宽）")}
+    if not _model_ok(actual_model, expect_model):
+        return {"ok": False,
+                "reason": (f"档位对不上：声明 {expect_provider}/{expect_model}，"
+                           f"界面 {actual_provider or '?'}/{actual_model}")}
+
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cache = dict((crew or {}).get("probe_cache") or {})
+    roles = dict(cache.get("roles") or {})
+    seat = dict(roles.get(role) or {})
+    seat["ok"] = True
+    seat["pending_host"] = False
+    seat["model"] = {"ok": True, "provider": actual_provider or expect_provider,
+                     "model": actual_model, "landed": True}
+    seat.pop("reason", None)
+    seat.pop("fix", None)
+    roles[role] = seat
+    cache["roles"] = roles
+    cache["at"] = now
+    cache["ok"] = not any(v.get("ok") is False for v in roles.values())
+    crew["probe_cache"] = cache
+    crew["probed_at"] = now
+    crew["probe_ok"] = cache["ok"]
+    if repo is not None:
+        save(repo, crew)
+    return {"ok": True, "role": role, "provider": actual_provider or expect_provider,
+            "model": actual_model, "landed_at": now, "probe_ok": cache["ok"]}
+
+
 def probe_cached(crew: dict | None, ttl_seconds: int = 900, repo: Path | None = None) -> tuple[dict, bool]:
     """run 前的探活：配置没变且缓存新鲜就复用，否则真跑。
 
@@ -729,7 +1037,8 @@ def probe_cached(crew: dict | None, ttl_seconds: int = 900, repo: Path | None = 
             pass  # 时间戳坏了 ⇒ 当缓存不存在，真跑
     result = probe(crew, deep=True)
     # 写回缓存（只在 repo 与 crew 都给定时；没配船员的卡不该凭空造出 crew.json）
-    if repo is not None and crew is not None:
+    # ⛔ 卡级覆盖（任务卡自带 crew 段）的探活结果不写回：那会把 A 航次的船员记成全局默认。
+    if repo is not None and crew is not None and not crew.get("_card_override"):
         from datetime import datetime, timezone
         crew["probe_cache"] = {
             "fingerprint": fresh,
@@ -746,6 +1055,221 @@ def probe_cached(crew: dict | None, ttl_seconds: int = 900, repo: Path | None = 
     return result, False
 
 
+def rotate_on_assign(slot: dict, new_command: str, new_model: dict | None = None) -> dict:
+    """换首选时旧首选自动降为 fallback[0]，旧 fallback 顺位后移（2026-11-29 教师令）。
+
+    用户用自然语言重指定角色模型时，往往指的是**全局修改**该角色——他不是要
+    「丢掉旧通道」，是要「新通道当首选」。旧通道（连同它带过的 fallback 链）
+    是实测排过序的可用资产，直接覆盖等于烧掉。所以：
+
+        新首选 = 用户这次指定的
+        fallback = [旧首选] + 旧 fallback（各自顺位后移一位）
+
+    上限 FALLBACK_CAP=5：本机活通道就那么几个（perch/opencode/loomy/mcode/qoder），
+    5 个覆盖不完的说明配置在堆积；超限从**尾部**淘汰——链头是新降位的（最近用过的
+    上下文最相关），尾部是最久没轮到的，先走它。
+    ⛔ 旧首选与旧 fallback 全等的不重复收（同一命令收两次只会浪费探活次数）。
+    """
+    new_command = (new_command or "").strip()
+    if not new_command:
+        return dict(slot or {})
+    slot = dict(slot or {})
+    old_command = (slot.get("command") or "").strip()
+    chain = [dict(a) for a in (slot.get("fallback") or [])]
+    if old_command and old_command != new_command:
+        alt = {"command": old_command}
+        if slot.get("model"):
+            alt["model"] = dict(slot["model"])
+        # 旧链里已有同一条命令的不重复收
+        chain = [a for a in chain if (a.get("command") or "").strip() != old_command]
+        chain.insert(0, alt)
+    # 去重保序（新首选命令也不该在链里出现两次）
+    seen, dedup = set(), []
+    for a in chain:
+        c = (a.get("command") or "").strip()
+        if c and c != new_command and c not in seen:
+            seen.add(c)
+            dedup.append(a)
+    slot["command"] = new_command
+    if new_model:
+        slot["model"] = dict(new_model)
+    slot["fallback"] = dedup[:FALLBACK_CAP]
+    return slot
+
+
+def model_conflicts(crew_state: dict, pairs=(("captain", "mate"),)) -> list:
+    """软限制检查：这些角色对**最好不要**共用同一模型（意见多样性）。
+
+    只报不拦——单模型全船是「能用」的，硬拦会把只有一条通道的用户挡在门外。
+    返回 [(role_a, role_b, model_str), ...]。
+    """
+    out = []
+    for a, b in pairs:
+        ma = ((crew_state.get(a) or {}).get("model") or {})
+        mb = ((crew_state.get(b) or {}).get("model") or {})
+        # 没声明 model 的席（宿主席等）不参与比对
+        if ma.get("provider") and ma.get("model") and ma == mb:
+            out.append((a, b, f"{ma.get('provider')}/{ma.get('model')}"))
+    return out
+
+
+def resolve_fallback(crew: dict, role: str, probe_result: dict | None = None) -> dict:
+    """探活失败时按 `fallback` 链换下一个通道，返回**生效的 crew**（不改盘）。
+
+    为什么要有它（2026-11-28 用户令「全批」）：
+    今天实测三条通道，两条坏——豆包 `no_doubao_tab`、relay OAuth 过期。
+    `crew.json` 里每个角色**只有一个 command**，于是「一个通道坏 = 一张卡死」。
+    实测两张卡（61127LA / 61127MA）都这么死的，而它们的活**其实早干完了**。
+
+    `seat_pin` 是**防止换席**（修复沿用实现席），方向正好相反：它是「别换」，
+    不是「换不了就换下一个」。本条补的正是后者。
+
+    卡上写法：
+        "sailor": {
+          "command": "<首选>",
+          "fallback": [
+            {"command": "<次选>", "model": {"provider": "...", "model": "..."}},
+            {"command": "<三选>", "model": {...}}
+          ]
+        }
+
+    判据：
+      ① 首选探活通过 ⇒ 原样返回，⛔ 不碰 fallback。
+      ② 首选失败 ⇒ 按序试 fallback，**第一个探活通过的胜出**。
+      ③ 全失败 ⇒ 返回原 crew，并把 `no_channel` 记进结果（调用方据此停卡）。
+      ④ 换席是事实：胜出的那条要落 `_fallback_used` 标记，回执与日志都看得见。
+    """
+    if not crew:
+        return crew
+    slot = crew.get(role) or {}
+    chain = slot.get("fallback") or []
+    if not chain:
+        return crew
+
+    probe_result = probe_result or {}
+    role_probe = (probe_result.get("roles") or {}).get(role) or {}
+    if role_probe.get("ok") is True:
+        return crew
+
+    for idx, alt in enumerate(chain, 1):
+        if not (alt.get("command") or "").strip():
+            continue
+        candidate = dict(alt)
+        candidate["role"] = role
+        try:
+            got = probe_role(candidate)
+        except Exception as exc:  # noqa: BLE001
+            got = {"ok": False, "reason": f"探活线程炸了：{type(exc).__name__}: {exc}"}
+        # ⚠️ 2026-11-28 补：`probe_role` 在**没声明 model** 时只查可执行文件、不真跑
+        # （省钱设计）。但换席时「可执行文件在」不等于「这条通道能用」——
+        # 实测 `python3 -c "exit(3)"` 会被判 ok=True，于是选中一条必坏的通道。
+        # 判据：fallback 候选没声明 model ⇒ 追加一次真跑，退出码非 0 即判不可用。
+        if got.get("ok") is True and not alt.get("model"):
+            try:
+                _r = subprocess.run(["bash", "-c", alt["command"]], capture_output=True,
+                                    text=True, timeout=120, cwd=None)
+                if _r.returncode != 0:
+                    got = {"ok": False,
+                           "reason": f"真跑退出码 {_r.returncode}（未声明 model，只能按退出码判）"}
+            except (OSError, subprocess.SubprocessError) as exc:
+                got = {"ok": False, "reason": f"真跑起不来：{type(exc).__name__}: {exc}"}
+        # `landing_unverifiable`（跑通了但回执不带模型身份）也算可用：
+        # opencode／bridge 这类 harness 的回执本来就不报模型 id，若只认 ok is True，
+        # 回落链会永远判 no_channel（2026-11-28 实测：loomy186/GLM-5.3-Flash 真跑回 OK，
+        # 却因「落档无法自证」被拒）。这里放行并留痕，⛔ 不冒充「核过落档」。
+        _unverifiable = bool(got.get("landing_unverifiable") or got.get("unverifiable"))
+        if got.get("ok") is True or _unverifiable:
+            new_crew = dict(crew)
+            chosen = dict(alt)
+            chosen["_fallback_used"] = idx
+            chosen["_fallback_from"] = slot.get("command")
+            chosen["_fallback_reason"] = role_probe.get("reason")
+            if _unverifiable:
+                chosen["_fallback_landing_unverifiable"] = True
+                chosen["_fallback_note"] = got.get("reason")
+            new_crew[role] = chosen
+            return new_crew
+
+    new_crew = dict(crew)
+    marked = dict(slot)
+    marked["_no_channel"] = True
+    marked["_no_channel_reason"] = role_probe.get("reason") or "首选与全部 fallback 都探活失败"
+    new_crew[role] = marked
+    return new_crew
+
+
+def dedupe_same_model_after_fallback(crew_state: dict,
+                                     probe_fn=None) -> dict:
+    """fallback 换席后触发船长=大副同模型 ⇒ 让大副沿链再退一位（2026-11-29 教师令）。
+
+    软限制的本意是评审意见多样性：fallback 是「能用就行」，但它可能把两席换到
+    同一个模型上——两席同源会稀释分歧信号，这正是软警告要防的事。处置：
+      - 触发方只可能是**大副**（无通过权的那席）；船长有通过权、位置神圣，
+        ⛔ 不为避让而挪船长。
+      - 让大副从当前位沿 fallback 链继续走一位（探活通过才算数），直到与
+        船长不同模型、或链尽。链尽仍同源 ⇒ 保留同源但落 `_diversity_stuck`
+        留痕，⛔ 不硬拦——软限制不升级成闸。
+      - 未声明 model 的席（宿主席等）不参与比对；大副没开 fallback 链也直接跳过。
+    返回（可能更新过的）crew_state；跳过的候选落 `_diversity_skipped`。
+    """
+    if probe_fn is None:
+        probe_fn = probe_role
+    cap = ((crew_state.get("captain") or {}).get("model") or {})
+    if not cap.get("model"):
+        return crew_state  # 船长没声明模型（宿主席等）⇒ 无同源可言
+    mate = crew_state.get("mate") or {}
+    mate_model = (mate.get("model") or {})
+    same = (mate_model.get("model") == cap.get("model")
+            and mate_model.get("provider") == cap.get("provider"))
+    if not (mate_model.get("model") and same):
+        return crew_state  # 不同源，或大副没声明模型 ⇒ 无事可做
+    chain = [dict(a) for a in (mate.get("fallback") or [])]
+    if not chain:
+        new_state = dict(crew_state)
+        marked = dict(mate)
+        marked["_diversity_stuck_same_model"] = True
+        marked["_diversity_skipped"] = []
+        new_state["mate"] = marked
+        return new_state
+    skipped = []
+    for idx, alt in enumerate(chain, 1):
+        cmd = (alt.get("command") or "").strip()
+        if not cmd:
+            continue
+        alt_model = (alt.get("model") or {})
+        if alt_model.get("model") == cap.get("model") \
+                and alt_model.get("provider") == cap.get("provider"):
+            # 同模型候选直接跳过——探活都省了，它的目的就是避开同源
+            skipped.append({"index": idx, "reason": "same_model_as_captain"})
+            continue
+        candidate = dict(alt)
+        candidate["role"] = "mate"
+        try:
+            got = probe_fn(candidate)
+        except Exception as exc:  # noqa: BLE001
+            got = {"ok": False, "reason": f"探活线程炸了：{type(exc).__name__}: {exc}"}
+        if got.get("ok") is True or got.get("landing_unverifiable") \
+                or got.get("unverifiable"):
+            new_state = dict(crew_state)
+            chosen = dict(alt)
+            chosen["_fallback_used"] = (mate.get("_fallback_used") or 0) + idx
+            chosen["_diversity_advance"] = True
+            chosen["_diversity_skipped"] = skipped
+            if alt.get("model"):
+                chosen["model"] = dict(alt["model"])
+            else:
+                chosen.pop("model", None)
+            new_state["mate"] = chosen
+            return new_state
+        skipped.append({"index": idx, "reason": got.get("reason") or "probe failed"})
+    new_state = dict(crew_state)
+    marked = dict(mate)
+    marked["_diversity_stuck_same_model"] = True
+    marked["_diversity_skipped"] = skipped
+    new_state["mate"] = marked
+    return new_state
+
+
 def probe(crew: dict | None, deep: bool = True) -> dict:
     """逐角色探活。返回 {role: {ok, ...}} 与整体结论。
 
@@ -754,6 +1278,10 @@ def probe(crew: dict | None, deep: bool = True) -> dict:
     if not crew:
         return {"ok": False, "roles": {}, "reason": "还没有船员配置"}
     roles = {}
+    # 2026-11-27 改并发：四席串着探，每席上限 180s ⇒ 首次发船前先站 12 分钟看心跳，
+    # 人只会以为卡死。四席互不依赖，改成同时探：总时长＝最慢那一席。
+    # ⛔ 心跳带角色名前缀（[sailor] probe 已等 30s），并发后仍分得清是谁在等。
+    pending = []
     for role in ("sailor", "captain", "mate", "second_mate"):
         slot = crew.get(role) or {}
         if not (slot.get("command") or "").strip():
@@ -764,15 +1292,31 @@ def probe(crew: dict | None, deep: bool = True) -> dict:
             # 把角色名塞进 slot 副本：probe_role 要靠它判断「这是不是评审席」
             slot_with_role = dict(slot)
             slot_with_role["role"] = role
-            roles[role] = probe_role(slot_with_role)
+            pending.append((role, slot_with_role, True))
         else:
             # 浅探活：只查可执行文件，不跑模型
             exe = _first_token(slot.get("command") or "")
             found = shutil.which(exe) if exe else None
             roles[role] = ({"ok": True, "exe": found or exe} if (found or (exe and Path(exe).exists()))
                            else {"ok": False, "reason": f"找不到可执行文件 {exe!r}"})
-    ok = all(v.get("ok") for v in roles.values()) and not missing_roles(crew)
-    return {"ok": ok, "roles": roles, "deep": deep}
+    if pending:
+        import concurrent.futures as _cf
+        with _cf.ThreadPoolExecutor(max_workers=len(pending)) as pool:
+            future_map = {pool.submit(probe_role, slot): role for role, slot, _deep in pending}
+            for future, role in future_map.items():
+                try:
+                    roles[role] = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    roles[role] = {"ok": False, "reason": f"探活线程炸了：{type(exc).__name__}: {exc}"}
+    # 待核（ok=None）既不算通过也不算失败：整批结论只按「有真失败」判，
+    # 待核另开一个键交给上层去警告（needs_reassign 已经这么分了）。
+    hard_fail = [k for k, v in roles.items() if v.get("ok") is False]
+    pending_host = [k for k, v in roles.items() if v.get("pending_host")]
+    unverifiable = [k for k, v in roles.items() if v.get("unverifiable")]
+    ok = (not hard_fail) and not missing_roles(crew)
+    return {"ok": ok, "roles": roles, "deep": deep,
+            "pending_host": pending_host, "unverifiable": unverifiable,
+            "hard_fail": hard_fail}
 
 
 def needs_reassign(crew: dict | None, probe_result: dict | None = None) -> tuple[bool, list[str]]:
@@ -794,7 +1338,7 @@ def needs_reassign(crew: dict | None, probe_result: dict | None = None) -> tuple
             if res.get("ok"):
                 continue
             model_res = res.get("model") or {}
-            if model_res.get("needs_gui_probe"):
+            if res.get("pending_host") or model_res.get("needs_gui_probe"):
                 # 豆包 GUI 席：档位只能由宿主读界面，子进程核不到不是「不可用」。
                 # 放行但点名「待核」，让上层知道这一席的档位还没被证据确认过。
                 warnings.append(f"{role} 档位待宿主核（GUI 席）：{model_res.get('reason', '?')}")
@@ -813,47 +1357,115 @@ def apply_to_task(crew: dict, task: dict) -> dict:
     返回被填了哪些字段，供调用方打印。
     """
     filled = []
+    # 「没写」才继承；显式 ""／[] 是用户有意置空，⛔ 不拿默认值盖回。
     sailor = (crew.get("sailor") or {}).get("command") or ""
-    if sailor and not task.get("implement_command"):
+    if sailor and "implement_command" not in task:
         task["implement_command"] = sailor
         filled.append("implement_command")
     fix = (crew.get("sailor") or {}).get("fix_command") or ""
-    if fix and not task.get("fix_command"):
+    if fix and "fix_command" not in task:
         task["fix_command"] = fix
         filled.append("fix_command")
 
-    captain = (crew.get("captain") or {}).get("command") or ""
-    if captain and not (task.get("review_commands") or []):
-        task["review_commands"] = [captain]
-        if not task.get("reviewer_ids"):
-            task["reviewer_ids"] = ["captain"]
-        # 只有一条评审 ⇒ legacy_all（majority 要 2–3 席）
+    inherited_review_roles = []
+    if "review_commands" not in task:
         if task.get("approval_policy") == "majority":
-            task["approval_policy"] = "legacy_all"
-        filled.append("review_commands")
+            inherited_review_roles = [
+                role for role in ("captain", "mate", "second_mate")
+                if (crew.get(role) or {}).get("command")
+            ][:2]
+        elif (crew.get("captain") or {}).get("command"):
+            inherited_review_roles = ["captain"]
+        if inherited_review_roles:
+            task["review_commands"] = [
+                (crew.get(role) or {}).get("command") for role in inherited_review_roles
+            ]
+            if "reviewer_ids" not in task:
+                reviewer_ids = []
+                for role in inherited_review_roles:
+                    slot = crew.get(role) or {}
+                    declared = slot.get("reviewer_id")
+                    reviewer_id = declared.strip() if isinstance(declared, str) else ""
+                    if not reviewer_id:
+                        try:
+                            args = shlex.split(str(slot.get("command") or ""))
+                        except ValueError:
+                            args = []
+                        reviewer_id = role
+                        for index, arg in enumerate(args):
+                            if arg == "--reviewer-id" and index + 1 < len(args):
+                                reviewer_id = args[index + 1]
+                                break
+                            if arg.startswith("--reviewer-id="):
+                                reviewer_id = arg.split("=", 1)[1]
+                                break
+                    reviewer_ids.append(reviewer_id)
+                task["reviewer_ids"] = reviewer_ids
+            filled.append("review_commands")
 
     panel = []
     for role in ("mate", "second_mate"):
         cmd = (crew.get(role) or {}).get("command") or ""
         if cmd:
             panel.append(cmd)
-    if panel and not (task.get("panel_commands") or []):
+    if panel and "panel_commands" not in task:
         task["panel_commands"] = panel
         filled.append("panel_commands")
 
     # 模型二元组：有就带上，让身份校验能跑（缺则回执记 skipped_no_model_declared）
-    if (crew.get("sailor") or {}).get("model") and not task.get("sailor_model"):
+    if (crew.get("sailor") or {}).get("model") and "sailor_model" not in task:
         task["sailor_model"] = crew["sailor"]["model"]
         filled.append("sailor_model")
-    models = []
-    for role in ("captain", "mate", "second_mate"):
-        m = (crew.get(role) or {}).get("model")
-        if m:
-            models.append(m)
-    if models and not task.get("reviewer_models"):
+    models = [(crew.get(role) or {}).get("model") for role in inherited_review_roles]
+    if models and all(models) and "reviewer_models" not in task:
         task["reviewer_models"] = models
         filled.append("reviewer_models")
     return {"filled": filled}
+
+
+def redact_command(cmd: str) -> str:
+    """把命令里的凭据抹掉再给人看（A·B6，2026-11-27 加）。
+
+    `crew show` 要能回答「现在到底用的哪条命令、哪个模型」，但 ⛔ 不能把 token／key
+    打到屏幕上。只做保守替换：常见凭据形状 + 长随机串。
+    ⛔ 不改配置、不回写——只影响打印。
+    """
+    import re as _re
+    text = str(cmd or "")
+    # ① `--token X` / `--api-key X` / `TOKEN=X` 这类键值对
+    text = _re.sub(r"(?i)((?:--)?(?:token|api[-_]?key|secret|password|passwd|bearer)\s*[=:]\s*)(\S+)",
+                   r"\1***", text)
+    # ② 环境变量赋值形：`API_KEY=sk-xxx`
+    text = _re.sub(r"(?i)\b([A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z0-9_]*=)(\S+)", r"\1***", text)
+    # ③ 常见前缀的长串（sk-／ghp_／xoxb- 等）
+    text = _re.sub(r"\b(sk-[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[bap]-[A-Za-z0-9\-]{8,})", "***", text)
+    return text
+
+
+def describe_effective(crew: dict | None) -> str:
+    """打印生效角色配置（A·B6）：每席的命令（抹凭据）＋模型二元组。
+
+    为什么需要：`describe` 只给一行截断的命令，人看不出「这一席到底声明了哪个模型」。
+    ⛔ 不含命令里的凭据（`redact_command` 先抹一道）。
+    """
+    if not crew:
+        return "船员：未配置（首次 run 会要求选角）"
+    lines = ["船员（生效配置）"]
+    for role in ("sailor", "captain", "mate", "second_mate"):
+        slot = crew.get(role) or {}
+        cmd = (slot.get("command") or "").strip()
+        if not cmd:
+            lines.append("  {:<12} （未定）".format(role))
+            continue
+        model = slot.get("model") or {}
+        tag = "{}/{}".format(model.get("provider"), model.get("model")) if model else "（未声明模型）"
+        lines.append("  {:<12} {}".format(role, tag))
+        lines.append("  {:<12} {}".format("", redact_command(cmd)))
+        if slot.get("fix_command"):
+            lines.append("  {:<12} fix: {}".format("", redact_command(slot["fix_command"])))
+    if crew.get("_card_override"):
+        lines.append("  （本套来自卡级覆盖，⛔ 不写回全局 crew.json）")
+    return "\n".join(lines)
 
 
 def describe(crew: dict | None) -> str:

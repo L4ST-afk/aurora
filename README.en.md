@@ -126,11 +126,20 @@ python3 scripts/aurora.py --repo <repository> status --task <id>
 python3 scripts/aurora.py --repo <repository> commit --task <id> --yes
 ```
 
-Non-conflicting task cards can sail in parallel overnight (in parallel only before `ready_to_commit`; berthing `commit` still requires per-card human confirmation):
+Non-conflicting task cards can sail in parallel (only before `ready_to_commit`; `commit` still requires per-card human confirmation):
 
 ```bash
 python3 scripts/aurora_parallel.py --repo <repository> --jobs 2
+# Adaptive all-day scheduling: resample after each batch, not based on clock time
+python3 scripts/aurora_parallel.py --repo <repository> --watch
+# Built-in read-only patrol; no external Lustratio installation required
+python3 scripts/aurora.py --repo <repository> patrol
+# Persistent GUI: survives launcher exit; stop explicitly after inspection
+python3 scripts/aurora.py --repo <repository> view --task <id>
+python3 scripts/aurora.py --repo <repository> view --stop
 ```
+
+Adaptive dispatch uses live load, memory, disk, declared task resources, and real conflicts. Undeclared resources default to an aggressive 640 MB memory / 512 MB disk estimate; scale-up follows current capacity immediately, while pressure or detected user activity scales down immediately. Unknown user activity is reported as unknown, never as an idle machine. Cost ceilings and timeouts no longer force exclusive lanes. The built-in patrol never kills processes, unloads services, or changes system settings.
 
 After a voyage enters `stuck` due to disagreement or exhausted retries, use `--resume` to reuse the original worktree and existing code and continue:
 
@@ -140,10 +149,12 @@ python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 
 ⛔ Do not re-run a beached task with `init`: `init` resets the card set and drops existing worktree bindings, so a subsequent `run` will fail with `worktree already exists`. At startup, `--resume` compares the acceptance fingerprint: if criteria changed, it automatically discards the old worktree, restarts against the new criteria, and logs the reason; `--rework` force-discards the old compartment to restart even when criteria are unchanged.
 
+When the prior implementation/build/test passed and the worktree fingerprint is unchanged, or a valid host handoff exists and no implementer will run, `--resume` takes a **closing pass**: it does not reserve an implementer lane and logs `lane_skipped`. Build/test/goal, independent review, boundary checks, and captain signature still run normally. Runs that need an implementer still use the capacity gate. Lane shortages only add the `lane_unavailable` stop reason and preserve prior attempts, fingerprints, and gate evidence.
+
 ## Self-Check and Verification
 
 ```bash
-python3 scripts/selftest.py    # expect SUMMARY 161/161
+python3 scripts/selftest.py    # expect all PASS; use SUMMARY for the current count
 python3 scripts/aurora.py --repo . status --portable   # check absolute paths before moving machines / agents
 python3 scripts/aurora.py --repo . sources --task <id>          # where each source was last read (cursor ledger)
 python3 scripts/aurora.py --help

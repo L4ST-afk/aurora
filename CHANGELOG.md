@@ -1,5 +1,1615 @@
 # 变更记录
 
+## 1.35.0-beta — 2026-12-01（停航簿、排队档位、航道临界不跳档）
+
+> beta：这一版是把「开航纪律」补进引擎的那一批，先在自用机器上打标验证，⛔ 不当稳定版用。
+
+- **临时停航 `hold`**：新增 `.aurora/hold.json` 与 `aurora hold` 子命令，作用域 `skill:<名>`／`task:<id>`，
+  可带 `--until-hours` 到点自动解禁。`preflight` 命中即出 `sailing_hold` 阻断项。
+  ⛔ 只拦 `run`，不拦 `commit`；⛔ 不拿改卡 state 冒充停航。
+- **排队档位**：`queue_tier／queue_order`——落点声明里含 `天明渡Aurora` 的卡排 0 档先走，同档按 id 稳定键
+  （⛔ 不用时间戳），`preflight` 打一行档位摘要，人读顺序与发船顺序一致。
+- **航道临界不跳档**：`LANE_LOAD_CUT=1.5`（核数 1.5 倍以内仍按 2 道，临界区间打印理由）、
+  `LANE_ROUND_SLACK=0.45`（1.5 档按 2 档用，不做全局向上取整）、交互降档加底线（≥3 档才让一档），
+  修掉 GUI 上航道在 2↔1 之间来回摆的问题。
+- **评审桥证据包预算**：固定段超预算七成按比例缩、改动清单必全列、正文三组按需分且每组至少 240 字／份，
+  `traversal-ledger-*.jsonl` 不进正文（编号与字段数已由长账索引覆盖），perch 预算 48k。新增 `--dry-prompt`。
+- **宿主席签名**：签字钉内容指纹（run_id／episode 可顺延、指纹对即认），`task_dir` 落不到卡目录时按
+  `AURORA_TASK_ID` 上溯；`_rebase_to_worktree` 对 `host_seat.py`／`review_bridge.py` 一律不改写
+  ——装置脚本不是被测的树。
+- **航道占位不自占**：修掉「1 条航道时 `--resume` 恒 `lane_unavailable`」——引擎在占位前已把本卡推进成
+  running／testing，本卡把自己挡在门外。现一律先把本卡从在航集合摘掉再算账，同卡并发仍由单写者锁挡。
+- **闸**：selftest 补停航两条（整族命中、`until` 到点解禁）、排队两条、航道临界两条。
+
+## 1.34.11 — 2026-12-01（航次翻页牌右缘不再被切成弧）
+
+- **用户报**（iPhone 报图）：「航次的翻页动画右侧被切除，切成一个弧形（似乎是容器的弧度）」。
+- **那道弧是谁的**：不是 `#strip` 的胶囊边，是 `.seg.ident` 自己的。基类给它 `border-radius:999px`，
+  窄屏又加了 `overflow:hidden` ⇒ 「执航／航次」这一串成了一个自带圆角裁切的容器；
+  它的宽度又恒等于内容宽（`flex:0 1 auto`，没人抢空间时不撑满），右缘正好压在弧上。
+  实测：最后一张航次牌右缘 321，ident 右缘 321，严丝合缝——弧就把牌的右角削了。
+- **改法**：ident 只是这一串的包，不是视觉容器（胶囊是 `#strip`），⛔ 不该裁东西。
+  窄屏把它的圆角退回 0（裁切只剩竖直边），尾部再让出与条高一半等量（`calc(var(--bar-h)/2)`）的内边距，
+  牌整张落在弧内。改后实测 ident 右缘 340、末牌右缘 321，留 19px 余量。
+- **闸**：`test_mobile_voyage_flap_not_shaved_by_ident_arc`。
+
+## 未发布 — 2026-12-01（荧屏钮收成「荧」、关态并入「待命」胶囊，1.34.10）
+
+- **用户令**：「『荧屏』缩略为『荧』」；「荧屏 off 的时候，按钮风格应该同『待命』的」。
+- **为什么之前不像**：「待命」那枚胶囊（`#banner` 无状态类）的形是**它自己的两个伪元素**给的——
+  `::before` 顶部高光面、`::after` 锥形亮边（`conic-gradient` + mask 挖空），再叠一层
+  `inset 0 1px 0 rgba(255,255,255,.50)`、`inset 0 -2px 0 rgba(0,0,0,.45)`、`0 8px 20px rgba(0,0,0,.45)`。
+  荧屏钮只有 `.card` 的玻璃底加一圈 `--cardhalo` 外晕，于是并排时一个硬边亮牌、一个散光软块，不像同一家。
+- **改法**：关态（`[aria-pressed="false"]`）把那三样原样重画一份，并把 `--cardhalo` 掐成 0 —— ⛔ 不给它散光，
+  散光一开就又不是「待命」了。开态（蓝填 + 荧光）不动，仍是这一颗钮的「点亮」。
+- **闸**：`test_crt_button_off_wears_pending_banner_bone`（关态锥形边 + 高光面 + 外晕归零、标签为「荧」）。
+
+## 未发布 — 2026-12-01（竖版：荧屏提到标题行右侧、转屏后背景不再拉伸，1.34.9）
+
+- **用户令**：「竖版情况下，荧屏应该和标题同行，且画面靠右」。
+- **原来为什么不在**：竖版没有桌面那条 `banner | strip` 双列，`#crt-toggle` 是 `#strip-wrap` 的第一个子元素，
+  于是它跟着执航条落在第二行最右——离标题隔着一整条告警区，读起来像执航条的附件。
+- **改法**：竖版把荧屏从顶栏流里提出来，`position:absolute;top:12px;right:12px` 钉在 `#ui` 右上角，
+  与标题同顶；宽度对齐不靠 `height`（em 按元素自身字号算，.86em 与 1.05em 差出一截，上一版实测 36.2 vs 44.1），
+  而是把盒模型抄全：`font-size:1.05em;line-height:1.5;padding:.55em 1em;border:1px solid transparent`——
+  字号、行高、竖向内边距、描边一致，高度自然一致（实测 42.3 / 41.5，差 0.8px 属行高取整）。
+  标题同步让出右侧缺口 `max-width:calc(100% - 5.6em)`，⛔ 长标题不钻到钮底下。
+- **顺带**：荧屏离开后 `#strip-wrap` 只剩执航条，窄屏整条吃满宽度，航次号位置更松。
+- **同批第二条（转屏拉伸）**：用户报「来回竖版、横版切换后，背景动效被拉伸（位图肯定被拉伸过）」。
+  `#live` 的 canvas 位图尺寸只在 `resize()` 里按 `clientWidth/clientHeight` 重建，而 `resize()` 只挂在 window.resize 上；
+  iOS 转屏那一下**常常在布局换完之前**就发一次（甚至量到 0），之后就再不补发 ⇒ 位图停在旧比例，
+  CSS 把旧位图拉满新盒子，背景与水面一起被横向抻开。`#still` 是 `contain`，不是它被拉。
+  改法：①转屏/可视视口变化后连量三拍（立即、120ms、400ms）；②`loop` 里每 500ms 拿盒子实际尺寸与位图尺寸比一次，
+  不一致就重建——⛔ 不把这件事全押在事件上（事件会晚、会丢、会量到转屏前的布局）。
+- **闸**：`test_mobile_locks_horizontal_and_keeps_voyage_visible`（荧屏绝对定位＋标题右侧缺口）、
+  `test_backdrop_rebuilds_after_rotation`（三拍＋自愈）。
+- 桌面分支未动：仍是 `banner | strip` 双列，荧屏在执航条左侧。
+
+## 未发布 — 2026-12-01（手机端：锁横滑、荧屏回位、航次号不再截断，1.34.6）
+
+- **用户令**（两张手机报图）：①「gui 没有锁定左右，导致可以滑动」；②「荧屏显示位置奇怪」；③「航次号被截断」。
+- **病根三条**：
+  1. 页面级没有横向锁。`#log` 里的长 JSON 行没有断点（`overflow-wrap` 缺省 normal），把流式卡片撑到比视口宽，
+     再叠上 `body` 无 `overflow-x` 约束，整页就能被拖着左右晃。
+  2. 窄屏顶栏还在 `flex-wrap:wrap`：`#crt-toggle`（荧屏）被挤到第二行独占一行居中，读起来像一颗乱入的胶囊。
+  3. 桌面那条 `#strip-wrap{padding-left:clamp(4px,22vw,320px)}` 是为横幅让位留的，窄屏没清掉——402 宽的屏左让 88px，
+     剩下 314 装船名＋航次号，「61128VA」正好被右缘吃掉。
+- **改法**：①`html,body{max-width:100%;overflow-x:hidden;overscroll-behavior-x:none}`，`#stage`/`#ui` 同步 `max-width:100%`；
+  ②`#log{min-width:0}`、`#stream{min-width:0;overflow-wrap:anywhere}`，长 JSON 就地换行；③窄屏 `#strip-wrap` 改 `nowrap`、
+  `padding-left:0`，荧屏 `order:2` 钉右侧小钮，`#strip{order:1;flex:1 1 auto;min-width:0;overflow:hidden}`，
+  船名牌 `.flap-whole{width:auto}` 按当前名自适应，航次号完整显示。
+- **闸**：`test_mobile_locks_horizontal_and_keeps_voyage_visible`（认横向锁、认 nowrap＋零左让、认荧屏 order:2、认长行可断）；71/71 绿。
+- 393×852 iframe 实测：`document.scrollWidth == innerWidth`（500 与 1440 两档均等宽），荧屏与船票同行，航次号完整。
+
+## 未发布 — 2026-12-01（手机端：「57 埭」展得开、右缘渐隐，1.34.8）
+
+- **用户令**：①「新 bug：标签栏点按 57 埭，无法正确展开」；②「补个右缘渐隐」。
+- **展不开的根因是本轮自己造的**：1.34.7 为了和执航条齐平，把 `#tabrail` 钉成 `height:var(--bar-h)`（40px）。
+  展开时 `#tabs` 会换行成好几行，40px 的盒子把第二行以下全裁掉——看着像没展开，其实展开了。
+  ⇒ `#tabrail.open{height:auto}`（展开态放开高度，`#tabs` 仍受 `max-height:min(46vh,300px)` 封顶、内部滚），
+  收起态保持 40px 与执航条齐平。实测：收起 40.3，展开 302（内容 419，内部滚）。
+- **渐隐一直没挂上**：`syncTabOvf` 只在 `renderTabs` 末尾算一次，而那会儿轨道刚 unhidden、字还没量完，
+  `scrollWidth-clientWidth` 常是 0 ⇒ `ovf` 类永远加不上，右缘就是一刀切的硬边。
+  ⇒ 滚动时、resize 时、渲染后的下一帧、以及 120ms 后再各算一次；滚到底会自动摘掉，⛔ 不做「一溢就永久蒙」。
+- **顺手**：窄屏 `#tabs` 常留 `padding-right:3.4em` 给绝对定位的「57 埭」，⛔ 别让标签钻到计数钮底下。
+- **荧屏扫描线会「挣脱」**（同日第三条）：「移动端荧屏 on 下扫描线未固定在画面中，可以被滑动」。
+  机理 `#crt` 是 `position:absolute;inset:0`：桌面端它挂在 fixed 的 `#stage` 里，正好铺满一屏；
+  窄屏 `#stage` 改 static 之后，它改以**文档**为包含块——铺满整篇（实测高 1056、视口 813），跟着内容一起滚。
+  ⇒ 窄屏 `#crt{position:fixed;inset:0;height:100%}`，与 `#still`/`#live` 同一层语言。实测滚动 243px 后 top 仍是 0。
+- **执航牌宽「全域固定」补完**（同日第四条）：「仍然没有完全修正，执航的翻页动画的宽度是要依照最长船名全域固定的」。
+  上一版我在窄屏把它改成了 `width:auto`（为了让航次号不被挤走），等于把「全池最长名定宽」这条令撤了；
+  翻动期再临时按「本段动画里出现过的名字」钉 px ⇒ 每次翻的宽都不一样，落定又跳回当前名宽。
+  ⇒ 恢复一条口径：牌子宽度**只由全池最长船名决定**（`--vessel-w`，桌面窄屏同读），长度不随当前名、不随动画变；
+  ⚠ 量宽挪到「同名不翻」早退**之前**——原先早退那次不量，首屏是 max-content 宽，直到第一次翻动才跳到池宽。
+  实测 393/500 宽下：翻动 11 帧全是 140px，落定 140px，格子 61128VA 仍完整。
+- **闸**：`test_mobile_rail_expands_and_fades_right_edge`、`test_crt_scanlines_pinned_to_viewport_on_mobile`、
+  `test_mobile_bars_match_and_flap_keeps_width`（改认定稿口径：窄屏也读 `--vessel-w`、量宽在早退前）。
+
+## 未发布 — 2026-12-01（手机端：执航牌翻动时宽度、两条顶栏同高，1.34.7）
+
+- **用户令**（iPhone 报图）：①「执航翻页动画进行时宽度错误」；②「标签切换栏的高度异常，理应和上面的执航、航次容器一致」。
+- **牌宽为什么塌**：窄屏把 `.flap-card.flap-whole` 放成 `width:auto` 由文字撑，同时又给 `.flap-inline{max-width:100%}`——
+  牌成了可缩的 flex item，父级一窄就被压到 `min-width:1.2em`（实测 20px，船名裁成一截）；翻动时更糟：
+  `card.innerHTML` 换成四个 `position:absolute` 的半片，没有任何文字再撑宽度，auto 直接塌到底。
+  ⇒ 牌改 `flex:0 0 auto`、`.flap-inline` 去掉 `max-width:100%`；窄屏翻动期由 JS 把宽度钉成 px
+  （取当前宽与各页文字宽的最大值），落定后 `card.style.width=''` 交回 CSS。⛔ 不再出现「翻到一半牌子缩成一格」。
+- **栏高为什么差 14px**：tab 钉 `min-height:44px`（当年为触摸靶），再加 `#tabrail` 上下各 `.3em` ⇒ 54px；执航条只有 40px。
+  ⇒ 窄屏定义 `--bar-h:3.02em`（执航条自身内容高），`#strip` 与 `#tabrail` 同读这一条，tab 拉满栏高、上下不再自己撑；
+  实测三条（执航条 / 标签栏 / 荧屏钮）高度同为 40.3px。⛔ 别再塞固定 44px。
+- **闸**：`test_mobile_bars_match_and_flap_keeps_width`；视图闸 72/72。
+
+## 未发布 — 2026-12-01（状态胶囊的填色荧光，1.34.6）
+
+- **用户令**：「这个 button（#banner「已入港 committed」）内部的填色也能有荧光感吗」。
+- **为什么它一直没光**：`text-shadow` 只作用在字上；#banner 是顶栏唯一一块**实心亮色**，字光罩不住它，
+  原先只有一道 `0 8px 20px` 的黑投影把它压在背景上，读起来像一张贴纸。
+- **改法**：荧屏开着的同一开关下给它两层光——外圈用本状态色 `--state-halo`（四态各一份：
+  蓝 .40／绿 .42／橙 .44／灰 .30，比 `--state-soft` 的 .14 实，罩得住亮填色）晕开 16／34px；
+  `::before` 那层高光面同时抬亮（.40 → .60）并加内发光，金属牌才有「灯打在表面」的感觉。
+- **不动的**：渐变、深色文字、光谱描边、`pop` 动画一律原样——荧光只加在光上，不改对比度。
+- **追加用户令**：「57 埭」只保收起态的对齐，展开时位置保持不变。收起态用 `top/bottom` 各钉 .32em 压住一条 tab 的高度；
+  展开态改回只钉顶、给第一行高 `1.94em`，并把 `#tabs` 自己新增的 `.2em` 上内边距算进 `top`（实测中心线 108.1 vs 107.9，
+  差 0.2px）。⛔ 别再让这个钮跟着轨道高度伸缩。
+- **闸**：`test_banner_fill_glows_with_state_hue`（认四态 halo、认两层外晕、认高光面抬亮）；70/70 绿。
+
+## 未发布 — 2026-12-01（跳过实现器的否决只在卡上有 fix_command 时生效，1.34.4）
+
+- 上一版一刀切：`repair_allowed` ＋实质 fail 就不许跳。自检 skipme 用例证明会误伤——那类 fail 由人 `touch` 修复，
+  卡上根本没 `fix_command`，拦住等于逼实现器白跑一轮。判据收紧：读运行时 `task.json`，只有声明了 `fix_command` 才否决跳过。
+- 本条补记（提交 `0fa81ebd` 当时只升了 VERSION、未写 CHANGELOG）。
+
+## 未发布 — 2026-12-01（证件卡合并、航道卡瘦身、成本词改「未报」，1.34.5）
+
+- **用户令**（「全批」）：①`#head`（卡名／分支）与 `#stats`（轮次／改动／成本）两张卡合一；②成本未知的「未读数」
+  与顶栏取件牌「未读 18」撞词，换掉；③「航道」卡里「橙 在航／占位、灰 本机限流、虚线 空闲」图例、
+  待航不占点说明、「不是物理 CPU 监控／灰点不指向特定外部进程」、自适应总／本次／窗口明细——用户判为
+  「对用户不太有用的信息、不用关心的保护性声明」，要优化。
+- **合并做法的理由**：`#head` 答「这张卡是谁」，`#stats` 答「这张卡走到哪」，读者永远连着读，中间却隔一道卡框＋10.92px 缝；
+  同页「航道」「航况」都是标题行＋内容一张卡装完。故 stats 并进 `#head`，中间只加一条 1px 内高光线
+  `.head-stats`（`border-top`），⛔ 不做卡中卡、⛔ 不动 stats 的三列网格与 `.stat.cost{grid-column:span 2}`。
+  无选中航次时 `.head-stats:has(.stats:empty)` 整段隐藏，不留一条空线。
+- **成本词**：「未读数」→「未报」（`costValue` 与 `costNote`、检查项 `chip` 的未知态一并改），
+  ⛔ 再与取件牌「未读」共用字面。
+- **航道卡瘦身**：删 `.lane-legend` 整行与 `.lane-legend` 样式；`lane-note` 只在超载／读数未知时出；
+  `patrol-note` 只在异常 >0 时出（无异常整行 `hidden`，旧版常驻「异常 0 项 · 只读；自适应…」读者读不出任何决定）；
+  图例语义、待航张数、自适应口径、巡狩只读声明全部下沉到 `#lanes-card` / `#patrol-note` 的 `title`（悬停才出，机器原文不丢）。
+- **闸**：`test_patrol_and_adaptive_summary_are_visible` 改名 `..._are_kept_but_quiet`（认「异常才上屏」＋
+  ⛔ 再拼回屏上那行）；新增 `test_identity_and_stats_share_one_card`（认合并、认分隔线、⛔ 独立 stats 卡、⛔「未读数」）；
+  `test_cost_moves_to_task_card_and_unknown_is_not_zero` 改认「未报」并加反向项。64/64 绿。
+- **同批用户令之二（2026-12-01 追加）**：
+  ①顶栏「未读 N」胶囊下线——它按了没反应、动态也看不出变化，是个死控件；改成页面载入时一条可关的提示
+  （`S.inboxHinted` 保证每页最多一次），未读数仍写进 `document.title`，机器原文在 `/api/state.inbox`。
+  ②暖字配冷光：字光 RGB 写死永远冷蓝，琥珀／橙／稻黄的字被冷晕一围就「发蓝」。新增 `--textglow-warm(-sm)`
+  暖档，`.ln .m .tag`、`.vline.odd .k`、日志草稿行、`#logmode button.on`、`never` 标记等走暖档；翻字牌暖白另给
+  一档暖中性光；`#strip b`／`.vline .k` 改随状态换光（`--state-glow`，四态各一份）。
+  ③按钮填色出光：`text-shadow` 只亮笔画，填色得用 `box-shadow`——「荧屏」开态的蓝填与「气象／原文」选中态的琥珀填
+  各加一层同色外晕（荧屏-host 只在 `crt-on` 生效，与字光同一个开关关系）。
+  ④「协图」从顶栏胶囊降级到日志标题栏，与「气象／原文」同一档（顶栏那个钮比荧屏还醒目，轻度用户用不上）。
+  ⑥iPad 独立网页应用（加入主屏）打开时「画面偏上、底部一条黑边」：`black-translucent` + `viewport-fit:cover` 下，
+  `position:fixed` 按载入时的 layout viewport 结算，状态栏／home indicator 让出后不再补高。改为 JS 用
+  `visualViewport.height` 写 `--stage-h`（转屏／resize／visualViewport resize 都重算），`#stage` 读它；只在桌面分支生效，
+  ⛔ 别给窄屏的 static 舞台钉高度。同时 `#ui` 底部让出 `env(safe-area-inset-bottom)`，展开的航次条封顶
+  `min(46vh,300px)` 内部滚（57 埭全铺开会吃掉五行）。闸：`test_stage_height_follows_visual_viewport`。
+  ⑤`#tabcount` 与左侧 tab 上下不对齐：旧版固定 `top:.32em` + `height:1.6em`，比 tab 矮 6px；改 `top/bottom` 各钉 .32em
+  再 flex 居中，实测两者中心线同为 y=105.4。
+  闸：新增 `test_inbox_pill_demoted_to_one_time_hint`／`test_coord_button_sits_with_log_mode_toggles`／
+  `test_glow_hue_follows_text_hue`／`test_tabcount_straddles_rail_height`，并把「协图在顶栏」的旧断言改成
+  「在 #logmode 里、⛔ 回顶栏」。68/68 绿。
+- **判据上提**：`references/crt-shader.md` 9.8「侧栏一张卡只装一件事，但不是一件事一张卡」——同一读者的同一眼
+  （是谁／走到哪）必须同卡；免责与自证进 `title`，屏上只留有事的告警。
+
+## 未发布 — 2026-12-01（耗时读数挪进「航况」标题行，1.34.3）
+
+- **用户令**：耗时「虽然有用，但不是重点」，从顶栏挪到「航况」标题行靠右，标题靠左，排版照同页「航道」那行
+  （`flex` / `align-items:baseline` / `justify-content:space-between`）。
+- **改法**：`#elapsed-pill` 从 `#strip-wrap` 移入航况卡；新 `.cond-head` 与 `.lane-head` 共用一条排版规则
+  （不复制第二份 flex）；耗时不再当顶栏胶囊卡，降为 `.72em`／`--text-2`／等宽数字，右端与「总·闲·待」那一档同层。
+  `title` 原样保留（ledger.jsonl 记的外部命令耗时，不含排队与人工等待）；`id="elapsed"` 未动，JS 零改动。
+- **字光**：`#elapsed-pill` 从三层字光名单移进薄档（`.72em` ≈ 10px，三层大晕会糊）。
+- **闸**：`selftest_view.py` 的 `test_strip_is_single_line_without_clock` 改断言（认 `.cond-head`、认共用排版、
+  ⛔ 不再是顶栏小卡）；63/63 绿。
+- **未动**：顶栏其余牌（协图／荧屏／执航／未读）、航况正文、任何只读红线。
+
+## 未发布 — 2026-12-01（弹窗字光按页分档，1.34.2）
+
+- **用户报**：「协图弹窗里的文字辉光有问题，可读性很差；航次报告的弹窗却显示得不错」。同一份注入样式、同一个 `html.tglow`，
+  差别在页面自己的排版：报告页单列大字号，三层晕压得住；协图是 12px 密排小字的网格。
+- **根因**：`text-shadow` **会继承**，注入样式里的 `html.tglow body{…}` 一铺就是整页每粒字都罩 22px 空气层——
+  晕盖到邻行，`--text-3` 的灰字被自己的光洗掉。
+- **改法（按页分档，⛔ 不是整页减光）**：`syncFrameGlow()` 给帧内 `documentElement` 写 `data-kind`；
+  协图档在注入样式里减到两层 2／6（去掉 22px），标题与指标留 3／9 中档，`.muted .refs .sub .tag .metric small code`
+  只留 1.5px 贴笔画；报告页照旧三层，一字未动。
+- **判据上提**：`references/crt-shader.md` 新增 9.7（两页对照表＋「密排小字弹窗先问最小字号」的反向判据）。
+- **闸**：`selftest_view.py` 新增 1 条（coordination 减档存在、小字名单含 `.muted`／`.refs`、`data-kind` 有写、
+  减档规则内不许再出现 22px），63/63 绿；1440 宽两版截图对照过观感。
+- **未动**：报告页样式、扫描线／暗角／卡光、`?glow=0` 旁路、任何只读红线。
+
+## 未发布 — 2026-12-01（卡不入库、判据上提，1.34.1）
+
+- **起因**：宿主问「提交卡片有什么意义，它不就是一次性的」。查下来卡的生平（指令、回执、`loop.log`、`evidence`）全在
+  `.aurora/tasks/<id>/`，而 `.aurora/` 早已不入 git；卡面单独入库等于**只留指令不留结果**，谁也没法从 git 复核这趟干成了什么。
+- **口径**：卡是消耗品，判据才是正本。`cards/` 从 1.34.1 起不进 git（`.gitignore` 排掉，34 个卡面已 `git rm --cached`，
+  盘上原样保留、`intake`／`cardcheck` 照旧管）；卡里新立的边界／口径／禁令，收航前抄进 `references/` 对应卷——
+  只有那里进 git，也只有那里有演进史。
+- **配套**：`references/card-lifecycle.md` 新增第七节（卡不入库、判据上提、血缘怎么查、本卷不做什么）；
+  `references/card-fields.md` 新增「写卡六」指向它。
+- **提醒**：`land` 的「岸上收工」那行尾巴加一句「判据记得上提 references（卡本身不入库）」；机器判不了哪句是判据，这一条靠人。
+- **未动**：状态机、`preflight`／`commit`／`land` 的放行条件、`codes`／`cardcheck` 行为、并行容量、GUI 字段、
+  `.aurora/tasks` 的既有内容——一律未碰。卡面文件盘上一个不删。
+
+## 未发布 — 2026-12-01（航次码全库唯一＋卡面状态前置闸＋卡生命周期规约，aurora-guard-p1）
+
+- **两件事故（实读）**：
+  ① 宿主把**已入港**的 `mutual-learning-operations-p1`（航次 61128VF，commit 63609853）当成未竟卡去改卡面，
+  改完才发现那张卡早就靠岸，改动只能**整件回滚**——白干一轮，且没有任何东西拦那一步。
+  ② 同时查出 `mutual-learning-visual-p1` 与它**撞同一个航次码 61128VF**，而 `status` 照常显示、
+  没人报错（40 张卡里逐行比对六位码，本来就没人会做）。
+- **A. 航次码唯一化**：`voyage_code()` 定序号时**先扫全库已 pin 的码当占用表**，起点号被占就在同一小时桶内
+  顺延（A→B→…→Z→AA→AB），找到没被占的号才返回、由 `save_task` 写进 `voyage_code`。
+  用户手给的 `voyage_code` 视为权威，原样返回、⛔ 不改写。
+  为什么起点号不可靠（本次实测）：`save_task` 用 `os.replace` 原子重写 `task.json`，macOS 上这会**刷新 birthtime**，
+  于是老卡在「按建卡时间排序」里排到新卡后面——旧口径只靠这一步，两次建卡各算一次就都拿到 VF。
+  拆出 `_voyage_prefix`／`_voyage_seq`／`voyage_code_format_ok`／`voyage_code_prefix_of`／`voyage_taken_codes`。
+- **B. 新增 `aurora.py codes`**：列 `code`／`task_id`／`state` 三列（`--json` 另给 `conflicts`／`format_errors`／`ok`
+  与每张卡的 `conflict_with`），撞号或格式异常即 **rc=2**，干净 rc=0。
+  `codes --fix` 只动 `state=pending` **且** `current_run` 为空的卡，重排写 `voyage_code_prev` 留痕；
+  committed／cancelled／任何跑过的卡一律打印 `历史码不改` 且**不写盘**。修完自己复扫一遍再出读数。
+- **C. 新增 `aurora.py cardcheck --path <cards/**.md>`**：解析卡 id 后查库——pending 退 **0**、
+  非 pending 退 **3** 并输出「已入港，改卡面无效；要改请开 `<id>` 同族 supersede 新卡」、
+  缺 id／卡面 JSON 不合法／库里没这张卡退 **4**。`intake` 撞已存在非 pending id 时复述**同一句**
+  （`card_locked_message`，两处共用一份文案），⛔ 不再只写「已在库」；`--force` 对它无效。
+- **D. 制度文本**：`SKILL.md` 加「改卡前三条」（先 `cardcheck` 查状态／再 `codes` 查撞号／committed 只读、
+  改动走 supersede），退出码表补 `codes`／`cardcheck` 的复用口径（⛔ 不新开数字）。
+  新增 `references/card-lifecycle.md`：三状态写面表、supersede 命名与三件必做、撞号处置四步
+  （发现→`codes --fix`→`codes` 复扫→CHANGELOG 留痕）、新号发放口径、本卷不做什么。
+- **E. 迁移复核（本轮宿主已手改，本卡只证明结果）**：`mutual-learning-visual-p1` 61128VF → **61128VI**，
+  旧号留在 `voyage_code_prev`；`mutual-learning-operations-p1` 保持 61128VF 不变。
+  全库 `aurora codes` 实测 **42 张卡 · 撞号 0 组 · 格式异常 0 张 · rc=0**。
+- **实测读数**（临时库，逐条跑过）：
+  pin 撞码顺延——同小时两张卡拿到 `61201LA`／`61201LB`，前缀相同、格式合法；
+  人为把 B 改成与 A 同号后 `codes` **rc=2** 且两行都标「撞号（与 … 同号）」；
+  `codes --fix` 后 committed 那张 `voyage_code` 一字未动、`voyage_code_prev` 未出现，
+  pending 那张 `61201LA → 61201LC` 且 `voyage_code_prev=61201LA`，复扫 rc=0；
+  `cardcheck` 三态实测 3／0／4，缺 id 与坏 JSON 均 rc=4。
+- **回归**：`selftest.py` 新增 6 条用例（pin 撞码顺延／`codes` 三列 rc=0／`codes` 报冲突 rc=2 两种输出／
+  `codes --fix` 只动 pending 且留痕／`cardcheck` 三态／`intake` 撞已入港 id 走 supersede 话术且 `--force` 不放行）。
+- **未动**：状态机与状态名、`preflight`／`commit`／`land` 的放行条件、并行容量、GUI 采集与展示字段、
+  任何已入港卡的历史码、`cards/` 下任何卡面文件——一律未碰。
+
+## 未发布 — 2026-12-01（靠岸通知可信化＋取件口，aurora-notify-p1）
+
+- **病灶（实读）**：`.aurora/notifications.jsonl` **63 条记录有状态、无结果**。`strait_notify` 里
+  `osascript` 与 `AURORA_NOTIFY_CMD` 两条通道都被 `except: pass` 包着，失败与成功在账上一模一样。
+  于是「弹了没看见」与「根本没弹」无法区分——航次跑完一切正常，界面静默，只有打开 GUI 才知道完成。
+- **A. 通知结果入账**：每条记录新增 `notify`（`strong`／`channels[]`／`method`／`rc`／`err`／`ms`）。
+  两条通道都试、都记账；`method` 取第一条 `rc=0`，全失败取最后一条并保留其 `rc`／`err`。
+  超时记 `124`、命令起不来记 `127`。失败不阻断航次（显示层红线），但往 stderr 打一行
+  「提醒未送达（osascript rc=7）：…；航次照常，结果见 aurora inbox」。⛔ 不再静默吞异常。
+- **B. 降级取件口**：终态（`ready_to_commit`／`committed`／`stuck`／`failed`／`cancelled`）写
+  `.aurora/inbox/<task_id>.json`。幂等三条：不产生第二份、内容更新为最新、`read` 状态保留
+  （`first_ts` 也不变）。新增 `aurora inbox`（列未读）与 `aurora inbox --read [--task <id>]`（清读）。
+  ⛔ 只写 `.aurora/inbox/`，⛔ 不进 worktree、⛔ 不进正本 diff。
+- **C. 阻塞等待**：新增 `aurora wait --task <id> [--timeout 3600] [--interval 5]`。
+  已是终态立即返回 0 并打 `状态 X`；超时退 **4**（`EXIT_WAIT_TIMEOUT`）并打当前状态与建议。
+  `--interval` 下限 1s（⛔ 忙等）。**只读**：不 build、不 run、不写状态、不建 worktree、不发船。
+- **D. GUI 未读兜底**：`/api/state` 新增 `inbox`（`count`／`total`／`tasks`／`latest`）；
+  页面 `<title>` 与顶栏牌子显示未读数（「天明渡 · 航海日志 · 1 未读」／「未读 1」），
+  未读为 0 时牌子 `hidden`、标题回原样（⛔ 不画一个「0」占位）。靠岸后随现有轮询自动可见。
+  ⛔ 不改页面既有信息内容、⛔ 不加前端依赖、⛔ GUI 不替人清读（只读展示层）。
+- **E. 开船打印地址**：`run`（含 `--detach`）在视图启动时打印本机与局域网两条地址
+  （复用既有 `print_view_links`，每条 URL 独立成行）；`--no-view` 时明确打一行
+  「未启动航海日志 GUI（--no-view）」，⛔ 静默略过。`--json` 时不打（stdout 留给机器）。
+- **实测**（假 osascript：临时目录里放退 7 的 `osascript` 并前置 PATH）：
+  账上 `rc=7`、`err="boom: 通知被拒"`、`method=osascript`、`ms` 为整数——**不是空**；
+  stderr 出「提醒未送达」，卡仍正常靠岸 `ready_to_commit`。
+  inbox 幂等：同卡二次终态后目录仍只有 `notify.json`，`read` 保持 `true`、`first_ts` 不变、`ts` 前进。
+  `wait`：终态卡 0.19s 返回 0；pending 卡 `--timeout 2` 退 4（实测 2.19s，非忙等），
+  `task.json` 字节不变、无 worktree、无 `launch.json`。
+- **回归**：`selftest.py` 新增 8 条用例（通知失败记账／不阻断航次／取件单列未读／`--read` 后消失／
+  幂等＋read 保留／`wait` 终态立即 0／`wait` 超时退 4／`wait` 只读／`--no-view` 提示行）。
+- **未动**：状态机与状态名、闸门与放行条件、并行容量与批次、事件 kind 词表、回执字段、
+  自动 commit／push——一律未碰。新增文档 `references/notify.md`。
+
+## 未发布 — 2026-12-01（性能开销整治：巡检→评估→优化三相，依据 aurora-perf-p1）
+
+- **巡检（只读）**：新增 `references/perf-baseline.md`（六条主路径冷进程各 7 次取中位＋机器／卡数／体量同批记录）、
+  `references/perf-hotspots.md`（7 条热点，每条给 path:line／坏值出生点／复现命令／影响面）、
+  `references/perf-map.md`（开销结构一页，按矮凳桥结构篇五件套组织）。三件都是**文档，不进裁决语境**。
+- **H1 `store_size()` 全树 `rglob` 去重**：一次 `status` 里它被调两次（打占用行 + 判 2 GB 阈值），
+  每次都是一整趟全树遍历（本机 12 194 文件、53 080 次 `posix.stat`，占 `status` 九成）。
+  加 `_memo` 参数让同一次调用内共用一趟；⛔ 不引入跨进程缓存（那是第二个真值源），进程一退即失效。
+  不传 `_memo` 就是老行为。
+- **H2 `task.json` 每次 `status` 白读一遍**：`task_label()` 内部又调 `voyage_code()` 去 `read_json`
+  同一份 `task.json`，而调用方 `record` 已经就是那份文件。实测 `read_json` 共 80 次／40 个路径，
+  40 个路径各读 2 次。改法：`task_label(..., code=None)` 可接收调用方已有的 `voyage_code`，
+  不传仍走老路——其余 4 个调用点行为一字不变。
+- **实测（同一条命令、交替跑、N=9、取中位、stdout 逐字节比对）**：
+  `status` **499.2 ms → 336.6 ms（−32.6%）**；`status --json` 336.0 → 334.0 ms（−0.6%，该分支本就不走这两处）；
+  `--version` 与 `preflight` 的 ±3~7% 是同机负载噪声，⛔ 不计入收益。四条命令 rc 与 stdout 全部一致。
+- **GUI 动效面**：7 组 `@keyframes` 与全部 CSS transition 逐条核过，**已是 transform／opacity，无布局属性过渡**，
+  JS 也无 `style.left/top/width/height` 写入——**这一面无需改动**，如实登记而非硬凑改动。
+- **GUI 渲染刷新面（3 处）**：① 标签条按 `id` 增量复用（以前每轮 `tk.innerHTML=''` 拆 27 个再建 82 个，
+  现在稳态每轮只建 1 个、拆 0 个，DOM 快照逐字段相同）；② `stats`／`votes`／`evid` 按内容签名短路
+  （稳态每轮 3 次无条件子树重建 → 0 次）；③ `paintIdle` 值没变就不写（每秒 1 次空转重绘 → 0 次）。
+  ⛔ 信息内容、排序、`aria-*`、`title`、刷新时效（仍每轮轮询）全部不变；⛔ 不动观感时长／缓动／触发时机。
+- **selftest 耗时归因**：整轮约 439 s，七成归因到 **`run()` 每次调用都起一个完整新进程**
+  （163 处调用点 × 270.6 ms 起停，加命令自身耗时）；声明式等待 21 处合计 20.8 s、真 git 操作 55 处。
+  后两者是正确性成本，⛔ 不删不改假夹具。**本卡不动 selftest.py 架构**（判档：不值得修，风险大于收益且触 forbidden）。
+- **回归闸**：`selftest.py` 改前改后各跑一遍完整套件，两棵树均 **CORE 680/683、full 673/676、sparse 7/7**；
+  3 条 FAIL（`host signature survives waiting-to-resume…`／`ordinary same-episode resume…`／
+  `resume plan preserves logical identity…`）在两棵树上**一字不差**，属前人未登记的漏网，**不是本轮回归**。
+  `selftest_view.py` 62/62。
+- **体量**：`SKILL.md` 546 → **500 行**（GUI 只读航海日志一节下沉 `references/dx.md`，
+  诚实缺口一节下沉 `references/honest-gaps.md`；⛔ 只搬位置不删判据，逐行核对零丢失）。
+- **未动**：命令行入口与参数、退出码三态、`--json` 键集与语义、事件 kind 词表、回执字段、
+  语气层字数上限、脏保护 D3、evidence 保护、评审与票决机制——一律未碰。
+
+## 未发布 — 2026-12-01（自我改进回路与统一评审事实模型，1.34.0）
+
+- **纯决策内核**：新增 `review_policy.py`，把实质 verdict、通道、契约、身份与证据五维分开归一；`judgment_valid` 与证据新鲜度分离，`review_failure` 只保留真实实质 fail，`review_block` 承载全部阻塞事实。合法 JSON 实质票可覆盖普通非零退出码，timeout／鉴权／限流／网关故障仍不得伪装成实质判断。
+- **通道失败分类**：统一 `is_channel_failure()` 作为 normalize、decide 与 legacy 回执的唯一判据；401/403 交宿主，429 保留 `Retry-After`，5xx/408 同证据最多重试一次，timeout/network 保留 handle 并 fail closed。
+- **运行身份闭环**：新增 `runtime_policy.py`，统一 task/episode/run/launch/attempt/decision/event 与 policy version。同 episode 的普通或等签 resume 保留逻辑 run/started_at 并刷新 launch/attempt；checkpoint resume 优先复用 resume plan，watcher 只接受当前 launch 的新终态写入。
+- **交付与自检记账**：commit/land/delivery 分开投影；commit 成功但 land blocked/skipped 报 `partial` 并退出 11，多仓提交与 cherry-pick 每成功一步立即持久化。`selftest.py` 分开 full/sparse 与 KNOWN/SKIPPED/INCONCLUSIVE，任一变体账 INCONCLUSIVE 或运行中源码变化即 fail closed。
+- **受控改进生命周期**：新增 `improvement.py`，把 observed→reproduced→proposed→approved→implementing→shadow→canary→adopted/rejected/reverted 落成 append-only hash-chain，并提供独立 head 锚；approve/adopt 必须来自交互终端、actor=host、host signature 与显式确认，`core_source` 只能记录外部补丁引用。
+- **证据边界与回归**：评审桥在 perch/mcode 与 HTTP provider 发送前统一核对证据覆盖，缺清单、正文、来源或运行边界时本地 abstain、模型调用数为 0。合并主仓后全量回归 CORE 683/683，full 676/676、sparse 7/7，KNOWN/SKIPPED/INCONCLUSIVE 均为 0，源码首尾指纹 `ff994f7df017dc5b85ddbfeba36cbf579f5e826628dbe3f26ef1988cd0b978be`。
+
+## 未发布 — 2026-11-30（背景水光与荧屏解耦：关屏照亮，但减轻一档）
+
+- **教师令**：背景动效的辉光感在「荧屏 off」时也要有（理解为水光），但在 off 状态下适当减轻；荧屏 on 状态不变。
+- **改法**：合成这一步乘一个屏幕态系数——`html.crt-on` 时 **1.0**（分文不动），否则 **0.72**；每帧读一次类，点「荧屏」即时生效。新增 `?bso=` 现场可调（默认 0.72，只读 URL 不写盘）。
+- **实测**（1440×900@dpr2，关荧屏，各 12 帧平均、间隔 160ms）：水面区 mean 无光 **41.15**、旧满值 **45.99**、折后 **44.65**——bloom 净增量 4.84 → 3.50（−28%，与 0.72 吻合）。单帧摆动 ±1.5，必须多帧平均才判得动。
+- **语义**：字光跟荧屏走（关屏即退），水光不跟荧屏走（关屏只打折）——两者不是一个开关，勿再混。
+- **未动**：近/远档强度 1.40/1.10、阈值 0.45、13 抽头、字光三层、卡片 halo。
+
+## 未发布 — 2026-11-30（字光修正：只在荧屏模式下出现；弹窗也要有字光）
+
+- **教师两条指正**：① 字光应只在「荧屏」模式下出现；② 荧屏模式下「航次报告」与「协调视图」两个弹窗里没有字光。
+- **门控收紧**：`html:not(.glow-off)` → `html.crt-on:not(.glow-off)`。关荧屏时扫描线、暗角、卡光、字光一起退；`?glow=0` 仍是「荧屏开着但不要光」的旁路。上一版把字光与荧屏解耦，方向被否：字光属于荧屏气质，关屏后不该残留。
+- **弹窗字光**：`/report/<task>`、`/coordination` 是 `<dialog>`＋`<iframe>` 里的**独立文档**，父页面样式表进不去（同源也不行，此前两个弹窗确实一点光都没有）。做法：`crtSet()` 广播 `crtchange`；父页面在 `#rp-frame` 的 `load`＋`crtchange` 上跑 `syncFrameGlow()`，向 `contentDocument` 注入 `<style id="tglow">` 并切 `html.tglow`（正文三层、`code small .k .cap .lab .meta .sub .tiny .hint .note` 薄档）；关屏只摘类不删 style。
+- **实测**（1440×900@dpr2，Chromium CDP）：`?crt=on` 开两个弹窗 → `frame html.class='tglow'`、`#tglow` 存在、`body` 计算值 `rgba(190,225,255,.55) 0 0 3px, …`；运行时点 `#crt-toggle` 关屏 → 帧内类立刻摘掉；再开 → 回来；`?crt=off` 直接开弹窗 → 无 style、无类、`text-shadow:none`。控制台无异常。
+- **未动**：三层参数（3/10/22px，α .55/.30/.16）、卡片 halo、bloom 两档、CRT 层本身。
+- **自检**：`scripts/selftest_view.py` 62/62。
+
+## 未发布 — 2026-11-30（字光：文字自己带磷光）
+
+- **教师指正**：上两轮调的都是背景水面 bloom，教师要的是**文字**的辉光——反馈原话「文字基本感觉不到辉光」。根因是字根本没被任何一层光照到（bloom 吃不到 DOM、卡片光只在卡框外沿）。
+- **改法**：`html:not(.glow-off)` 下给 `#log/#side/#banner/#strip/#elapsed-pill` 上三层 `--textglow`（3px 锐度／10px 弥散／22px 空气感）；小字类走 `--textglow-sm` 一档，避免 9–10px 笔画粘成一片。
+- **解耦**：卡片光仍跟荧屏（`html.crt-on`），字光只认 `?glow=0`。教师当天「关了荧屏」＋「字本来没光」叠在一起，才觉得一点辉光都没有。
+- **成本**：静态 shadow，只在文字重排/改内容时重栅格；流式改写单卡开／关各 2 轮，156 帧、mean 16.67ms、≥20ms 帧 0，差异与噪声不可分。
+- **未动**：卡片 halo 参数、bloom 两档强度、CRT 层。
+
+## 未发布 — 2026-11-30（Bloom 后处理落地：强度 1.20／阈值 0.45，只吃背景 canvas）
+
+- **教师令**：把「强度 1.2、阈值 0.45」的 bloom 直接应用在天明渡 GUI（8870）。
+- **落点**：水面着色器内部加一条 4-draw 链——场景→FBO（全）→亮部软阈值（半）→横向 9 抽头高斯（半）→纵向（半）→`scene + bloom×1.2` 合成。`?bloom=0|off` 关，缺省开，与荧屏层／`?glow` 各自独立。
+- **边界**：⛔ 只作用在画进 canvas 的像素（水面＋池底）；DOM 的字与卡片取不到样，字光仍走 CSS（`text-shadow`／`--cardhalo`），⛔ 不为了给字加光去抓位图。
+- **踩坑**：离屏纹理上传/改尺寸会抢 `TEXTURE0`，把 `uFloor` 顶掉 ⇒ 下一帧拿上一帧的合成结果当池底，全屏 mean 39.37→24.72（发暗）。修法：`drawScene()` 每帧显式重绑池底，bloom 只走 `TEXTURE1/2`。
+- **成本**：1440×900 @dpr2（canvas 1386×866）开／关各 3 轮，均 156 帧、mean 16.67ms、p95 16.7、≥20ms 帧 0——净增 3 个半分辨率 draw，落不进帧间隔。
+- **双尺度（同日，教师报「辉光感不明显」）**：单档只有一圈匀薄的光，像描边不像光。加远档——半分辨率结果降到 1/4 再跑一轮 13 抽头，近档贴亮部、远档给弥散。默认抬到 1.40/1.10，阈值仍 0.45。mean 41.19→43.90（+11.5%），三档配置均锁 60fps。⛔ 不靠抬强度换观感（1.70/1.40 已开始发糊，mean 44.81）。现场 `?bs1=`／`?bs2=`／`?bt=` 可调。
+- **观感**：全屏 mean 39.37→41.49（+5.4%），std 28.43→30.82，增量集中在焦散亮线附近。
+- **改 13 抽头（同日，教师令）**：9 抽头（半径 3，σ≈1.5）光晕紧、边缘有半圈台阶；改成 13 抽头（半径 6，σ=2.5，权重归一 1.0000），散布距离翻倍、自然衰减到零。mean 41.49→41.19（能量摊开），帧时间不变（开 154–156 帧、mean 16.67–16.88、p95 16.8）。
+
+## 未发布 — 2026-11-30（GUI 卡在「正在读取」：严格模式里往定时器 id 上挂属性）
+
+- **现象**：用户报「这个 gui 不对」。8870 上看到侧栏多张卡叠在一起、文字重影、永久停在「暂无任务卡／容量读取中」，底图水印压着。
+- **根因**：`_retune()` 用 `_pollTimer._pace=pace` 记节奏。浏览器里 `setInterval` 返回**数字 id**，而该脚本块开头是 `"use strict"` ⇒ 每次重排轮询都抛 `TypeError: Cannot create property '_pace' on number 'N'`。异常发生在排程之后、赋值之前，下一次比较读到 `undefined` ⇒ 每次鼠标移动（6 个事件都绑了 `_markActive`）都 `clearInterval` 重建，1.8s 的轮询永远等不到第一次落地，于是永远停在初始空态；中途渲染被异常打断，就有了叠影重影。
+- **改法**：节奏单独用变量 `_pollTimerPace` 记；定时器 id 只做 `!==null` 判断与 `clearInterval`，⛔ 不再当对象用。
+- **闸**：`selftest_view.py` 新增 `test_poll_timer_id_is_not_used_as_object`——变量名带 `timer` 的一律不许出现属性赋值（变异验证：改回坏写法该测试必红）。自检 62/62。
+
+## 未发布 — 2026-11-30（危害行标签随缘故：触礁≠候着）
+
+- **用户指出的逻辑错**：`status`／`run` 的航海日志里，stuck 那一行不论缘故一律写作「触礁」——于是 `preflight_refused`（出港文书没齐、拦门沙外候着）被记成撞了礁。船没撞上东西，那只是等条件。
+- **改法**：新增 `NAUTICAL_HAZARD_LABEL`，标签按 `reason` 给——候潮（预检未过）／触浅（趟数用尽）／缺煤（成本到线）／越界（越权）／测浅（测试红）／候裁（评审意见不一）／错港（目的港不认），认不出的退「受阻」。`[reason=…]` 真值锚点不动，`--json` 与回执不受影响。
+- **顺手**：`status` 的汇总句「N 张触礁抛锚」改为「N 张抛锚待援」——那 N 张里本来就有候潮、缺煤、候裁的。
+- **反向用例**：`selftest.py` 新增一条——`preflight_refused` 必须出「候潮」且全文不得含「触礁」，`attempts_exhausted` 出「触浅」，未知缘故退「受阻」。
+
+## 未发布 — 2026-11-30（骨架辉光 1.30.41：清掉暴露出来的外向阴影）
+
+- **问题**：用户报「多了一个暗色透明的正方形框」。删 `clip-path` 后，原来被它整条裁掉的**外向**阴影露了出来——`0 0 0 1px rgba(0,0,0,.65)` 与 `var(--shadow)`（`0 18px 50px` 黑 .55）。小卡（`#elapsed-pill` 那种 43×42）被两道黑晕一围就成了暗色方框，`#side` 里的卡际也压出暗带。
+- **改法**：这两道外向阴影本就没渲染过，直接删干净，只留 inset 高光＋`var(--cardhalo)`；⛔ 不补回 `clip-path`（会把新辉光一起裁掉）。
+- **口径**：观感回到 1.30.39；光仍随卡片同帧绘制。自检 61/61。
+
+## 未发布 — 2026-11-30（骨架辉光重做：卡片自带外发光，零延迟）
+
+- **问题**：上一版把光晕做成独立 `#halo` 层、按 rect 摆亮边，靠 ResizeObserver／MutationObserver 跟随；对得准但慢半拍（120ms 防抖＋下一帧），切换时能看见光圈追卡片。
+- **改法**：光直接长在 `.card` 自己的 `box-shadow` 上——同一帧绘制，零延迟、零 JS、零观察器。代价是删掉主页面 `.card` 的 `clip-path`（外阴影会被裁掉），圆角交给已有的 `overflow:hidden`＋`border-radius`，观感不变；报告页 `/report` 是另一份样式表，不动。
+- **弃路（实测）**：画布预烘贴图会错位；`filter:drop-shadow` 打在半透明玻璃卡上会把整卡连字糊成雾（40.15→52.18，+30%）；独立亮边环层慢半拍。
+- **口径**：静态 `box-shadow` 只付一次绘制、不逐帧重绘；全屏亮度 38.54→39.41（+0.87）。开关沿用 `?glow=0|off`，随 `html.crt-on` 与 1× 屏一起降级。
+- **边界**：不改判据、不改状态机；口径重写进 `references/crt-shader.md` 第九条。
+
+## 未发布 — 2026-11-30（骨架辉光：亮边环跟随布局）
+
+- **做法**：`#halo` 里按各容器真实 rect 与圆角摆一圈 2px 亮边，整层 `blur(7px)`＋`screen`，`z-index:4`（压过扫描线、弹窗之下）。全屏亮度 +1.15（40.15→41.30），文字不受影响。
+- **为什么不是预烘**：容器动态变（卡片增删、行数增减、告警条进出），烘一次必过期；容器也是动态的，所以改成「布局一变就重摆」——`ResizeObserver` 盯尺寸、`MutationObserver` 盯子节点增删，120ms 防抖，帧内零成本。⛔ 不观察文本节点。
+- **两条弃路（实测）**：画布低分辨率贴图会与真实外框错位；`filter:drop-shadow` 打在 `.card` 上会因半透明玻璃把整卡和字一起糊成雾，全屏亮度 +30%。`box-shadow` 也不行——`.card` 的 `clip-path` 会把外阴影裁掉。
+- **开关**：与水面辉光同一个 `?glow=0|off`；`devicePixelRatio<1.5` 不摆；荧屏关时随 `html.crt-on` 一起消失。
+- **边界**：不改判据、不改状态机；口径补进 `references/crt-shader.md` 第九条。
+
+## 未发布 — 2026-11-30（写卡留白／来源与元指令／拆并血缘／岸上日志／手记人话）
+
+- **写卡四约定·默认朦胧（教师令）**：除「机械修改」与「用户明确指令」两种情形，卡上只写为什么做、什么算成、哪些线不能碰；改哪几个文件、分几步、命名与手法留给船员。为的是留出可发挥空间与**无证渔获**。边界写死：仍须落在 `allowed_paths`、⛔ 碰保护路径与禁忌、计划外所得单列 `evidence`，⛔ 拿它扩边界或充验收。全文见 `references/card-fields.md` §写卡四、五约定。
+- **写卡五约定·来源、元指令与血缘**：新字段 `source`（kind/ref/note）、`user_intent`（用户原话，⛔ 不许改写）、`lineage`（`split_from`／`split_into`／`note`）。三者都只校形状、只做显示，⛔ 不进 `ready` 合取与裁决；优先级写明「agent 写入的 acceptance 为先」。
+- **预检加两条警告**：`acceptance_outside_allowlist`——验收里点名的绝对路径不在本卡 `allowed_paths` 内（拆/并卡后最常见的残留）；`lineage_card_missing` / `lineage_card_not_pending`——血缘点到的卡读不到，或已 committed（拆过去没人执行）。都只报不拦，码表由 10 条增到 12 条。
+- **并行器加拆卡候选**：一张卡的坞位整组被另一张卡裹住时给一行提醒（例：某卡 H 组要改别人家 references），⛔ 不并卡、不写回、不动批次。判定用有向包含 `_nests`，⛔ 复用双向的 `_same_berth`（会分不清「同一处」与「借一角」）。
+- **岸上动作进日志（补 GUI 盲区）**：`host_seat.py` 签字、待签（同轮只记一次）、`aurora land` 接入正本，都往 `loop.log`＋`loop.jsonl` 双写一行；此前这几步发生在 `run` 之外，GUI 整段没有字。
+- **手记人话化**：`loop.log` 里大量无 event 的裸行以前一律落「记」＋机器原文；新增 `_PLAIN_RULES` 与 `_keeper_plain()`（约 28 条前缀规则＋STOP 归因），纯本地匹配、零模型调用、零网络，认不出才回原文。原文仍可从 title 与「原文」切换查看。
+- **旁白回到日志（1.30.25 反向修正）**：手记态曾把撰稿行整行隐掉，实测「维护员自己的话」几乎看不到；现改为照常出、只留最近 6 条、斜体浅色区分。`selftest_view.py` 对应用例改为断言新行为。
+- **九张未竟卡按新规范改写**：`aurora-perf-p1`、`bili-dm-ledger-refit-p1` 与七张互学卡补 `source`／`user_intent`／`lineage` 与留白段；三张互学卡记 `split_from`，枭视卡记 `split_into`。
+- **矮凳桥钉到卷**：`aurora-perf-p1` 的「结构一页」改按 `矮凳桥Adagium/references/结构篇-框架.md` 五件套组织，并写明角色／步骤／谁替谁三件必须讲清。
+- **自检**：`selftest_view.py` 61/61 通过。`selftest.py` 本轮 `SELFTEST_INCONCLUSIVE reason=runner_exception`——卡在 detached `watch --follow` 的 5 秒等待（与本轮改动无关：本轮未动 `watch`／detached／launch 任何一处），⛔ 不记 PASS，待下次复跑。
+
+## 未发布 — 2026-11-30（荧屏层盖住弹窗 ＋ 水面源内辉光）
+
+- **弹窗覆盖**：航次报告／协调视图是 `<dialog>`，top layer 天然压过 `#crt`，扫描线到弹窗边界就断。补 `html.crt-on #report::after`（`z-index:9`、`pointer-events:none`、`border-radius:inherit`，暗角 `.26`）；`--p`／`--a` 上提到 `:root`，与 `#crt` 共用一份，⛔ 不复制第二套参数。开关挂 `<html>` 类，⛔ 不挂 `<dialog>`——脚本执行时 `<dialog>` 尚未解析，初始化会漏。像素级验证：关态列灰度全 `6`、开态 `3/6` 交替。
+- **水面辉光**：⛔ 不是后期 bloom（4 pass、多 2 个 FBO、首帧多编译 30–80ms）。焦散本就解析得出，把同一条高光瓣在指数上摊开两级：窄瓣 `pow(nl,2600)` 仍是那颗星，宽瓣 `pow(nl,180)/pow(nl,700)` 给晕，`col += vec3(.82,.94,1)*halo*.30`。多两次 `pow`，⛔ 不多 draw／FBO／纹理读。`pool.glow` 缺省开，`?glow=0|off` 关。
+- **实测**：M1 Pro／ANGLE Metal，1308×917≈1.2MP 单 pass，每帧 `readPixels(1×1)` 强制同步、各 80 帧两轮均值——关 2.656ms、开 2.812ms、**增量 +0.157ms（+5.9%）**。绝对值的 2.6ms 含同步往返，别当渲染耗时；`gl.finish()` 在 ANGLE 下不阻塞（会得 `0.001ms` 假数），`--virtual-time-budget` 下 `performance.now()` 不前进，两者都不能测时。
+- **边界**：不改判据、不改状态机；口径补进 `references/crt-shader.md` 第七、八条；`selftest_view.py` 60/60。
+
+## 未发布 — 2026-11-30（GUI 荧屏层：扫描线＋暗角，默认开）
+
+- **背景**：把 RetroArch 那套荧光屏后处理套到 GUI 上到底值不值，前一轮已按 pass 数与输出分辨率判过档（口径在 `references/crt-shader.md`，样图 `docs/crt-sample.html`）。
+- **落法**：⛔ 不是 GLSL 后处理——本页 UI 是 DOM，整屏过着色器得先把整页栅格化，每帧几十毫秒，正是该避免的那件事。改为 `#crt` 合成层：`::before` 扫描线（周期 `2.5/devicePixelRatio` CSS px，暗部 45%，`.42`）＋`::after` 暗角（`rgba(0,0,0,.30)`），`pointer-events:none`、`z-index:3` 压在 `#ui` 之上。
+- **开关**：顶栏「协图」旁新增「荧屏」胶囊，`aria-pressed` 表达开合；`?crt=on|off` 覆盖，否则认 `localStorage['aurora.crt.v1']`，都没有则默认开。
+- **降级**：`devicePixelRatio < 1.5` 一律不挂层——2.5 设备像素的明暗栅格压在小字笔画上只会变糊，这不是「轻一点」，是负收益；按钮转灰并在 `title` 里说明，`?crt=on` 只作本地调试。
+- **开销**：该层是静态合成，静止时零重绘、不占帧，因此⛔ 不与 `?fx=` 同档调度（那条联动只适用于「每帧重算」的 GLSL 版）。
+- **边界**：不改判据、不改状态机、不动报告弹窗（top layer 本身在覆盖层之上）；`selftest_view.py` 60/60。
+
+## 未发布 — 2026-11-30（长航次主动播报与可恢复独立发船）
+
+- **事故**：前台启动器被外层 7200 秒时限终止，引擎与 GUI 一样被进程组带走；航次停在 `reviewing`，没有回执。监听只等 PID 消失，发现过晚；待签字只给一句提示，用户还要重问完成了什么。
+- **独立发船**：`run --detach` 以新 session、DEVNULL 和日志启动引擎与监视器，`evidence/launch.json` 保存 PID／命令／日志／状态；登记锁＋真实 PID／run 锁双重查重，终态也不覆盖仍存活的 watcher。健康核对必须看到本轮新写入，不拿旧 `current_run` 或旧终态冒充已发船。
+- **可靠落盘与监听**：`task.json`／`launch.json` 等 JSON 改为同目录临时文件、fsync、保留模式后原子替换；监听容忍缺失／半写 JSON，只把新写入的终态当本轮靠岸，旧终态＋引擎死亡归 `engine_interrupted`。待签字等提前停卡的 `run --json` 也输出已落盘回执，stdout 不再空手。
+- **主动监听**：全部状态变化入 `.aurora/notifications.jsonl`；`watch --follow` 输出状态、待签字、停滞与引擎中断。默认 1800 秒无阶段心跳报停滞，可调；只报告，不判死活或改裁决。
+- **评审证据不再平均稀释**：mcode 证据包升到 120k 字符预算，diff 按 hunk 拆分；本 skill 的 AST 改动函数正文、脚本／测试、交付账依次优先，长块按长度加权并保头尾。61130JA 实测 60 个改动对象时，关键 `parse_review_verdict`／`evaluate_escalation`／`legacy_exit`／修复分支全部进入 92,669 字符提示；文件清单、正文与来源覆盖闸不变。
+- **待签字简报**：首次 `waiting_host_signature` 立即写 `evidence/waiting.md` 并强提醒，列本轮机器闸、改动、票、缺口和签字／续跑／提交命令；按 run/episode/证据指纹去重，简报走 stderr，`run --json` stdout 保持纯 JSON。
+- **断点恢复**：无回执的外层中断只从命令一致的成功实现／修复及其后成功 build/test 活账恢复；build/test 的测试前后指纹均须等于当前工作树且无漂移。恢复只免重跑实现器，其余闸与人工签字照常；证据不足或被改动就重跑实现器。
+- **边界**：不自动签字、commit、push、发布或同步镜像；不删除／放宽既有测试、保护路径或证据边界。新增回归覆盖待签字时序与 JSON 纯度、中断恢复与篡改失效、启动器进程组死亡后的真实 PPID=1 与 PGID=PID（macOS 不拿 `ps sess` 当唯一判据）、活引擎与终态 watcher 重复拒绝、旧终态不冒充新靠岸。
+## 未发布 — 2026-11-30（评审 JSON 契约与停修边界）
+
+- 面板与 legacy 评审共用 JSON 字段解析，支持 pass／fail／abstain／split，保留旧文本兼容；非法 JSON、缺字段、非法枚举显式记 unknown／invalid。
+- abstain、unknown、invalid、reviewer_unavailable、waiting_host_signature 不再凑 pass/fail 一致或触发实现器修复；只有有效实质 fail 才进入有上限的修复循环。
+- 新增 17 份真实输出夹具与端到端正反回归；Perch 缓冲 JSON 默认不按 stdout 静默杀沿用既有实现与回归，未重复造一套。
+- 独立复审补修：`status=reviewer_unavailable` 即使误带 `verdict=fail` 也不进实质 fail；评审指纹漂移立即清空修复许可，不能借下一轮修复覆盖变化后的证据。
+
+
+## 未发布 — 2026-11-30（提交即接入正本：land）
+
+- **现场**：`commit` 只往 worktree 的分支上提交，卡进 `committed` 就停住，正本（`--repo` 当前检出分支）永远看不到这批活。2026-11-29 那批来雪亭互学改进躺在 `aurora/mutual-learning-lescio-p1` 上过了一夜：要人先认出「这笔在哪」，再看「能不能整支合」——而那条分支混着别的卡，最后只能手工挑 20 个文件搬进正本、再按发布流水线重做一遍。
+- **修法**：提交成功后自动 `land`——把该分支上**还没等价合入**的提交（`git cherry` 的 patch-id 口径，天然幂等）逐个 cherry-pick 进正本当前分支；`landed{branch,base,commits,head,at}` 写进 `task.json`，状态仍 `committed`（⛔ 状态机不新增一态）。
+- **三条不硬来**：① 正本暂存区有未提交改动 → 拒；② 要改的文件正是正本里人的未提交改动 → 拒；③ cherry-pick 冲突 → `--abort` 回滚、分支原样保留。自动接入失败不连坐已成功的提交：`commit/autocommit` 仍返回 0，但明确报“提交成功、尚未接入正本”并给出续跑命令；单独 `land` 返回 3。⛔ 不回滚别人的提交、⛔ 不强推。
+- **开关**：卡上 `land:false`、`AURORA_NO_LAND=1`、或 `aurora commit/autocommit --no-land`。手动补落：`aurora land --task <id> [--json]`。已接入、无需重复、主动跳过、被阻塞（含冲突）四种结果输出；外部仓提交明确说明未接入 `--repo` 正本。手工解冲突改变 patch-id 后，以 `landed.commits` 登记原提交去重；脏保护只查尚未接入的提交，不拿已落地文件误拦后续提交。
+- **回归**：`selftest.py` 新增 `_land_probe` 38 例（接得进去／重复不重复提交／手工解冲突后不重复且账不丢／已落地脏文件不误拦／暂存区脏拒收／同文件脏拒收／冲突 abort 后 HEAD 不动且无残留、分支保留／旧 landed 账不误导本次回退），整树自检 RC=0。GUI 地址流恢复后 `selftest_view.py` 59/59。未 push／未发布／未同步镜像。
+
+## 未发布 — 2026-11-29（宿主交接校验、评审覆盖与本轮边界）
+
+- **宿主交接先验后直通**：统一校验 `files_changed`／`gates`／`why_host` 与可选工作树指纹；坏单不再复用旧实现或跳过实现器航道，正常走容量与航道预检后保留旧回执、以 `host_handoff_invalid` 停卡并退出 3。合法旧单未声明指纹时仍可继续，但 `loop.jsonl` 明确记 `fingerprint_verified=false`。
+- **评审证据包覆盖自检**：发送前核对完整文件清单、每份正文标题、来源 ID、首／中／末样本和本轮运行边界；任一项缺失即本地 abstain，模型调用数为 0。总预算能完整容纳时不再按固定比例裁文，超预算才分块并保留头尾。
+- **本轮身份进入评审输入**：提示写入 `run_id`、起始时间、当前阶段、评审证据指纹、当轮产物清单与历史参考；旧轮报告只作历史参考，不得冒充本轮事实。
+- **冻结回归**：整树源码／文档指纹前后一致；`selftest.py` **543/543**、`selftest_view.py` **51/51**，均 RC=0。未 commit／push／发布／同步镜像。
+
+## 未发布 — 2026-11-29（GUI 常驻生命周期与正式入口）
+
+- **事故**：把前台 `aurora_view.py` 直接交给 agent 后台任务，工具到 7,200,000 ms 上限后终止进程组，8870 页面随之消失；GUI 本身并未崩溃。
+- **修法**：新增 `aurora.py view`，启动与关闭都走正式入口；`ensure_view()` 用独立 session、DEV stdin、日志重定向脱离启动器，返回前以 `/api/health` 复核。支持显式 `--port`／`--host`，默认仍固定 8870、同仓复用、占用不静默漂口。
+- **回归**：临时仓＋空闲端口实跑——启动器已退出，GUI PPID=1、SID=PID，`/api/health` 与首页均 200；正式 `view --stop` 能收干净。GUI 自检 **51/51**。
+
+## 未发布 — 2026-11-29（自检隔离、通道根因与协图弹窗收口）
+
+- **全量自检可判定**：同一源树单实例锁；起止源码／文档 SHA256 不同、运行器异常或中断统一 `SELFTEST_INCONCLUSIVE`（exit 3），⛔ 多开重试挑绿。执航号测试改自造卡，发布副本不依赖开发机历史账。
+- **通道错误归因**：Qoder 桥保留 `root_cause`、`upstream_status`、`credential_missing`、`model_called`、`fallback_used`；桥 502 不覆盖上游 401，缺 key 明示尚未真实调用且未回退。
+- **协图弹窗**：嵌入模式隐藏内页页头与「返回航海日志」，不再 GUI 套 GUI；协图容器与主 GUI／报告弹窗共用暗色变量、玻璃卡与骨架。
+- **执航胶囊**：移除时钟；船名／航次／耗时强制单行，耗时不可收缩，⛔ 用换行掩盖拥挤。
+- **验证**：隔离副本全量 **493/493**、起止指纹一致；GUI **50/50**；1440／1280／960／390 四宽实测无时钟、全 `nowrap`、耗时在条内；协图可见内页头 0；桥缺 key 回执字段实测齐。
+
+## 未发布 — 2026-11-29（写卡角色默认继承，不固化当前席位）
+
+- **写卡纪律**：`implement_command`／`fix_command`／`review_commands`／`sailor_model`／`reviewer_models`／`panel_commands`／`crew` 默认全部留空；只有用户明确指定本卡角色时才覆盖。SKILL 最小示例、字段速查与 intake 文档同步。
+- **运行时继承**：收卡、预检与发船在内存中补全局角色，⛔ 不把默认命令写回卡面；旧卡显式覆盖继续有效。字段缺失与显式 `""`／`[]` 分开：后者是有意置空，不被默认值回填。
+- **验证**：隔离仓库验证默认继承、显式角色优先、卡面不固化；后续隔离副本全量 **493/493**、GUI **50/50**，`git diff --check` 通过。
+
+## 1.32.0 — 2026-11-29（更表—部署表—全员号令＋可执行轻巡狩）
+
+- **真实计划阶段**：每卡生成版本化 `plan.json`，含所有权、步骤、验收指纹与重规划触发器；可选 `plan_command`／`replan_command` 让强模型只读规划与修计划。连续同类验证失败会发 `replan_requested`，⛔ 不改验收、不直接放行。
+- **全员号令板**：`.aurora/board.jsonl` 支持具名接收者、协调类型、证据引用与依赖键；`aurora board` 可读可发。号令板只有协调权，ready／commit／push 仍走原路径。
+- **等待与唤醒**：卡上 `depends_on` 显式声明 task／证据条件；未满足进入 `waiting`，不占航道不烧模型，满足后轻巡狩恢复 `pending`，持续调度自动续发。
+- **轻巡狩有执行能力**：默认只读；`patrol --execute` 与持续调度只清确死占位、复用脏保护回收终态干净 worktree、唤醒已满足依赖。⛔ 不杀进程、不碰脏树、不删 evidence、不改系统设置。
+- **独立协调页**：`/coordination` 看更表版本、号令板、依赖与唤醒；`/` 默认仍是现有航海日志，两页可来回切换。
+- **验收**：全量 `selftest.py` **483/483**，GUI **46/46**；8870 实跑 `/` 与 `/coordination` 均 200，默认页与双向链接、协调 API 均核实。
+
+## 1.31.0 — 2026-11-29（内置轻巡狩与全天候自适应并发）
+
+- **开源零依赖巡狩**：新增 `patrol.py`，统一采集负载、内存、磁盘、进程与航道占位；报死占位、陈旧占位与跨样本疑似无进度。只读，不杀进程、不卸载服务、不改系统设置；外部巡狩Lustratio 不再是前提。
+- **全天候调度**：不看钟点；升档需连续 2 次采样支持，资源变紧一次即降。macOS 用系统输入空闲读数识别活动并降档；其它平台／失败记 `unknown`，不谎称无人使用。
+- **真实资源预算**：按任务 `resources.memory_mb/disk_mb` 扣在航与占位需求；`cost_ceiling` 与 `total_timeout_seconds` 不再冒充资源需求或强制独航。改执行器、显式 exclusive、同坞与资源组仍串行。
+- **稀疏文件不再虚报磁盘**：`footprint_mb`／整仓检出按 POSIX `st_blocks` 真实块占用，不再只看 `st_size`；本机 Docker.raw 实测逻辑 471,482 MB、实占约 6,181 MB。无 `st_blocks` 的平台回退逻辑大小并明确标注。
+- **入口**：新增 `aurora.py patrol [--json]` 与 `aurora_parallel.py --watch [--interval N]`；后者每批后重采样续发，未全 ready 即停等复核。GUI 航道卡显示自适应档位、窗口、用户活动与巡狩异常。
+- **边界**：人工 commit／push、路径白名单、评审、权限与预算闸不变。
+- **回归**：全量 `selftest.py` **465/465**，GUI `selftest_view.py` **45/45**；覆盖高低负载、读数缺失、活动 unknown、迟滞逐档升／立即降、长任务不独航、真实冲突、外部巡狩缺席、稀疏文件与匿名跨样本游标。
+
+## 1.30.65 — 2026-11-29（61128SA 收航事故防呆：clean 拒收待签字卡＋rev-list 判据修正）
+
+- **事故**：61128SA 收航时手动 `clean --task` 先于 `commit` 签字执行，ready_to_commit 的卡被写成 `cancelled`（假记录）——autoclean 名单注释早已写明这个语义是有意为之，但手动 clean 路径没有同样的闸。
+- **防呆闸**：`clean --task` 对 `ready_to_commit` 且**分支上无独有提交**的卡拒收（exit=10），给两条出路（commit 签字正路／`--force` 交互确认丢弃）；分支已有独有提交的卡（活已落盘、只差 state 归位）仍走原路径回收并写 `committed`。
+- **判据修正（连带发现的既存 bug）**：`_branch_has_commits` 原用 `rev-list --count <branch>`，数的是分支尖端可达的**全部**提交（历史底座也计入）⇒ 判据恒真，B4b 的 base 永远 None，岔路里未合入的提交漏判脏。改为 `rev-list --count <fork_point>..<branch>` 数独有提交。
+- **回归**：临时 repo 实测三态——无 force 拒收（rc=10、state 不被污染、worktree 保留）、dry-run 放行、`_clean_dry_run_probe` 5/5；全量 `selftest.py` **454/454** 真跑零 FAIL。
+
+## 1.30.64 — 2026-11-29（GUI 首屏与航次切换提速）
+
+- **实测瓶颈**：30 张卡各起一次 `ps`，`/api/state` 单次 1.7–4.0 秒；前端每 1.8 秒全量轮询，点击切换也等这份响应。
+- **服务端**：整轮只读一次进程快照，所有卡共用；状态快照 2 秒 TTL＋单飞重算，过期时不并发击穿、不返回空对象。
+- **前端**：点击先用已有快照立即换卡，再后台刷新；请求记录发出时的航次，旧响应不得覆盖用户后来选中的卡。
+- **实测**：修复后 8870 的 `/api/state` 连续三次 **9.0／3.9／5.7ms**，首页 **2.5ms**；冷聚合从约 1.7s 降至约 0.19s。
+- **回归**：新增单次 ps、缓存复用、失败释放、切换即时渲染与旧响应隔离；`selftest_view.py` **44/44**，全量 `selftest.py` **453/453**。
+
+## 1.30.63 — 2026-11-29（61128QA：提交闸不误拦引擎日志）
+
+- **病灶**：`ignored_paths()` 看见 worktree 根部被忽略的 `loop.jsonl`，提交闸把它当白名单外产物；但越界扫描早已用 `_is_engine_artifact()` 排除同类过程件，两处判据不一致。
+- **修法**：提交闸复用同一引擎过程件判据；日志保留在盘上，不提交、不删除、不扩白名单。
+- **同族补漏**：`git status --ignored` 的目录形式 `__pycache__/`、`dist/` 也按产物识别，⛔ 只认目录里的文件而漏掉目录本身；验收指纹同样排除引擎过程件，避免提交前新增 `loop.jsonl` 被误判为业务内容漂移。
+- **回归**：真实 commit 夹具加入被忽略的 `loop.jsonl`，断言不卡且不进提交；白名单外真实文件的拦截不变。
+
+## 1.30.62 — 2026-11-29（全批优化：测对树、判据单源、报告分栏、pid 探活）
+
+- **build/test 测的是被验那棵树**：命令里写死的主仓绝对路径改指向 worktree，并递 `AURORA_WORKTREE`。
+  旧版 `test_command` 指向主仓 ⇒ worktree 改动从没被自己的 selftest 验过，主仓别的会话一动卡就红
+  （61128SA 连踩三次：SKILL 行数、quarantine 术语、船名权重）。改写带边界：系统路径、相对路径、
+  「主仓是另一路径前缀」一律不动。
+- **缓存／构建产物判据只剩一份**：`ignored_paths`／`worktree_fingerprint`／`scan_violations`
+  原各写一套目录表（4／15／9 项），同一份改动三处结论相反。合并为模块级 `_is_tool_cache`，
+  并补齐 `dist/`、`build/`、`.next/`、`target/`、`coverage/` 等构建输出；`src/cache.py` 不误伤。
+- **报告分栏**：`result.md` 只放 build/test/goal/attempts/fingerprint 等可独立核的事实；
+  Reviews／Acceptance／Escalation／Violations／Independence 与 gaps 栏另写 `verdict.md`。
+  评审桥不读 `verdict.md`，旧卡里的结论行仍由 `_strip_self_verdict` 剥掉（双保险）。
+  根因：评审拿自己上一轮的 verdict 当证据，六轮循环不产生新信息。
+- **探活优先用占位账 pid**：`reserve_lane` 本就写了 `os.getpid()`，现在先 `kill -0` 精确判，
+  ⛔ 不再为每张在航卡各扫一次 `ps -axo`；pid 已死或没记账时才回退全表，--repo 隔离判据保留。
+- **判据档**：新增 `artifact-single-source`、`test-target-worktree`、`report-fact-verdict-split`、
+  `probe-by-reserved-pid` 四条；`gap-column` 的 proof 随分栏改指 `verdict.md`，索引重生成 29 条。
+- **回归**：新增 12 条（产物单源／命令改指／报告分栏／pid 探活）；旧断言中读 `result.md` 找结论的
+  四处改读 `verdict.md`。全量 **451/451 PASS**。
+
+## 1.30.61 — 2026-11-29（61128QA：在航判据同时核卡号与仓库）
+
+- **病灶**：自检子进程与主卡使用同一 task id，但 `--repo` 指向临时隔离仓；旧版先匹配 `--task`，把它误算成主仓在航，独航卡反复 `lane_unavailable`。
+- **修法**：显式 `--repo` 先决定仓库身份，指向别仓的同卡进程直接排除；同仓同卡仍算在航，缺省 `--repo` 的旧调用保持兼容。
+- **回归**：新增隔离仓不占道／主仓仍占道／缺省 repo 兼容 3 条；修复后 61128QA 不再被 P2 自检子进程误挡。
+
+## 1.30.60 — 2026-11-28（首航权限提示与每次 run 的可点击 GUI 地址）
+
+- **首次运行先讲执行权限**：`setup.py` 首屏与 `.aurora/FIRST_RUN.md` 明说：可信仓库里最好开放 YOLO／自动批准，否则长航次可能多次等批准；由用户在宿主设置里自行选择，向导不改权限，也不绕过测试、评审、越界阻断与人工提交／推送闸。
+- **每次 run 输出可点击地址**：本机／局域网／固定 `.local` 名（若可得）各自独立成行，URL 后不接说明；同仓复用一页、不重复弹标签。局域网地址只代表监听与路由读数，不冒充同网设备已连通。
+- **探活裁剪补真回归**：本轮不执行水手时，旧缓存里的 sailor 失败也退出本轮 fallback／needs_reassign，⛔ 不探活却仍被历史红卡住。
+- **自检隔离修复**：卡级船员用例结束后恢复临时 `AURORA_CREW_HOME`，不再让后续宿主／指纹用例读真实配置；最小卡夹具先提交卡文件，避免自造指纹漂移。
+- **启动健康面**：新增 `/api/health`，启动／复用探活只核进程与仓库身份，不再为 30 张卡重复聚合 `/api/state`；启动窗 15 秒。实测冷启 **0.38s**，本机与局域网首页、健康端点均 HTTP 200。
+- **验证**：最终全量 `selftest.py` **426/426、RC=0**；`selftest_view.py` **41/41、RC=0**。更新复用不弹窗、固定端口占用、船员 title、总趟数展开等已过期断言，不改回现行交互。
+
+## 1.30.59 — 2026-11-28（61128SA 排障：按执行者探活、只读诊断、测试版本身份）
+
+- **水手改 WorkBuddy GLM-5.4**：用户称 `oc-wb-glm-5.4`，本机实际引用 `wb/glm-5.4`；`~/.config/aurora/crew.json` 首选与 fix 均改 opencode，保留原 fallback。opencode 不支持 `--cwd`，工作目录由 `run_command(cwd=worktree)` 传入；实测回「在的」、`finish=stop`，天明渡探活按 `landing_unverifiable` 放行记账。
+
+- **按本轮执行者探活**：`implementer=host` 且交接单已在，或 `can_skip_implement=True` 时，sailor 不执行也不深探／fallback；记 `skipped=True, ok=None, reason`，实际评审席仍走原闸。旧日志两轮各等至少 150 秒，新定向卡水手探活 0 次、评审照跑。
+- **doctor 真只读**：不再创建 `.aurora` 与探针文件；权限只报现有目录的 `os.access`。可选增强复用真实 `crew_harness.detect_harnesses()`，⛔ 不虚构 rich 渲染、不把 CLI 在册当模型可用。
+- **测试证据钉版本**：build/test 启动与完成各记 worktree 指纹，漂移则本轮判红；⛔ 旧树 rc=0 冒充新树通过。
+- **回归**：宿主交接／旧实现复用／测试漂移／doctor 零写入等定向用例通过；全量结果以本轮日志为准。
+
+## 1.30.58 补记 — 2026-11-28（切航次：执航对齐航次，结束差 <1s）
+
+- **用户最新口径**：航次切换按钮同时触发两牌时，航次逐字牌保持完整滚动、**不收束**；执航结束时刻与航次相差 **<1s**。此前「执航固定短翻 1–4 页、可先结束」的理解已撤回。
+- **改法**：`playFlapChars` 按真实起止字符与错峰计算航次时长并返回；`playFlapWhole` 据此随机选择可达页数，最后落目标船号。短航次少翻，长航次多翻，⛔ 不再写死 1–4 或 30–38 页。
+- **验证**：新增视图回归通过；长航次模型 `2870ms` 时执航 `2340–2670ms`，差 `200–530ms`；短航次浏览器实测结束差约 `239ms`。既有 4 条视图失败与上一轮相同，非本次引入。
+
+## 1.30.58 — 2026-11-28（水手回落链接受 landing_unverifiable）
+
+- **用户令**：水手探活失败时改派 `loomy-gml-flash` 再开船。实测 `loomy-gml-flash` 不是 perch 的合法
+  模型名；本地 AI 通道里对应的是 **`loomy186/GLM-5.3-Flash`**（经 opencode，x0.8 档）。
+- **实测**：`opencode run ... --model loomy186/GLM-5.3-Flash --standalone --auto --format json`
+  回「在的」、`finish=stop`，冷启约 100s。⛔ 必须带 `--standalone --auto`，否则 headless 停在权限门。
+- **配置**：`~/.config/aurora/crew.json` 的 `sailor.fallback` 加这一条。
+- **修的真缺口**：`resolve_fallback` 只认 `ok is True`，而 opencode 回执不带模型身份 ⇒
+  `probe_role` 返 `ok=None + unverifiable` ⇒ 回落链**永远判 no_channel**，配了也白配。
+  现在 `landing_unverifiable` 也算可用，并落 `_fallback_landing_unverifiable` 留痕，⛔ 不冒充「核过落档」。
+- **新增 2 条回归**：unverifiable 算可用／真失败仍判 no_channel。
+
+## 1.30.57 补二 — 2026-11-28（save_task 以盘上真源当底，清空改显式参数）
+
+- **问题**（实测浮龟卡）：`record = dict(task)` 拿**索引**里的旧声明当底，把盘上已推进的字段盖回去：
+  `worktree` 被写成 `None`（磁盘上 worktree 与分支都在 ⇒ resume 报 `worktree already exists`）、
+  `max_attempts` 被写回 2（人改到 4 仍判「已达上限 2/2」卡死）。
+- **改法**：先读盘上 per-task 当底，再用传入值覆盖，且**剔除 None 哨兵**；
+  「清空 worktree」从「传 None」改成显式 `clear_worktree=True`——不覆盖与清空是两件事。
+- **回归**：`clean` 收完 worktree 后指针必须清空（4 条既有用例背书）。
+
+## 1.30.57 补记 — 2026-11-28（要点每行两个点：优先级与盒子两处都错）
+
+用户报「每一条信息前面还是有两个点」。查下来是两个原因叠在一起，只改一个不够：
+
+1. **优先级**：全局 `li::before` 是 `(0,0,1,1)`，`.pts li::before` 也是 `(0,0,1,1)`，
+   而全局那条写在后面 ⇒ 它赢，橙色圆点照样画。改成 `.pts li.top::before,.pts li.sub::before`
+   （`(0,0,2,1)`）才压得住。
+2. **盒子没重置**：全局那条不只是 `content`，它还有 `width/height/.32em`、`background:var(--state)`、
+   `border-radius:50%`、`top:.62em`。只改 `content` 与 `display` 的话，橙色实心圆还在，
+   新加的「·」就叠在它上面。必须把整个盒子重置：`width:auto;height:auto;background:none;
+   border-radius:0;top:0`。
+
+- 实测（`getComputedStyle(li,'::before')`）：`background` 透明、`border-radius:0`、尺寸不再是 .32em 方块，
+  每行只剩一个「·」（子项「◦」）。
+- 回归改为断言「更高优先级选择器 + 盒子重置」两条，⛔ 不再只断言 `content:none`。
+
+## 1.30.57 — 2026-11-28（航次报告：状态去重、任务提炼要点、执航去色块）
+
+用户令三条，都在报告页：
+
+1. **状态只出现一次**：标题 badge 已有状态，胶囊里那枚「状态 xxx」删掉。
+2. **任务与验收提炼成要点**：卡上的 `description` 常是 700+ 字一整段，照搬没人读。
+   现在按句读与「：」切分、括号里的细节枚举不进要点，任务最多 6 点（每点 46 字），
+   验收每条一点（放宽到 72 字，截太短会读成断句）。提炼逻辑抽成 `report_points()`，
+   md 报告与 HTML 报告共用同一份，⛔ 不一个照搬一个提炼。
+3. **执航不用色块**：`.cap.hi` 的状态色样式删除，执航胶囊与航次号同一种普通样式，
+   颜色不抢状态 badge。
+
+- 只做切分与截短，⛔ 不生成新内容、⛔ 不改写措辞——要点里每个字都来自卡上原文。
+- `collect_state` 补出 `acceptance`，`report_data` 透传 `description`／`acceptance`。
+- 回归：`test_report_shows_state_once`、`test_report_shows_task_content`（含提炼而非照搬、
+  md 与 HTML 同源、执航无 `cap hi` 三条判据）。
+## 1.30.59 — 2026-11-28（aurora-refit-p2 续跑：优雅降级落地＋自检回归）
+
+依据本卡（`aurora-refit-p2`）续跑，A/B/C/D 四组机制在 HEAD 已落地，本轮补齐可发现性降级的执行点与回归样本：
+
+- **C 组优雅降级执行点**：`aurora.py` 新增只读 `_optional_enhancements`，复用 `crew_harness.detect_harnesses()` 探测已知 CLI；有则 `crew assign` 启用自动识别与候选推荐，无则退回手填命令，`doctor` 记「增强未启用：缺 X」。⛔ 不把 CLI 在册说成模型可用，也不虚构 rich 渲染。
+- **doctor 真只读**：原实现会 `mkdir .aurora` 并落探针，与卡及输出里的「只读」冲突；改为只查现有目录的 `os.access`，新库跑完目录仍为空。
+- **自检回归**：新增维护员手记确定性变体／字数闸三条、优雅降级 doctor 人读与 `--json` 三条、doctor 零写入一条；稀疏 worktree 缺同级太玉洞体检器时，`verify-skill` 用例改走显式 `SKILL_AUDIT` 指到真体检器，⛔ 不拿假路径冒充通过。
+- **自查**：`py_compile` 与 `goal_check` 绿（SKILL.md 500 行未破）；全量自检结果以本轮日志为准，⛔ 不预写 PASS。改动留 worktree 待人工签字，未提交。
+
+## 1.30.56 — 2026-11-28（航道占位短锁：并发不再被压成串行）
+
+- **问题**：61128SA（`aurora-refit-p2`）卡在 `parallel is actually concurrent`。实测两张卡
+  的 trace 是 `start→end→start`，根本没重叠——根因有两层：
+  1. `reserve_lane` 把 `RESERVATION_LOCK` 从占位一直攥到任务结束才放，第二个发船器
+     在锁上排队，注释说「只护短读写」而实现锁住整个任务期；
+  2. 并行器 `--jobs 2` 的总航道预算没传给子进程，子进程按本机高负载重探，`lanes_of`
+     只给 1 条，把父已放行的第二张卡又拒掉。
+- **改法**：`reserve_lane` 写完账立刻 `filelock.release`，返回记录而非锁句柄；`release_lane`
+  自己短锁重入、只删自己那条。并行器用 `AURORA_LANE_BUDGET` 把父排批的总航道传给子进程，
+  `aurora_capacity._lane_budget()` 优先用它，⛔ 不让子进程按同一台机器重算把并发压成串行。
+- **实测**：两个 start 相差 0.08s、两个 end 几乎同时，`overlap=True`；总耗时 6.5s→3.4s；
+  并发占位两条同时在账、释放后归零（无覆盖、无残留）。
+- **回归**：新增 3 条（短锁源码判据／真并发占位／并发释放），隔离全量见下。
+
+## 1.30.55 — 2026-11-28（船号权重接回洗牌袋，不再被均匀洗牌抹平）
+
+- **问题**：1.30.54 的建卡洗牌对真实池做均匀 Fisher–Yates，把 1.30.3 定的概率
+  （身份 33.33%／东十四 9.33%／其余各 1.59%）全部拉平。
+- **改法**：`vessel_weights()` 把概率换成精确整数票额（900／252／43，共 2700），
+  `_shuffle_bag()` 改为加权洗牌：每次抽取前先检查「抽完后剩余序列仍可无相邻重名」，
+  因此不会走到末尾只剩同一种船而死循环，整轮票额精确兑现。
+- **持久化**：`.aurora/vessel-shuffle.json` 升到 v2，存权重签名；权重或船池一变旧袋作废，
+  ⛔ 不拿旧概率继续分新卡。
+- **动画层同源**：GUI 翻页牌拿同一份 `vessel_weights`，`shuffledVesselBag` 用同一可行性检查。
+- **性能**：`_vessel_identity()` 按环境变量缓存，GUI 1.8s 轮询不再反复起 git 子进程。
+- **未改动的概率**：风物／异象／朔门／江心双塔／时代带仍是**确定性哈希掷骰**（同一张卡同一状态
+  永远同一句），⛔ 不改成不可复现随机——那是显示层稳定性的前提。
+- 实测：2700 票整轮精确、相邻与跨轮零重复、东十四 252 票；全套自检见下。
+
+## 1.30.54 图标再补 — 2026-11-28（对齐 Orca 有效尺寸与光影）
+
+- 实测本机 Orca `icon.icns`：512 画布内有效图形 430×430（约 84%）；旧 favicon 满幅 512，视觉上大一圈。
+- favicon2 的 PNG 图标改为约 84% 有效区域、四周透明留白；加顶部柔光、底部轻阴影、接触阴影与内描边。
+- 512／192／180／32px 全部重生成，GUI 六个图标路由 HTTP 200。
+
+## 1.30.54 图标补记 — 2026-11-28（新 favicon 内化与 macOS 圆角）
+
+- 使用用户指定的新原图，内化备份为 `assets/favicon-original-1457.jpg`；旧原图保留为
+  `assets/favicon-original-previous-1457.jpg`，⛔ 不覆盖历史。
+- 512／192／180／32px PNG 全部重新生成，圆角半径为边长 22.37%，RGBA 四角透明；
+  主 `favicon.jpg` 保留 512px 方形 JPEG 正本，供现有 `/favicon.ico` 兼容路由使用。
+- 六个图标路由实测 HTTP 200；PNG 像素级验证四角 alpha=0、中心 alpha=255。
+
+## 1.30.54 — 2026-11-28（坏卡隔离／fallback 补盲／GUI 真源）
+
+- **坏卡隔离**：`load_tasks` 逐张校验并标 `_card_error`；run 只拒坏卡本人，其它卡照常。
+  `init` 仍显式拒坏卡，⛔ 把错误藏进库。61127LA 被另一张卡的 reviewer_models 字符串数组拖死，实证修复。
+- **fallback 补盲**：卡内命令与当前水手同 harness 时也可走 crew fallback；旧版同 harness 反而跳过。
+- **看门狗日志分型**：perch 缓冲 JSON 默认 30m、其它 10m；总预算耗尽与阶段超时分开记，⛔ 再报误导性的 `timeout 0s`。
+- **GUI 真源**：per-task task.json 优先于索引，坏卡显示具体定义错误。
+- **init 语义**：单卡更新保留未参与卡；多卡卡集仍按卡集替换。
+- **自检隔离**：并发锁测试等真正 flock；隔离船员配置全量 396/396 PASS。
+
+## 1.30.53 补记 — 2026-11-28（整库一张坏卡拖死所有 run）
+
+61127LA 续跑 3 秒退出，报 `reviewer_models entries must be dicts`；GUI 仍显示 07:26 旧搁浅。
+根因不是本卡，而是已交付的 `github-l4st-account-refit-p1` 把 reviewer_models 写成
+`["host/宿主", "perch/auto"]` 字符串数组，`load_tasks` 校验整库时所有 run 一起被挡。
+已把索引与 per-task 真源改成 `{provider, model}` 对象，整库 20 张加载通过；61127LA 已进入 implementing。
+
+## 1.30.53 — 2026-11-28（水手自动探活、降级后后台复探与原席回切）
+
+61127LA 两轮各 10 分钟零输出被看门狗终止、changes=0。旧探活只证明「能回一句」，
+没有区分「通道不干活」与「进程有流式输出但执行失败」。
+
+- 外部命令账本新增 `output_lines`：有输出但非零退出＝执行失败；真零输出才进通道降级链。
+- 降级执行期间起后台线程复探原水手，⛔ 不阻塞当前降级席、不打断进行中的命令。
+- 原水手复探成功后，下一轮自动回切原命令；未恢复则继续降级席。切换点只在两轮之间，
+  事件 `sailor_recovery_ready`／`sailor_recovered` 落日志，⛔ 静默换席。
+- 新增两条结构回归；`run_command` 实测有输出 lines=1、零输出超时 lines=0。
+- `perch run --json` 是结束时一次性回执，缓冲静默窗口默认 1800s（普通流式命令仍 600s），
+  ⛔ 再把「没吐 JSON」误当「没在干活」；可用 AURORA_PERCH_SILENCE_KILL 调整。
+
+## 1.30.52 图标补记 — 2026-11-28（favicon 正本到位并分规格优化）
+
+- 用户原图 1457×1457／2.6MB，备份为 `assets/favicon-original-1457.jpg`；主 favicon
+  缩为 512×512／约 133KB，另产 32px PNG、180px Apple、192/512px PWA PNG。
+- HTML 与 manifest 按用途引用真实尺寸；`/favicon.ico` 复用 JPEG 正本并按实际类型返回。
+- 8870 实测六个图标路由全 200，尺寸与 Content-Type 正确，manifest 200。
+
+## 1.30.52 再补 — 2026-11-28（固定 GUI 地址；网页应用元信息与 favicon 接口）
+
+- 默认地址固定 `http://127.0.0.1:8870/`：同仓复用原实例；8870 被别仓／别程序占时
+  明确报冲突并给关闭命令，⛔ 不再自动漂到 8871。显式 `--port` 仍保留，但地址变化由调用方负责。
+- HTML 加 `application-name`／`theme-color`／Apple 网页应用元信息与 manifest；
+  `start_url=/`、`display=standalone`，便于以后直接打包该地址。
+- favicon 正本约定 `assets/favicon.jpg`，同时服务 `/favicon.jpg`、`/favicon.ico`、
+  `/apple-touch-icon.png`。本次附件视觉助手读取失败且盘上无正本，故当前明确 404，
+  ⛔ 不拿 floor.jpg 冒充；用户重发后落到该路径即生效。
+- 8870 已重启验证：HTML 元信息／manifest 200／航次 20 张；favicon 缺图 404 为已知缺口。
+
+## 1.30.52 补记 — 2026-11-28（aurora-refit-p1：四批优化整合落地；依本卡 acceptance）
+
+同日并发写入已把版本推到 1.30.52（单卡 init 保留索引、GUI 按索引∪盘上）；本条补记 aurora-refit-p1 四组，⛔ 不另起版本号、不自动提交。
+
+- **A 组（显示层／文档）**：诊断格式统一成「级别＋文件＋原样复现＋fix」并补故意坏样本（新判据 `diagnostic-format`，索引 25 条）；语气层补「只借口气与观察习惯、不搬船史术语、不加舞台提示」与正向的「看不见什么」；GUI 加只读的异象／风物出现记录（日期＋槽位＋触发状态）与 stuck 上次回溯；`resume` 最小权限与 handout 纪律、来源诚实对照句落卷；`forks close` 点名被放弃的那臂；探活失败给 `PROBE_FIX` 修法；新增只读 `aurora doctor`（四检各带 fix）；`--quiet` 首屏 1 行状态＋≤3 选项、细节进 FIRST_RUN.md；`crew show` 打印生效配置并 `redact_command` 抹凭据；harness 接入契约收敛到 `references/harness-contract.md`；`install-cli.sh` 与安装说明写明⛔ 不能 curl|sh。
+- **B 组（worktree 回收）**：终态自动回收复用 `clean_task`（`committed` 保留分支，`stuck`／`ready_to_commit` ⛔ 不收），开关 `AURORA_NO_AUTOCLEAN`／crew.json 且 `status` 可见；体量闸只提示不删；`clean --all-clean` 先干跑、真收仍须交互终端；稀疏检出只认 allowed_paths（实测 280 MB → 6.4 MB），`worktree_full` 退回全量并记进 task.json；稀疏下脏判定用真 merge-base；孤儿登记只读第一步＋确认后 `--prune`。脏保护与「clean 只回收 worktree，⛔ 不删 evidence」一条未改。
+- **C 组（维护员与降级）**：元性格下沉 `references/keeper-persona.md`（⛔ 不注入上下文、不进裁决）；`_keeper_note_raw` 每类 event 2–3 个确定性句式变体（task_id＋event＋index 哈希，⛔ 不用真随机），正文硬上限 40 字、超了回落短句；可发现性走核心零依赖＋增强 try-detect＋降级透明三层，缺依赖只在 doctor 记一行。
+- **D 组（收卡口与库根）**：`init --file` 并入收卡守卫——已航卡保留 state／evidence／origin／worktree／branch，`--force` 仅限 pending，新卡仍铺 pending；`status` 列表对 pending 卡派生「未航／已航 N 轮·末停 X」（只读，⛔ 不回写 task.json、不进裁决）；没给 `--repo` 时从 cwd 向上找已有库、找到沿用并说明，新建库打印「新建库于 <路径>」，显式 `--repo` 语义不变。
+- **体量与自查**：SKILL.md 500 行未破（新增一律下沉 references/）；`python3 -m py_compile` 全过；`gen_index.py --check` 判据索引同步；`selftest.py` **388/388 PASS**（含 D 组 init／status／库根三处回归样本）。
+
+## 1.30.51 — 2026-11-28（默认船长＝宿主；旧卡失败后可由当前水手接管）
+
+61127LA 实证：全局水手已换，卡内写死的旧豆包命令仍连续两次 `no_doubao_tab`／exit 2、
+changes=0；旧代码的 build/test/goal 全绿不能当交付。两处修复：
+
+- **默认船长＝当前宿主**：未配置时由 `crew.merge_card_crew` 补 `host_seat.py`，
+  显式选角优先；未签字仍 abstain，⛔ 默认宿主不等于自动通过。setup 问话同口径。
+- **旧卡实现器接管**：卡内命令与当前水手不同源时，不预探、不改卡；只有真 step 失败后
+  才探当前水手，可用则接管一次并落日志／回执，⛔ 静默换席。fallback 链照旧。
+- 船员真源是 `~/.config/aurora/crew.json`（仓内 `.aurora/crew.json` 只是旧备份）；
+  本次已把真源恢复为水手 perch/auto、大副 mcode MiniMax-M3.1-Flash、船长宿主。
+- selftest 新增 3 条回归，**388/388 PASS**。
+
+## 1.30.50 — 2026-11-28（GUI 地址稳定与「第二次启动不新开」；顺手修 /api/log 的 NameError）
+
+借 DeskFleet 判据做的三修：GUI 地址稳定、第二次启动不新开一页、以及 `--stop` 收口。
+顺手修一个 HEAD 里就有的真 bug：`_keeper_body` 的 result 分支写 `state = msg.split()[-1]`，
+而 `msg` 从未定义 ⇒ NameError，整只 GUI 的 `/api/log` 500。正确字段是 `state`。
+
+同版把 `no_channel` 阻断收窄：卡级豁免（`approval_policy=none`）或卡自带 `review_commands`
+时不再被「通道全断」误杀——`no_channel` 只该拦真正真空的情形，不该废掉既有开关。
+
+## 1.30.49 — 2026-11-28（船员 fallback 链；停因分两态；事件词表统一）
+
+三条都在当天真卡上撞出来。
+
+**一、`crew.py` 新增 `resolve_fallback`**：`crew.json` 里每个角色只有一个 command，
+一个通道坏就整张卡死（当天实测 61127LA／61127MA 两张都这么死的，而活其实早干完了）。
+`seat_pin` 是「别换席」，方向相反；本条补的是「换不了就换下一个」。
+
+**二、停因分两态**：`step_fail_but_delivered`（交接单已在、活已交付，只差走闸门，
+⛔ 别重跑实现器）与 `no_channel`（首选与全部 fallback 都探活失败，修通道而不是改代码）
+分开报——两者修法完全不同。
+
+**三、事件词表统一**：`EVENT_KIND_BY_STAGE` 的键写的是 `impl`，主循环传的是
+`implement`／`fix`，映射 miss 返回 None 静默跳过 ⇒ 实现与修复两阶段的事件从没落进
+`events.jsonl`；`panel`／`feedback` 又都塌成 `review`，账本上看不出区别。现在一对一桥接。
+
+## 1.30.48 — 2026-11-28（谁开的 GUI 谁关：`aurora_view.py --stop`）
+
+现场：`reap_stale_views` 只清「仓已不在」或「仓在临时目录」的，agent 打开的真实仓页面
+一律不碰，一天下来 8870–8889 全被占满，下一个 `run` 找不到口。
+
+规矩：agent 自己开的查看器，检阅完自己关（`--stop --repo`／`--stop --port N`／`--stop --all`）。
+⛔ 不自动关（会打死用户正在看的页面），但必须留一条能关的路。
+
+## 1.30.47 — 2026-11-28（`clean --task --dry-run` 是假干跑：它真删了 worktree）
+
+CLI 分发 `clean` 时只把 `--force` 传下去，`--dry-run` 被静默丢掉，于是
+`aurora clean --task X --dry-run` 走的是真收那条路。当天实测删掉一张 committed 卡
+（分支已全合入 HEAD、worktree 干净，没丢东西，但「干跑会说谎」本身是事故级：
+人拿干跑当安全检查，结果它替人做了决定）。
+
+- `--dry-run` 一路传到 `clean_task(dry_run=...)`。
+- 自检补五条：干跑返回 0、⛔ 不删目录、⛔ 不清指针；去掉 `--dry-run` 才真收、收完指针清空。
+- 存量核对：`.aurora/worktrees` 下 6.4 MB 那张卡已按真收处理，分支
+  `aurora/github-zojuta-lite-refit-p1` 保留（已全合入 HEAD）。
+
+## 1.30.46 — 2026-11-28（收完目录，task.json 里的 worktree 指针要一起清掉）
+
+`save_task(..., worktree=None)` 是「不覆盖」不是「清空」——它只在非 None 时写。于是 `clean_task`
+收完目录，`task.json` 里仍留着指向已删路径的 `worktree`。库里积了 **12 张**这样的卡
+（状态 `committed`，指针却指向不存在的目录），B 组回收完对账时才发现。
+
+- `clean_task` 落盘前置 `record["worktree"] = None`，让指针跟着状态一起变。
+- 自检补一条：`clean --task` 之后 `task.json.worktree` 必须是 `null`。
+- 存量 12 张卡按同一口径手工清零（只改指针，⛔ 不动状态、不动 evidence）。
+- 下游不受影响：`run_task` 里本来就是 `if not worktree: create_worktree(...)`，
+  清掉指针之后 `run --resume` 会自动重建（且走稀疏检出）。
+
+## 1.30.45 — 2026-11-28（改动为空 ≠ 没干活：回执分 external_changes／empty_changes）
+
+航次 61127LD 的 `github-zojuta-lite-refit-p1` 撞出来的：它的 `allowed_paths` 全在 `--repo`
+之外，worktree 里永远看不到改动，于是回执写 `changes: 0`，可卡已经是 `ready_to_commit`。
+人看回执会以为活没干，实际活干在另一个仓里（7 文件 +111/−30）。
+
+- worktree 无改动时先回落到 `allowed_paths` 反推出的目标仓：有活就记 `external_changes`，
+  回执点名「改在 `<仓>`，N 个文件」。
+- 两处都没改动才记 `empty_changes` 警告，提示「补 `commit_targets`，或确认这张卡还要不要」。
+- ⛔ 不改裁决（`ready` 的合取一条没动），只让回执不再把「改在别的仓」说成「没改」。
+- 自检补两条：空改动必须出 `empty_changes` 警告；外部仓有活必须出现 `external_changes`。
+
+## 1.30.44 — 2026-11-28（拦下的改动不删，存进 quarantine；commit 路径七修）
+
+两条都在真卡上撞出来的，改动都在「裁决之后的处置」，⛔ 不动任何一条裁决口径。
+
+**一、违规改动存档（`scripts/quarantine.py`，199 行）**
+水手改了 `protected_paths` 里的 `.github/workflows/check.yml`，宿主核后回退了。但那个改动本身
+写得不错（把硬编码的 `114` 改成从 README 现读＋基线下限）。判据落成一句：**违规 ≠ 无价值**。
+裁决照旧（不签、不提交、不进 worktree），但把被拦的内容存进 `evidence/quarantine/`，附一份
+「做了什么、质量如何、有什么风险」，回执里仍记 `violations`。⛔ 不自动删除，也⛔ 不自动采纳。
+自检补五条：存档真落地、源文件不被删、记录带质量一句话与恢复命令、有改动时留 diff、manifest 追加一行。
+
+**二、commit 路径七修**
+`allowed_paths` 全在 `--repo` 之外时，`changed_paths(worktree)` 恒为空，提交路径整条走不通；
+另有三类噪声会被当成实现器的改动：引擎过程件（`loop.jsonl`／`loop.log`／`evidence/` 回执）、
+macOS 与编辑器缓存、`changed_paths` 返回的相对路径与 `allowed_paths` 里写的绝对路径对不上。
+修法：worktree 无改动时回落到目标仓的 git 根；过程件与缓存不进改动清单；路径比对两种写法
+都试一次（只做字符串替换，不调 `realpath`）。⛔ 不是放宽白名单：逐路径的
+`allowed_paths`／`protected_paths` 检查照旧。
+
+## 1.30.43 — 2026-11-27（B4 稀疏检出一趟真活都没省到：绝对路径的卡全退回全量）
+
+11-27 白天写进 `create_worktree` 的稀疏检出，生产上是空转。原因两条，都很安静：`_sparse_scope`
+只取 `allowed_paths` 的**顶层目录**，而本库的卡几乎全写绝对路径
+（`/Users/nath/dia-skills/skills/天明渡Aurora/scripts/aurora.py`），原版遇到 `"/"` 开头直接
+`continue`，于是 scope 恒为空、每条都退回全量。实测当刻 7 个 worktree 全是 `not sparse`，
+每个 274–280 MB，`.aurora` 1.9 GB；而仓里顶层目录只有 `skills` 一个（258 MB），
+就算折成相对也只省 22 MB。光把绝对路径折成相对并不解决问题，得同时改「收到哪一层」。
+
+修法两件一起改：
+
+- **绝对路径按仓库根折成相对**，折不成的（仓外路径）才算猜不到，照旧退回全量。
+- **收文件所在目录，不收仓根顶层目录**。cone 模式本来就会带上各级父目录的文件，
+  所以 `skills/天明渡Aurora/scripts` 既保住了 SKILL.md／README，又把别的 skill 与 `_archive` 排除在外。
+- 卡上声明的 `skills[].path` 一并进 scope（保守放大一档：implement 常要读同 skill 的 references／assets）。
+
+实测同一张卡（`allowed_paths` 指向 `天明渡Aurora/scripts` 与 `references`）在真库里开 worktree：
+**280 MB → 6.4 MB**，`git status` 仍干净，新写的文件脏保护仍看得见。`selftest.py` 补 7 条机械断言
+（折绝对路径／只检目标子树／检完 status 干净／脏保护仍生效／仓外与空卡退回全量），自检 345/345。
+
+⚠️ 存量 4 个干净 worktree 仍是全量（约 1.1 GB），`clean --all-clean` 的真收必须来自交互终端，
+本轮没绕那道闸。另发现 `lescio-metrics-p0` 的 274 MB 目录在盘上、`task.json.worktree` 却是 `None`，
+`clean` 看不见它；这条属于回收口径的缺口，本轮只报不改，等教师定处置。
+
+**11-28 早补记（教师批准后回收）**：`.aurora` 1.9 GB → 290 MB。逐张走的，没绕 `--all-clean` 的
+TTY 闸：committed 的卡用 `clean --task`；`stuck`／`ready_to_commit` 的卡只搬 worktree、状态照实写
+（`clean --task` 会把非 committed 的卡写成 `cancelled`，那是假记录）；`lescio-metrics-p0` 的 738 行
+未提交改动先提交到它自己的分支再收目录，分支留着。两处回收口径的缺口仍待议：
+① `clean_task` 调 `save_task(..., worktree=None)` 时**不覆盖旧值**，收完指针悬空（本次手工清了 3 张）；
+② `worktree_dirty_files` 把 `loop.jsonl`／`loop.log` 当未提交改动（`git status` 因 .gitignore 看不见），
+会让干净的卡被判脏而收不掉。
+
+## 1.30.42 — 2026-11-27（mcode 席长提示只能直发 relay；手稿证据不许过白名单）
+
+真发一张卡（`github-l4st-account-refit-p1`）时撞出的两处硬伤，都是「机制看起来很对、现场必死」那类：
+
+- **mcode 席的长提示通路只有一条是通的**：`mcode exec` 短提示（<30 字）15s 内回话，
+  但 8k／26k 字符提示必在 60s 后撞 `BYOK provider … upstream error: 502 中转连不上 agent.minimax.io`
+  或 `The run failed: BYOK provider …`，重试三次也回不来；**同一段 36k 字符提示直发
+  `:8994` 桥的 `/messages`（Anthropic 形状）只用 4.6s**，响应里还带 `model: MiniMax-M3`。
+  结论落进代码：`ask_mcode()` 默认直发 relay（两次重试 + 明码等待行），relay 连不上且提示 ≤4000
+  字符才退回 CLI；`--probe` 因此能拿到真模型身份（CLI 时代的 `landing_unverifiable` 保留在兜底分支）。
+  ⛔ 长提示退回 CLI 等于明知会 502 还硬等。
+- **「证据瘦身白名单」不许套到手写证据上**：`--evidence auto` 里那套 keep_words 过滤是给
+  `ledger.jsonl`／日志去噪的。宿主席写的 `host-notes.md` 是散句（「NOTICE 次行：Copyright (c) 2026 …」），
+  一个白名单词都不含 ⇒ 整段被滤掉，评审连吃两轮「证据未提供 LICENSE/NOTICE 正文及提交身份」。
+  改成：`evidence/*.md` 里除固定产物（`result.md` 等）外一律**原文追加**、先于过滤后的账本进提示。
+- **12k 预算回退**：为 mcode 缩提示曾经缩到 12000 字符，结果被评审席正当反问「证据被截断」
+  ⇒ 缩预算治不了通路问题，只会把票打回 abstain。relay 既然 36k 都 4.6s，就回到 26000。
+
+自检 338/338 全绿（本轮不改判目语义，只补桥的派发路径）。
+
+## 1.30.41 — 2026-11-27（船长＝宿主、大副＝mcode M3、水手＝Loomy GUI：三席都能落档）
+
+船长令换三席，三席各自撞出一条机制缺口，逐条落成代码与判据：
+
+- **宿主席**（新件 `scripts/host_seat.py`）：「船长＝宿主」不是一句口号，落地只有一种诚实的写法——
+  命令**只递票、不判票**。读 `.aurora/tasks/<id>/evidence/host-verdict.json`（宿主签的 pass/fail），
+  没有签字就投 `abstain` 并打印签字命令；`reviewer_id` 对不上也投 `abstain`（那是「同源自评」的变体）。
+  探活走 `--probe` 打 `__AUR_LANDING__`，`_harness_of` 判成 `bridge` ⇒ 与评审桥同一套落档路径。
+  ⛔ 不替人判：机器判 pass 就等于把唯一通过权交回给模型。
+- **mcode 复用解禁**（`crew.py`／`review_bridge.py`）：以前 `mcode` 是硬判「401 派不动」。实测：
+  mcode 自己没登录，直连 `minimax/*` 恒 401；把它配成 custom provider
+  （`custom_provider:provider-255348` → 本机 OAuth 桥 `http://127.0.0.1:8994/mavis/api/v1/llm/v1`，
+  吃 MiniMax Code App 的额度）并用 **node@26** 跑，`mcode exec --model …/MiniMax-M3` 真能派活
+  （node22/24 的 better-sqlite3 ABI 对不上）。评审桥新增 `--provider mcode`：走 argv 传提示，
+  ⛔ 不经 shell（`$` 与引号会被切坏）；探活时**model 留空**——mcode 回执不带模型身份，
+  拿命令里的 `--model` 顶账就是 §2.384 的假阳性。
+- **「核不到」单列一态**（`crew.probe`）：`landing_unverifiable` 以前仍被算进 `hard_fail`，
+  于是界面打 ✗、探活退 1，与 references/crew.md 的三态表（放行并记账）自相矛盾。
+  现在 `ok=None` + `unverifiable`，summary 单列「… 核不到落档 N 席（发船不拦，已记账）」。
+- **水手席**（新件 `scripts/loomy_seat.py`）：Loomy 只有 GUI 入口，真活只能宿主用 computer use
+  驱动、宿主落盘。该命令显式声明 `AUR_GUI=1`（探活记「待核」），被当实现器调用时**立刻退 3**
+  并说明「要发船请把卡写成 `implementer: host`」——⛔ 不静默退 0 让回执写「改动 0 个文件」再一路绿灯。
+- 自检 329 → **338 全绿**：宿主席三态（未签/已签/归属不符）、GUI 水手探活留空、退 3 语义、
+  mcode 判目、桥的 provider 选择表。
+
+## 1.30.40 — 2026-11-27（两张卡都能被监督了吗：命令先编译、路径出仓要说清）
+
+起因是一张卡（改另一个仓的判据仓）连着撞了两处，都不是「实现难不难」，而是「这张卡能不能被监督」：
+
+- **卡内命令先编译**（`card_command_syntax_error`，拒，exit 4）：卡自带的 `test_command` 是个
+  `python3 -c` 列表推导，括号从生下来就配不上。跑到测试阶段必红，而失败正文全是命令原文——
+  **红的是语法，读起来却像实现坏了**；一张只会因为语法红一次的卡，值不上一整轮模型钱。
+  预检现在把卡内每条命令里能机械取出的 `python -c` 代码 `compile()` 一遍（只编译、不执行，
+  取不出代码形态的一律跳过：heredoc 与 `sh -c` 拼出来的东西这条闸管不了，写在脸上）。
+- **路径出仓要说清**（`allowed_paths_outside_repo`，警告，不拦）：那张卡改的是 `--repo` 之外的
+  另一个目录，于是 worktree 永远是空的——回执写「改动 0 个文件（无）」，指纹是空集的 sha256。
+  也就是说「只改了允许路径」与「被测指纹」两类证据对它**全瞎**，而 `build`/`test`/`goal_check`
+  读绝对路径照样真验。⛔ 不拦（跨仓的卡确实存在），⛔ 也不假装监督得到：发船前把不覆盖哪几类证据
+  说清，卡上自己写「本卡由 build/test/评审裁决」。
+- 两个助手函数裸露可测：`card_command_syntax_issues(task)`／`paths_outside_repo(repo, paths)`；
+  `preflight_refusals(task, repo=None)` 多一个可选 `repo`（不传就不查出仓，旧调用点不受影响）。
+- 新文档段落 [card-fields.md](references/card-fields.md) §发船前预检：把「拒 7 条／警告 10 条」
+  连码带一句话列全，省得每次翻代码。
+- 自检 325 → 329 全绿（编不过要拒／编得过不误判／出仓要警告且不拦／仓内相对路径不算出仓）。
+
+## 1.30.39 — 2026-11-28（派单三轴：额度／席位／账，默认全开、卡上无需声明）
+
+起因：magpie 的路由轴里有一件天明渡缺的东西——**额度寿命**。`routing=pace`（剩余 ÷ 到重置小时数）、
+`stays=session`（整会话绑一席）、`gateway-key limit --cost`（钱以网关计数为准）三条，正好对应
+1.30.16 排批只看本机、每轮可能换席、软账靠自报这三个空档。本轮把三条各落一层，⛔ 不引 magpie 做依赖。
+
+- **额度轴**（新件 `scripts/quota.py`＋`aurora_capacity.plan(quota=…)`）：pace＝剩余÷到重置小时数，
+  同层里分高的先发；缺一半数据的条目直接丢（⛔ 不拿 0 小时算成无限大）。
+  数据三级：`AURORA_QUOTA_JSON` → `magpie accounts --json` → 缺席。缺席时计划栏印一句
+  「额度轴缺席……序同 1.30.16」，⛔ 不静默、⛔ 不编一个默认分。
+- **席位粘性**（`seat_pin`，默认 true）：第 2 轮起的修复沿用实现席，⛔ 不因 `fix_command` 写了别家就悄悄换人；
+  真换席落 `seat_pinned` 事件（pinned／dropped）。账本每条阶段记录添 `seat` 字段（读不到是 null）。
+- **账轴**（`cost_mode=gateway` + `gateway_key`）：每轮先读网关 `cost` 与软账**取大**；
+  读不到记 `cost_source=ledger_fallback` 并写原因，本轮仍按软账判（⛔ 不填 0：没读到≠没花钱）。
+- **新文档 `references/dispatch-axis.md`**：三轴各自的默认值、判据、降级路径；SKILL.md 仍 500 行，只改指针。
+- 自检新增四条：pace 算法与半数据丢弃、有分先发／无分序不动、`seat_of` 读得出且读不到给 None、
+  `gateway_cost(None)` 必须带原因。
+
+## 1.30.38 — 2026-11-28（豆包席打穿：`$` 硬雷、云→本地一句话、网页 harness 兜底范式）
+
+- **定位并修掉「实现器秒挂」的真因**：`cli-anything-doubao` 报
+  `'utf-8' codec can't encode characters in position 996-997: surrogates not allowed`，
+  不是模型没回话——`fill_js()` 前缀 980 字，996 正好落在提示词第 16 字；
+  提示词里 `（$PWD`、`$AURORA_TASK_ID` 这类变量经 `/bin/sh -c` 展开时把紧邻的多字节字符切坏，
+  CLI 收到孤立代理码位、写 JS 时当场炸。取证链：argv 列表调=正常、`sh -c` 调=秒挂、
+  `CLI_DEBUG` 堆栈指到 `doubao_backend._run` 的 `fh.write(js)`、探针量出 4 个代理位。
+  ⇒ 六张卡的 `implement_command` 一律改字面值（绝对 worktree 路径 + 卡号写死）。
+- **新增预检 `implement_command_shell_var`**：命令里出现 `$` 就报，附修复法。
+- **`doubao_no_local_computer` 改口径**：按作者口径补上「先开『云电脑』、再明写『切到本地电脑，然后…』
+  触发云→本地自动切换」这条唯一门道；同时钉死实测结论——**切换生效后工作档 agent 一轮只回一句规划
+  （「已落到本地电脑。现在读取任务定义并进入 worktree。」）、不落盘**，三张卡复验 worktree 零 diff。
+- **界面告警条新增一条**：豆包席「进『本地电脑』要靠一句话，且不落盘」。
+- **新文档 `references/web-harness-fallback.md`**：把这次探索收成同类网页/客户端 harness 的通用范式
+  （三条判据、兜底四件套、能出让/不能让的活、换新 harness 的验证顺序）；`doubao-mode.md` 补
+  §六·补（云→本地门道）与 §六·补二（`$` 硬雷）。SKILL.md 保持 500 行硬限，只改指针。
+- **CLI 侧顺手加固**：`emit()` 出口剔掉落单代理字符，避免一整条答录因一个坏码位全丢
+  （⛔ 不改页面取文逻辑，只堵打印/序列化这一跳）。
+- 自检新增三条用例（`doubao_no_local_computer`、`implement_command_shell_var`、本地电脑告警条）。
+
+## 1.30.37 — 2026-11-27（航卡 skills-disk-reclaim-p1 落账：五库可再生缓存治理）
+
+- **本条是航次落账，非天明渡代码改动**：依据航卡 `skills-disk-reclaim-p1`，来雪亭／罗蛇／fbs_bookwriter／animal-print／motion-web 五库各落一份零依赖只读缓存盘点器（来雪亭 `scripts/cache-report.py`，罗蛇 `tools/cache_report.py`，余三库 scripts/ 下），种类/路径/体积/可再生证据/回收风险从盘上现算；fbs_bookwriter、animal-print 补 skill 级 `.gitignore`（来雪亭/罗蛇/motion-web 已有，根级兜底核对过）。
+- **三席调研留证**：来雪亭 `internal-reviews/20261127-disk-reclaim-三席调研与落地.md`，水手／船长／大副各自独立核证 GitHub 参照（每目标 ≥1 同类＋1 非同类同构），出处 URL 只留内部件。
+- **红线守住**：⛔ 资产与真值（assets/examples/references/judgments/results）一件未动；⛔ 盘点器无删除代码，回收口只作建议、人确认后执行；⛔ 不自动提交，改动留工作区待签字。根级 `.aurora` worktree 回收仍归 `aurora-refit-p1` 卡，本条不重复承接。
+
+## 1.30.36 — 2026-11-27（停船就说停船；底图压暗整条退场）
+
+- **停船文案**：停船等接手时那行原先写「静默 0s（船在走，日志未落盘）」——船其实停了，读数件说了与状态相反的话。改「船已停，等接手；日志不再落盘」；在航且静默 >45s 仍写「静默 Ns（船在走…）」。`#idleN` 空壳 span 退场，整句由 `#idleTxt` 承载。
+- **底图压暗**：1.30.13 为防内化后的真图压正文加的 `#still,#live{filter:…}`，1.30.34 已从 .60/.65 提到 .84/.80；用户看后说「全去了压暗似乎也可以」——整条规则删除，不挂 `filter:none` 的死壳。正文全在卡片玻璃底里（桌面 rgba(7,11,17,.52–.60)，窄屏 .92–.95），1363 实测可读。
+
+## 1.30.35 — 2026-11-27（「静默」行单真源；修窄屏容器闪跳）
+
+用户手机截图（375）两张只差一行「… 静默 0s（船在走，日志未落盘）」，下面的卡整排错位。根因：这一行有两处写入——轮询 `renderStats` 说「stuck 且 waiting_on 就显」，秒针说「非 running 就隐」；这张卡正是 stuck，于是 1s 隐、1.8s 显。窄屏 `#stream{flex:0 0 auto}` 按内容定高，一行文字直接改日志卡高度，下面的卡全跟着跳。
+
+改：收成 `paintIdle()` 一处——停船等接手（stuck＋waiting_on）常驻、读数 0；在航且静默 >45s 才显、读秒；其余隐。轮询换卡后与秒针都只调它。375 实测 15 个样本卡高恒 510px、行恒显。自检 33→34。
+
+## 1.30.34 — 2026-11-27（卡头「气象／原文」互不串写；底图提亮）
+
+- **两个「原文」**（1.30.33 回归）：手记切换用 `$('logmode').querySelector('button')` 取卡头第一枚按钮——「气象」插到它前面后，「手记／原文」文案被写到「气象」头上。改为 `button[data-m]`，自检钉死。
+- **底图过暗**：1.30.13 为防内化后的真图压正文，`#still,#live` 压到 `brightness(.60) saturate(.65)`，用户看 1.30.33 觉「动效被压得过暗」。提回 `.84/.80`：正文全在卡片玻璃底里（`rgba(7,11,17,.52–.60)`），亮回来不伤读数；⛔ 仍不到 1。
+
+## 1.30.33 — 2026-11-27（气象开关进卡头；锚点芯片成一条右边）
+
+用户截图：气象栏展开态里 `lat=29.5` 孤悬行中，「收起」被顶到极右、与锚点芯片同列同字号，读成又一枚芯片。根因：开关 `.vg` 寄生在星位行末尾靠 `margin-left:auto` 靠右，而锚点 `.a` 也是 auto 边距——一行两处 auto 把空档劈成两半。
+
+改：开关挪进卡头 `#logmode`，成为与「原文」并排的「气象」胶囊（展开时 `.on` 点亮，`aria-expanded` 跟随），两种状态位置不变；气象栏整块仍可点、可键盘开合，`.on`/title 只认卡头一处真源；删 `#voice .vg`、`#voice:hover .vg` 两条规则与行尾追加逻辑。五枚锚点芯片现靠右成一条边（1363 宽：833–929px 左缘，右缘对齐）；375 下胶囊随 `#logmode` 换行落在卡头第二行，不溢出。
+
+## 1.30.32 — 2026-11-27（成本读数挪进顶卡；未知不画成 0）
+
+用户问 `#strip` 末尾「0 / 3」是什么、该不该并走。查：它是「已花 / 上限」（`cost_measured / cost_ceiling`），但两点不对——
+- **归属错位**：strip 其余各段（执航／航次／时钟／耗时）是会话级，`cost_ceiling` 是卡字段、`cost_measured` 是这张卡的回执，属当前航次；且没名没姓（执航、航次有 `.k` 小标，它没有）。
+- **假零**：回执 `cost_measured=0.0, cost_source="unknown"`——没有按调用回报用量的来源，显示层却画成 0，违反 SKILL 规则 16「未知成本不伪装成零」与并行器 D1。页面只防了 `null`，没防「0.0＋来源未知」。
+
+改：从 `#strip` 删掉成本段；顶卡 `#stats` 2×2 → 三列，第五格「成本」横跨两列（一格放不下「未读数 / 8」，读数件 ⛔ 不被省略号裁）；只有 `cost_source=caller` 才显数字，否则显「未读数 / 上限」、色退一档，悬停给来源与上限语义。自检 32→33。
+
+## 1.30.31 — 2026-11-27（开船静默治理：心跳给硬数据、静默 10 分钟判死；并入并行线的收尾维护）
+
+**起因**：`aurora-refit-p1` 首航（crew 水手 perch `deepseek-v4.1-flash`）跑成 stuck／1948s：30 分钟零文件改动、日志里只有氛围句，人分不出「在慢」还是「死了」，最后只能等 `timeout_seconds=1800` 收场；收场后卡上的 `test_command` 又空跑 10 分钟自检。用户令：开船不允许十几分钟无日志，时间颗粒度要压小，要能判死而不是干等。
+
+- 心跳（`_heartbeat`）改先给账：每 30s 一行 `⏳ <stage> 已等 3m20s / 上限 30m（子进程静默 1m05s，已回显 N 行）`，氛围句降为每 4 条 1 条；每 5 条经 `log()` 落 `loop.log` 供 GUI 读。新增 `_human_dur()`（45s／3m20s／1h02m）。
+- 静默看门狗：`run_command()` 等子进程改 0.5s 轮询，`AURORA_SILENCE_KILL`（默认 600s，≤0 关）内一个字不吐即收工——先 SIGTERM 进程组、0.6s 宽限、再 SIGKILL；返回 `silence_timeout`／`silenced_seconds`，输出头 `silence_timeout: 子进程 Ns 没吐一个字…⛔ 静默≠慢`，并记账；`state_ref` 增 `started/timeout/lines`。
+- 踩坑：心跳线程原先回写 `state_ref["last"]`，导致「静默」永远等于上一个 tick、看门狗永不触发。改为局部 `last_beat_idle` 控节奏，不碰 `last`。
+- 水手席强制细化颗粒：prompt（全局 `crew.json` 与六张卡 `implement_command`，含 `cards/*.md` 与 `.aurora/tasks.json` 索引）加「每 2–3 分钟必须打一行 `PROGRESS：…`，先落盘再继续；连续静默超 10 分钟引擎判死」。
+- 席位探活的三态口径：GUI 席（`doubao_gui`）只能由宿主读界面标签，`probe_role()` 改给 `ok=None`＋`pending_host`，不再与真失败一起涂红；`probe()` 结论只按 `ok is False` 判，新增 `pending_host`／`hard_fail`；新增 `crew landing --role <角色> (--file|--text)` 认读回里 `__AUR_LANDING__{"provider":…,"model":…}` 落档，`_model_ok()` 归一空格／连字符／`·`（`Kimi Pro`≈`kimi-pro`，`flash`≠`pro`）；修 `PROBE_FIX` 指向真存在的 `crew landing`。
+- 并入并行线未提交的维护面：真值库根定位与 `init`、`doctor`、worktree 登记／`autoclean`／`clean`／`clean-orphans`、`occurrence_record`／`voyage_history`、`status_all` 静默首屏、`forks close` 点名被放弃的臂、`keeper` 旁白取正文、1.30.30 弹窗路由的 `_keeper_body` 末句 `return msg`（NameError 断连的真凶）改 `return ""`。
+- 自检 314→315（新增「静默水手被提前判死，用不到总超时」；老心跳用例改校验硬数据三项）。全绿 315/315。
+
+## 1.30.30 — 2026-11-27（横幅改页内弹窗；标签条换胶囊壳并只平铺未完航次）
+
+**排障**：用户报「点击横幅跳 report/aurora-refit-p1 失效」。路由本身无恙；`/report/<id>` 与 `/api/log` 都死在并行线未提交的 `_keeper_body` 末句 `return msg`（函数签名是 `(rec, seed, index)`，无 `msg`，每请求 NameError 断连）。调用方 `_keeper_note_raw` 已按「正文为空回退原文」写好，故改为 `return ""`。**此行落在并行线未提交的函数体内，随其提交入库；本条只记事实。**
+
+- 横幅：⛔ 不再 `window.open` 新标签页，改页内 `<dialog id=report>`＋iframe 承载服务端整页报告（⛔ 不抓回注入，两套样式会打架）；Esc／×／点遮罩可关，关即清空 iframe；条上留「md」「新开页」给 agent 与存档；老浏览器无 `showModal` 时回退新开页。`role=link`→`button`，可键盘开。全局 `*{margin:0}` 会清掉 dialog 的居中，`#report{margin:auto}` 补回。
+- 标签条：壳与 `#strip` 同一个 `.card` 胶囊（`class="tabrail card"`，999px 圆角），标签为胶囊里的胶囊，选中项描一圈状态色，弃「浏览器标签页底边」形。
+- 增长逻辑：只平铺未完的（rank ≤ 3：在航／待命／靠泊／搁浅）＋当前选中；已入港／停航收成末尾「已收 N ▾」，点开在本条内换行列出（`.tabrail.open`），计数常驻——⛔ 不是 1.30.12 否掉的「入口藏进下拉」；横向滚动只在未完项自己溢出时兜底。现状 16 趟 → 默认 3 个标签＋「已收 13 ▾」。
+- 自检 30→32。
+
+## 1.30.29 — 2026-11-27（航况卡：九项一个网格、一种语法）
+
+用户看 1.30.28：卡内「左三行票＋竖线＋右六芯片」是两套语法；「验收票 — 0 / 0」双重否定；「航迹 · 0 / 2 趟」标签里塞计数；「尝试 0 / 2」与「航迹 0 / 2」读起来一模一样。
+- 改成一个三列网格（`.cond-body`，`#votes/#evid` 作 `display:contents` 分组容器），九项统一「名 · 方块 · 计数」：第一行验收票／评审票／航迹，后两行构建…指纹；竖线 `.cond-rule` 退场。
+- 票 m＝0 只显「—」，不再叠「0 / 0」；航迹标签只留「航迹」，计数靠右，与票同格。
+- 「尝试」行退场：与航迹同出一份 `attempts`（aurora_view 230／251 行），顶卡「轮次」也已说过。
+- 删后置旧规则 `.cond-body .chip{padding:.28em .5em;font-size:.74em}`（它把芯片压到 6.98px，票 9.43px，同一卡内两种字号）；删窄屏分支里已无使用者的 `.cond-body{grid-template-columns:1fr}` 与 `.cond-rule`。
+- 1363：卡高 143→97，三列各 103px，无溢出；375：无溢出。
+
+## 1.30.28 — 2026-11-27（票与尝试改方块，进度条退场）
+
+用户看 1.30.27：验收票／评审票／尝试和航迹一样是「n / m」的离散计数，进度条暗示连续比例，不对。
+- 三行改成与航迹同一种方块：票＝绿块为通过、虚框为其余；尝试＝中性实块为已用，⛔ 不染绿（用掉不等于通过）；计数靠右。
+- m＝0 显「—」；m>10 只留数字不画方块（⛔ 画一半的方块等于说谎）。
+- 删进度条 CSS（`.bar*`）与只有它在用的三个令牌 `--bar-track / --bar-fill / --bar-fill-gloss`，不留死令牌。
+
+## 1.30.27 — 2026-11-27（航况六项靠左紧排）
+
+用户看 1.30.26：六项左右间距过宽。原因是 `justify-content:space-between` 把三列撑到 179px 两端，列距比字还宽，读成三堆。
+改 `justify-content:start`、列距 1.1em→.8em；1363 下三项起点 1146/1183/1219（原 1146/1223/1299）。
+
+## 1.30.26 — 2026-11-27（芯片去冗余符号、两行三列；航况展开整个删掉）
+
+用户看 1.30.25 的图：「越界 ✓」的 ✓ 是冗余——前面的色块已经把三态说完了；航况的展开／收起没新增任何信息。
+
+- 芯片去掉 ✓／✕／— 字符（重复编码），只剩色块＋名；三态文字仍在 title 与 aria-label。
+- 航况卡头的「展开／收起」整个删除：展开态只是同样六项套回盒子，零信息增益（禅院塔 §2.141）。`.sec` 不再是按钮，`#evid.expanded` 规则全删。
+- 六项固定两行三列（`grid repeat(3,max-content)`），⛔ 不随宽度折成「五行＋孤一个」。
+- 航迹空趟的占位槽数补齐到 max（原先只画 1 个，读数不准）。
+
+自检 30 条（航况用例改写为「无符号、无开关、两行三列」）。
+
+## 1.30.25 — 2026-11-27（一屏一览：默认只露当下要判的，其余收进看得见的入口）
+
+用户看 1363×780 的本子：旁白五行、两条告警、右栏四卡要滚，「用户不需要知道的东西都摆出来了」。
+按浮龟「删句测试」做减法，禅院塔 §2.45（上游有字段≠下游要显示）、§2.141（信息增益÷代价）、§2.312（色分档比文字好判）作判据。
+⛔ 收起不等于变淡；⛔ 读数件不许被裁；⛔ 不删信息——每处收起都有入口（点卡头／点行／悬停）。
+
+量：voice 108→45px、告警 2 条 98px→1 条 46px、船员 283→120px、航况 173→143px；右栏 694 内容需滚→576/576 不滚。
+
+- 气象栏（`#voice`）默认只显船位与星位，锚点隐；「展开气象」贴在星位行尾（`.vg`），`role=button`＋`aria-expanded`＋键盘可开。展开后全行与锚点回来。
+- 告警同前缀（`title.split(' · ')[0]`）并一条，其余正文进 `.ds` 与 title；展开按钮只在真溢出时出现（沿用 1.30.10）。
+- 航况芯片：默认收成一行「名 ✓/✕/—」读数（`#evid` flex wrap，⛔ 不画盒子——六个空盒读不出含义）；点卡头 `.expanded` 回两列六格。
+- 船员一席一行：名 · 模型 · 探活三态字；职责／备注／探活句进 title。`.crew .seat` 三列 `auto 1fr auto`。
+- 日志卡头删 `[loop + status]` 源标；双按钮收成一枚（手记 ⇄ 原文）。手记态隐维护员撰稿行（旁白已在气象栏，逐条重打是重复）；原文态全显；`rawLog` 不动。
+- 航迹空趟行独占一行（`flex:0 0 100%`）⛔ 不裁；「一趟还没跑」说明进 title，空槽照常占位。
+
+取证：`/tmp/od/final_1363.png`（build `efa6c2c7`）、`t_open.png`（三处展开态）、`t_375.png`（单列）。自检 24→30 条。8870 已重启。
+
+## 1.30.24 — 2026-11-27（动效降档不再是一次性棘轮）
+
+刷新后用户报「动效暂停了」。借 ego lite 读到 `localStorage['aurora.fx.v1'] = 'still'`：档位被永久钉在「关」。
+
+来路是三道叠加：
+
+1. **降档写的是裸字符串，且永不过期**。一次卡顿就把它写死，之后机器再快、窗口再宽都升不回来。
+2. **判据把被节流的帧当证据**。后台标签、失焦窗口、切到别的 app 时 rAF 被节流，帧间隔动辄几十上百毫秒，
+   `judge()` 照单全收，直接降到底。
+3. **舞台塌成半屏那阵**（1.30.23 修的）也让画面一卡一卡，等于又喂了一次假证据。
+
+改法：
+
+- 记录改 `档位|毫秒时间戳`，`FXTTL=10min`；**旧裸格式一概不认**，打开即自愈。
+- `judge()` 只在 `!document.hidden && document.hasFocus()` 时生效，且单帧间隔 `>200ms` 直接丢弃样本（不是「这块屏跑不动」）。
+- 加**回档探针**：降过档就每 30s 试着升一档，被降回来则退避 3 分钟（`lastDemote`）。⛔ 只降不升的棘轮不再成立。
+- 手动口径不变：`?fx=60|30|off` 硬指档位且不落盘，`?reduce=1` 与系统「减少动态效果」仍直接到「关」。
+
+实测（ego lite 1374×791，dpr 2.2）：清掉旧记录后两帧截图字节不同（动效在跑），`localStorage` 无写入；
+失焦状态下 `document.hasFocus()=false` 也不产生降档写入。
+
+回归：`selftest_view.py` 23 → 24（新增「降档不是棘轮」：时限、旧格式不认、焦点门、回档探针、禁裸写回）。
+
+## 1.30.23 — 2026-11-27（舞台钉成 fixed：换浏览器就塌成半屏的真因）
+
+借 ego lite（用户实际在看的浏览器）实测，量到一条桌面 Chrome 复现不出的差异：
+
+| | 视口 | `#stage` 高 |
+|---|---|---|
+| Chrome（CDP）1363×780 | 780 | 780（撑满） |
+| ego lite 1374×791 | 791 | **395**（下半屏整片黑） |
+
+根因：`#stage{height:100%}` 挂在一个 `body{display:grid;place-items:center}` 的 **auto 行**上。
+百分比高度对 auto 行没有确定基准——Chrome 会退让成「填满」，ego lite 则按内容高结算，
+于是舞台只到内容高度的一半，`#ui{position:absolute;inset:0}` 全挤在里面，右栏卡片与日志一起被压扁。
+同一条规则在两个 Chromium 分支上给出两种结果，正是「我这里好好的、你那边一塌糊涂」的典型。
+
+修法：`#stage` 改 `position:fixed;inset:0`——直接对 视口 结算，与祖先盒模型无关。
+⛔ 不用 `height:100vh` 兜：移动端工具栏伸缩时 vh 会骗人，fixed 没有这个问题；窄屏分支原有的
+`#stage{position:static;min-height:100vh}` 仍在后面覆盖，滚动不受影响。
+
+实测（ego lite 1374×791）：`#stage` 0,0→1375,791，侧栏 993→1351、卡 74/84/174/322 全等于 `scrollHeight`，
+侧栏 533 可视 / 694 内容（自滚），`documentElement.scrollWidth==clientWidth==1374`（无横向溢出）。
+
+> 顺带排除一条假线索：ego 的截图接口只覆盖到 1249/1374 宽（插入 `right:0` 品红条不入镜），
+> 所以截图里「右栏被切」是**截图裁剪**，不是布局溢出；量 `scrollWidth` 才是准的。
+
+回归：`selftest_view.py` 22 → 23（新增「舞台不靠祖先高度链撑高」）。
+
+## 1.30.22 — 2026-11-27（页面按构建指纹自愈重载；?probe=1 给出视口读数）
+
+**真因不在 CSS，在文档。** 1.30.19／1.30.20／1.30.21 三次改动都只换服务端吐出的 HTML，
+而页面上那个标签页是早先载入的旧文档：它只轮询 `/api/state`，从不重取文档。所以无论改什么、重启几次，
+屏上都是 1.30.18 的那份两栏——「怎么调都被锁在宽屏」就是这么来的。
+（服务端本就发了 `Cache-Control: no-store`，问题不是缓存，是**没有导航**。）
+
+1. **构建指纹 + 自愈重载**：服务端按 `HTML` 现算 `BUILD = sha1(HTML)[:8]`，随页面下发（`__BUILD__` 占位），
+   并新增 `GET /api/ver → {"build": …}`。页面每 10s 对表一次，指纹变了就 `location.reload()`；
+   30s 防抖，⛔ 不会因指纹回退打转。
+2. **探针（仅 `?probe=1`）**：左下角一行读数 `build · 视口 · dpr · 布局（单列/两栏）· zoom`，
+   用来一眼分清「页面旧了」还是「布局真错」。⛔ 常驻读数不进生产界面；判单列读 `#ui` 的 `display`，
+   ⛔ 读 `gridTemplateColumns`（flex 下它仍保留旧值，实测会误报两栏）。
+
+验证：1064×420 探针读 `build 4271a5c3 · 1064×420 · dpr 1 · 单列`，页面为纵向单列、文档可滚；
+桩掉 `/api/ver` 返回假指纹后 13s 内实测 `reloaded`。
+
+回归：`selftest_view.py` 21 → 22（新增「指纹变了要自载」，含「探针只在带参数时出现」与「读 display」两条断言）。
+
+## 1.30.21 — 2026-11-27（窄屏判定加高度条件：宽而矮的窗口不再被挤进四行栅格）
+
+上一版只按宽度判窄，撞上了最常见的真实窗口——**宽而矮**（1064×420 那类：笔记本上半屏、分屏、浮窗）。
+宽度过了 960 就被放进两栏，四行栅格（横幅/告警/标签/正文）一分，日志卡与侧栏各只剩两百来像素，
+正文挤成一团，看着就像「被锁在宽屏、怎么调都不变」。
+
+1. 单列分支的条件从 `(max-width:959px)` 改成 `(max-width:959px), (max-height:619px)`——
+   宽度不够**或**高度不够都走「一屏底片 + 一列流淌」。1064×420 实测 `#ui` 转 flex 纵向、文档高 1482 可滚，
+   日志卡与侧栏各拿满宽，不再互相挤压。
+2. 动效封顶同步看高度：`capTier()` 由 `w<960` 改为 `(w<960||h<620)`，矮窗口直接停到 still，
+   ⛔ 不再让一个 400px 高的 canvas 白烧满档水面。
+3. 正常笔记本不受影响：1440×900、1512×982、1064×880 仍是两栏，卡片高度与 `scrollHeight` 全等。
+
+顺带把外发体检里 7 处 shipped 分派措辞（原词为「派」＋「单」）统一改写（`CHANGELOG` ×3、`judgments/auto-serial.md` ×2、
+`references/judgments.md`、`references/parallel.md`），措辞不变、语义不变；`cards/` 下未跟踪的运行时卡不动。
+
+回归：`selftest_view.py` 20 → 21（新增「宽而矮窗口走单列」，窄屏用例的断言改指新条件，
+`test_laptop_stacks_and_side_cards_never_squeeze` 更名为 `test_laptop_keeps_two_columns_and_side_cards_never_squeeze`）。
+
+## 1.30.20 — 2026-11-27（单列门槛退回 960：1600 是错判）
+
+1.30.19 把单列门槛从 960 抬到 1600，是想让笔记本别再看到「被压扁的右栏」。实看下来判窄过宽——
+1280–1512 的笔记本本来是两栏的料，被整页折成一列，日志和卡片各占半屏，反而更难扫读。
+于是退回 `@media (max-width:959px)`：笔记本（含 1512×982、1440×900）回到两栏，单列只留给真窄屏。
+
+真正让右栏读不下去的是卡片被 flex 压扁（已由 `#side>*{flex:0 0 auto}` 治掉），不是栏数，这条保留。
+实测：1440×900 两栏 995/374，卡片 85/95/198/382 与 `scrollHeight` 全等，侧栏超长 135px 由自身滚动带走；
+1512×982 卡片 91/102/213/409 全等，标题与角标不再被削顶。
+
+回归：`selftest_view.py` 20 条仍全绿（三处 1599 断言改回 959，「卡片不压扁」用例保留）。
+
+## 1.30.19 — 2026-11-27（笔记本回到单列；侧栏卡片不再被压扁；航次标签按状态排序）
+
+三条都是宽屏下的实看问题：
+
+1. **笔记本被锁在两栏**：单列门槛原在 `max-width:959px`，1280–1512 的笔记本一直是左右两栏。
+   抬到 `max-width:1599px`——笔记本（含 1512×982）走「一屏底片 + 一列流淌」，两栏只留给 ≥1600 的外接屏。
+2. **右侧卡片被压扁、字被切**：`#side` 是 flex 列，行高不够时 flex 先缩卡片（`flex-shrink:1`），
+   再被 `.card{overflow:hidden;clip-path}` 把字切掉一半。加 `#side>*{flex:0 0 auto}`——
+   卡片保持自身高度，放不下就让侧栏自己滚。实测 1920 卡片 70/102/175/392 与 `scrollHeight` 全等，
+   侧栏 789 内容 / 773 可视，滚 16px 到底。
+3. **航次标签排序**：`tabRank()` 在航（planning/implementing/testing/fixing/reviewing）排 0、
+   待命 1、靠泊 2、搁浅 3、已入港/停航 4，再按原序稳定排；跑完的趟不再占住最左那几个位。
+   排序只作用在标签条，⛔ 不动 `S.tasks` 本体与选中项。
+
+回归：`selftest_view.py` 19 → 20（新增「单列门槛／卡片不压扁／标签排序」断言）。
+
+## 1.30.18 — 2026-11-27（渐变带压进位图边界，接缝消失）
+
+上一版只把纯色过渡放在位图**外侧**（`smoothstep(0.0,0.035,out_)`），位图边界仍是一条硬边，
+一入水就像贴上去的。改成以带符号距离 `sEdge=max(|p.x|,|p.y|)-2.0` 过渡：
+`smoothstep(-0.36,0.02,sEdge)`——渐变带向位图内压进约短边 9%（900 高约 80px），边界前后一起化开。
+`out_`（只取正值）继续管空白区的纯色沉底与焦散遮挡，两者不互相顶。
+
+回归：`selftest_view.py` 19 条仍全绿（过渡带断言改指新记号）。
+
+## 1.30.17 — 2026-11-27（空白区改纯色渐变；窄屏日志卡收高；320/768/长日志/错误态补验）
+
+> 版本号避让：1.30.16 已被并行线的「船坞容量」占用，本线顺延到 1.30.17。
+
+1. **位图外的补色区改成纯色渐变**（原先是「边色 + 噪声 + 焦散漏色」，宽屏两侧会显出一条花花绿绿的带子）：
+   - 边界改按**未被水波推过的** `p` 判定（`float sx=max(abs(p.x)-2.0,0.0)`），
+     ⛔ 不再用 `uv` 判——位移会把 `uv` 推出 0..1，位图被抹进空白区，接缝跟着跑到屏幕边上；
+   - 空白区 `edgeCol`（该侧边色一维混色）→ `deepCol`（`(四边和)*0.25*0.55`）沉下去；
+   - 收尾 `col=mix(col,flatCol,blank)` 把焦散/折光/颗粒一并挡在位图内，噪声项乘 `1-smoothstep(0,0.05,out_)`。
+2. **窄屏日志卡收高**：`min-height:44vh` → `clamp(200px,30vh,340px)`，768×1024 竖屏不再空出半屏黑板。
+3. **四项补验**（`audit` 未覆盖项收口）：
+   - 320×568：`scrollWidth==clientWidth`、标签 44px/12.5px、告警与旁白正常折行；
+   - 768×1024：单列、标签 44px、侧栏满宽，日志卡收高后首屏见得到 side 卡；
+   - 长日志：`#stream` 的 tail 在 Python 侧已截到 12 行；注入 600 行压测仍 build 18ms、滚动 p50/p95 ≈0ms、
+     帧 p50 16.6ms / p95 19.7ms —— 长日志不是这层的瓶颈；
+   - 错误态自动恢复：掐掉 8907 后 `#err` 变 `block`「读取 .aurora 失败：TypeError: Failed to fetch」，
+     服务复起后 `#err` 自行 `display:none`，卡片与轮询继续，⛔ 不需要刷新页面。
+
+回归：`selftest_view.py` 18 → 19（新增「空白区纯色渐变／窄屏日志卡高度」断言；两条旧断言改用新记号）。
+
+## 1.30.16 — 2026-11-27（船坞容量：一句「全部开航」不再等于「全压下去」）
+
+症状是用户问「全部发船会不会吃力」，而并行器答不出来——它只有 `--jobs`，默认 2、上限 4，
+跟本机此刻多忙毫无关系。8 核 16G 的机器 load 124、空闲盘 21G、`allowed_paths` 看着每张 1 MB、
+worktree 实际 330 MB／卡，六张齐发是先把自己压沉。
+
+1. **新增 `scripts/aurora_capacity.py`（只读）**：五路读数——核／负载／可用内存（psutil →`vm_stat`
+   →`/proc/meminfo` 三路降级）／空闲盘／在航卡——算此刻能开几条航道，每条理由都印出来。
+   读不出的进 `unknown` 并按保守档估，⛔ 不当「没限制」。零依赖；装了 psutil 只多一路增强。
+2. **盘按整仓检出算**：`checkout_mb()` 量整仓（跳过 `.git`／`.aurora`／`.venv`／`node_modules`），
+   因为卡上 `allowed_paths` 的体积冒充不了 worktree 的体积——把最贵的一项算成零，是这次最险的坑。
+3. **批次排法**：改执行器本身（点到 `aurora.py`／`aurora_parallel.py`／`aurora_capacity.py`／
+   `selftest.py`／`executor.py` 或本 skill 的 `scripts`）独航，且**排在所有独航批最前**——
+   它一落地，后面下水的卡读到的是半旧执行器，越早改完越好；重卡（成本 ≥6／超时 ≥2h／坞位 ≥5）独航，
+   其余独航批按成本降序；
+   同坞聚簇成队、队内串行；每批不超过航道数、不超过空闲盘六成；单队就超的进 `refused` 并说清缺多少盘。
+4. **默认行为改成「只发第一批」**：不带 `--tasks` ＝ 全部开航 ⇒ 先印容量与批次，只发第 1 批，
+   余下印成「留待下一批」；`--next`／`--batch N` 续发；`--tasks` 点名照发；`--jobs N` 显式指定航道；
+   `--force-all` 才一次全发，且自己打一行警告。`--plan-only` 只印不发。
+5. **卡集口径改成「索引 ∪ 盘上」**：病灶实证——索引一度只剩 16 张、盘上 19 张，
+   `github-l4st-account-refit-p1`、`github-zojuta-lite-refit-p1`、`sync-zojuta-to-lite` 三张在索引里
+   凭空消失而定义完完整整；只信索引＝静默少发三趟船。`load_all_cards()` 供预检与并行器共用，
+   `intake` 写回时按并集补并印一行。
+6. **预检也报容量与批次**：`preflight` 末尾接同一份算法（⛔ 只读：不改批次、不改 state、不发船）。
+7. 文档：并行段改写为「默认按本机现状分批」，算法／批次排法／卡集口径下沉 `references/parallel.md`。
+
+体量：SKILL.md 499 行（硬限 500，动前先等量下沉）；新增 1 个脚本＋1 份 references。
+
+## 1.30.15 — 2026-11-27（超宽屏侧栏封顶；四项补验收口）
+
+1. **超宽侧栏封顶**：`#ui` 右侧原 `minmax(230px,34%)`，2560 宽下被拉到 870px、卡内一半留白；
+   改 `clamp(300px,26vw,460px)`，实测 2560 下侧栏 460 / 日志 2026，1440 下仍按 26vw = 374px。
+2. **四项补验结论**（`audit` 时未覆盖的项，本轮逐项取证，不改动代码的部分只记结论）：
+   - 1920×1080 与 2560×1200：`scrollWidth==clientWidth`、标签 32px/12px、`#tabs` 无 `ovf`；
+   - 640×400（≈1280@200% 缩放等效）：无横向溢出，17 个越界元素全在 `#tabs` 内被裁，标签 44px/12.5px，单列可读；
+   - 动效前段帧序（90/220/420/700/1200ms）：`#live` opacity `0 → 0.881872 → 1 → 1 → 1`，`#still` 全程在位——
+     首帧即底片在位、卡片与标签已可读，背景 0.7s 淡入，不抢主体；
+   - 触控：CDP `Input.dispatchTouchEvent` 在 375 宽点第三枚标签，选中迁到 `lescio-x1`、`#tname` 变 `lescio 1`、
+     焦点落 `role=tab`，无 hover 依赖。
+
+回归：`selftest_view.py` 17 → 18（新增「超宽侧栏封顶」）。
+
+## 1.30.14 — 2026-11-27（浮龟评审整改：触控尺寸、安全区、首帧加载态、边色归一）
+
+`审` 一轮按 `review-rubric.md` 走查，无 P0、四条 P1，全批后逐条落地。只动 `aurora_view.py`。
+
+1. **触控目标**：窄屏 `#tabs [role=tab]` 28px → `min-height:44px`，字 11.61 → 12.5px。
+2. **桌面标签字号**：`font-size:.8em` 被 `--fs` 缩到 9.92px，改 `max(12px,.8em)`（实测 12px），`min-height:32px`。
+3. **底部安全区**：`#err` 的 `bottom:10px` 改 `calc(10px + env(safe-area-inset-bottom))`，字号 10.8 → 11.5px；
+   原先 iPhone 手势条会压住错误条（`grep safe-area-inset` 原本 0 处）。
+4. **首帧加载态**：原先首次 `/api/state` 未回时 `#stream` 是空的，弱网下与「仓库真的空」同形。
+   现在脚本启动先立「正在读取 .aurora…」（`S.boot=0` 时），首次取数成功才 `S.boot=1` 并清掉占位、再允许显示空仓文案。
+   踩坑：只加 `renderState` 里的分支不够——`poll` 首次调用前根本没人渲染，占位必须在首调前种进 DOM；
+   种了不清又会留在日志顶上（`appendLog` 只追加），一并补了清场。
+5. **边色归一**：`edgeTint()` 原本四边各用各的（左 `#595d5c`、右 `#2e4a5d`，宽屏两侧一深一浅），改左右并成均值、上下并成均值。
+6. **补色区缓沉**：`floorCol*=mix(1.0,0.80,smoothstep(0,0.62,出界距离))`，超宽屏两侧不再像一块空底板。
+7. **小字抬到 11px 起**：`.tabcap`／`.tabcount`／`.stat .k`／`.more`／`#err`。
+8. **评审表第 4 条撤回**：当时按 `backgroundColor` 判「卡片透明」，实际 `.card` 的底色在 `background-image` 的第三层
+   `linear-gradient(…rgba(7,11,17,.52) 38%,rgba(4,7,11,.60) 100%)` 里，实拍日志区底色 `#12161b`、正文对比 16.57:1——
+   这条判据本来就过，⛔ 不动它。教训：读计算样式要连 `background-image` 一起读。
+
+回归：`selftest_view.py` 16 → 17（新增「触控 44px／12px 地板／安全区／首帧加载态／边色归一」）。
+
+## 1.30.13 — 2026-11-27（底图内化：水面读仓内素材，素材缺了也不许整片背景消失）
+
+症状是用户打开网页说「动效背景直接消失了」。不是窄屏降级，是全平台一起黑。
+
+1. **病根一：底图是云盘外部文件。** `DEFAULT_FLOOR` 指向坚果云里那张 `蓝图地形图-handled2.jpg`，
+   同步端把它锁成占位／不可读，服务端 `read_bytes()` 抛 `OSError: [Errno 11] Resource deadlock avoided`，
+   连接当场被打断（连 `HEAD` 都 501）。同一目录里别的文件读得动，就它读不动——`cp`／`head`／`sips` 三种读法全失败。
+2. **病根二：启帧挂在素材加载上。** shader 只在 `img.onload` 里 `resize();start()`，
+   素材一缺就一帧不画、`#live` 永不 `on`，`#still` 的 `url()` 也空——整块背景静默消失，只剩 `#stage` 的纯色。
+   这条是「显示层不许依赖外部素材」的旧账：素材是装饰，⛔ 不许它当开关。
+3. **修法**：
+   - 底图内化进技能：`assets/floor.jpg`（原图原样，md5 与源文件一致，323K）；
+     `DEFAULT_FLOOR` 改 `SKILL_ROOT/assets/floor.jpg`，`--floor` 仍可覆盖，⛔ 默认再指任何云盘路径。
+   - `#still` 兜底色写进同一行（`#0e2f3d url(...) center/cover no-repeat`）：图来不来都不留黑。
+   - shader 加 `fallbackFloor()`：`img.onerror` 时现画一张同色调池底（渐变＋细网格＋柔光斑），
+     `feedTex()` 统一上屏并 `resize();start()`，动画不因素材缺席停摆。
+   - 服务端 `/assets/floor.jpg` 包 `except OSError` → 404，⛔ 让一条读失败打断整条连接。
+4. **附带一档**：真图着色后比「底图没加载、只剩焦散」那版重得多（地形浮雕＋彩虹环压住正文），
+   给 `#still,#live` 加 `filter:brightness(.60) saturate(.65)`，只动滤镜，⛔ 不动 shader、不改素材像素。
+6. **位图不许拉伸**：原来片元里 `texture2D(uFloor,uv)` 让 1:1 的方形位图铺满任意宽高，出界靠
+   `CLAMP_TO_EDGE` 把边缘像素拉成丝——宽屏两侧、竖屏上下都是「被抻开」的观感。改成：
+   位图落在最短边那一格（uv 0..1 就是原比例），出界方向按**该侧边缘色**补，用 `smoothstep(0,0.18)` 化开接缝。
+   边缘色不是手写 hex：`edgeTint()` 把位图缩到 32×32、只取最外两像素，算出上下左右四条边主色，
+   同时喂给 shader 的四个 uniform 与 CSS 变量 `--floor-edge`（海报层兜底同色），换素材颜色自动跟着换。
+7. **回归**：`selftest_view.py` 13 → 16（新增「底图缺了背景不许消失」「默认底图必须内化在技能内且不是云盘路径」「位图按比例＋边缘色渐变补」）；
+   主自检 290/290；SKILL.md 499/500；外发体检 shipped 文件 0 处硬拦。
+
+取证口径记一笔：headless Chrome 的 `--window-size` 有约 500px 下限，窄屏与真视口一律走 CDP
+（`--remote-debugging-port` ＋ `Emulation.setDeviceMetricsOverride`），⛔ 拿 `--window-size` 的裁切图当窄屏证据。
+
+## 1.30.12 — 2026-11-27（显示层分层：舞台填满视口、窄屏底片钉住、航次切换升为标签条）
+
+两件都在显示层，只动 `aurora_view.py`，⛔ 不碰真值、判据、CLI。判断是「这不需要卡签字」：
+验证手段是四档截图＋两条结构回归，不是人工取舍——所以没塞进 `cards/aurora-refit-p1.md`。
+
+1. **舞台不再钉 1:1**：原来 `#stage{width:min(100vw,100vh);aspect-ratio:1/1}`，宽屏两侧留黑边、
+   窄屏把整页缩成一小块，两种都是「机械缩放」。改成填满视口，布局按真实宽高排。
+   水面本来就按 uv 铺，不需要正方构图。
+2. **窄屏（<960）改成「一屏底片＋一列流淌」**：`#still`／`#live` 改 `position:fixed` 钉在视口，
+   内容单列在它上面滚。这一条是真正的病根——原先后台层绝对定位在 `#stage` 里，
+   页面一长，`cover` 就把 16:9 的位图拉到几千像素高（糊成一片），水面 canvas 也跟着变巨大。
+   现在位图永远按视口裁切，`background-position:50% 34%` 固定焦点；叠一层竖向压暗把可读性拿回来。
+3. **动效按视口封顶**：`capTier()` 只看 `innerWidth`（<960 → still，<1280 → half），
+   与「机器跑不动自动降档」取更小的一档。⛔ 不写 localStorage——窄屏不是机器不行，是这块屏不需要；
+   跨断点由 `syncFx()` 换一次档，⛔ 不在每次 resize 重启循环。
+4. **航次切换从卡里搬出来**：原来 `#tasks` 是 `#head` 卡内部的一个 `div`（一行小胶囊），
+   视觉上像那张卡的字段，没人知道那是切换航次的入口。现在是整栏通宽的一条 `role=tablist`
+   （`role=tab`／`aria-selected`／`aria-controls`／roving tabindex），站位在告警条与正文之间——
+   浏览器标签页的位置。`←/→/Home/End` 可切；溢出横向滚 + 当前项手动算 `scrollLeft` 滚进视野
+   （⛔ 不调 `scrollIntoView`：那会连带纵滚一下，窄屏上等于页面自己跳）。
+   ⛔ 删掉「更多 +N ▾」：把入口藏进二级菜单，正是这条要治的毛病。
+5. **两个踩出来的坑**：① `#ui>*` 的 `min-width` 默认 `auto`（=min-content），告警正文是 `nowrap`，
+   min-content 能到 900px+，于是整页被一条告警撑宽——钉成 `0` 才压得下去；② 窄屏 `#stage` 写
+   `width:auto` 会被解析成收缩盒（实测 939px），必须写 `100%`。
+6. **回归**：`selftest_view.py` 11 → 13 条（标签条在卡外＋旧容器消失＋不再有下拉；窄屏那段里
+   ⛔ 出现任何 `transform`，背景改 `fixed`，动效封顶函数在）。取证 320／375／768／1024／1440 五档，
+   另验键盘切换、`aria-selected` 随切随动、单卡时标签条自动收起。
+
+## 1.30.11 — 2026-11-27（技能连锁：收卡时算出「该读哪几卷」，建议位＋环境变量递过去）
+
+用户要的是「发给天明渡的活，自动挂上它用得着的技能」。评估时先拆了一件事：**「相关」有三种**，
+压成扁平清单会让一条卡挂一串无关的卷。这一版按拆开后的形状落地。
+
+1. **`scripts/skillchain.py`**：扫 `<技能库>/*/SKILL.md` 的 front matter 取 `name`／`description`，
+   别名从目录名拆（`来雪亭Lesciotia` → 来雪亭／Lesciotia）。跳过符号链接——本库里有指向另一技能的别名链接，跟着扫会把一个技能算成两件、名字还跟目录对不上。
+2. **两种关系，⛔ 不混**：`touches`（卡要动的路径落在某技能目录里）只挂**它自己的自检**；
+   `applies`（卡里点了名）才挂正文。最多 3 件，`applies` 排前，每条带 `why`。
+   ⛔ 不猜「产出物类型该用哪卷」——那要模型判断，误报代价不对称（多带一卷＝几千 token＋带偏实现器）。
+3. **建议位 `skills`**：`intake` 写进卡（`[{name, path, relation, why}]`），⛔ 不动
+   `acceptance`／`allowed_paths`，⛔ 不进 `ready` 合取；发船时拼成 `$AURORA_SKILLS`
+   （一行 `名字｜路径｜关系｜为什么`），读不读、读多少由实现器定。卡上已有 `skills` 时⛔ 不覆盖。
+4. **索引来自磁盘，不是常量**：`aurora skills --build` 把本包带出去的技能扫成
+   `chain.manifest.json`；`AURORA_CHAIN_MODE=scan|manifest|off`、`AURORA_SKILLS_ROOT` 可覆盖。
+   公开版用 `manifest` 只认清单——**后期往 GitHub 加技能＝放目录＋重跑 build**，⛔ 不改匹配器。
+5. **`preflight` 印连锁**：卡上有就印；没有就算一份建议（`--skills-mode off` 不算），
+   `touches` 顺手列出该技能自带的闸，⛔ 本件不代跑。`intake --no-chain` 一键不挂。
+6. 判据表补 `skill-chain`（notice，带真用例作证）；SKILL.md 新增「技能连锁」一节（497／500，
+   顺手把「来源游标」那节压成三句腾出位置）；机制与发布流程见 `references/skill-chain.md`。
+   自检补 10 条（不跟符号链接／两类各命中一次／上限三件／空白不挂／写建议位不进裁决／`--no-chain`／
+   人写的优先／清单模式只认清单／环境变量形状）。自检 290/290。
+   未取用任何第三方代码，⛔ 无需外部署名。
+
+## 1.30.10 — 2026-11-27（告警条正文只占一条高：超了折叠，点「展开」看全文）
+
+用户实拍：同坞那条把 5 行正文摊在横幅下，整块告警区被一条长文吃掉。要求很直白：
+**警告正文只允许占一条高，超了就折叠。**
+
+1. **正文一条高**：`.notice .ds` 改 `nowrap + ellipsis`；`.notice.open .ds` 才 `white-space:normal`。
+   收起时整条告警＝标题＋一行正文，高度恒定，不再随括号里点了几张卡而涨。
+2. **只在真溢出时才给「展开」**：渲染后用 `scrollWidth - clientWidth` 量，没溢出就 `hidden`；
+   `ResizeObserver` 盯着，窗口变宽后不再溢出就自动收回去。⛔ 不给短句也挂一个按钮。
+3. **按钮挪到标题行**：`展开／收起` 跟在标题后面，收起态因此只有两行高（⛔ 不在正文下面再占一行）。
+   展开态放全文并自动换行，按钮变「收起」。
+4. **顺手修掉一个溢出洞**：`.notice>div{min-width:0}`——正文列是 `1fr`，不给它 `min-width:0`
+   的话 `nowrap` 会把整条告警撑出卡片，文字压在 × 按钮外面（第一版实拍就撞到了）。
+5. 取证：`/tmp/cl`（12 张卡撞同一文件）起服务实拍收起态；另用真页面 CSS 渲一张
+   收起／展开并排图对照（`/tmp/od/notice-collapsed3.png`、`/tmp/od/notice-both.png`）。
+   视图自检 11/11；主自检见下条。
+
+## 1.30.9 — 2026-11-27（发船前必须有卡：收件口、卡级船员、批次门、自动串行）
+
+起因是用户那句「任何进天明渡的活，发船前都得有一张合规航卡」。核查后如实回答：没有——
+卡只能整批 `init --file` 或 `setup --interview`，校验挂在下游，船员是本机全局一份，
+同坞只在并行器里报、单卡 `run` 根本不看别的卡。这一版补四件，并明确否决了第五件。
+
+1. **收件口 `aurora intake`**：一张卡一个文件（Markdown 带 ```json 围栏，或纯 `.json`）。
+   收时做两检——`validate_task` 验字段，`preflight_refusals` 验「这卡有没有可能 ready」；
+   任一硬拒就不入库（索引与 per-task 目录都不动）。收进来的卡多一段 `origin`
+   （`file`／`note`／`sha256`／`ingested_at`），出处那行由 `> 出处：…` 提供，缺省就空着，⛔ 不编。
+   id 已在库也拒；例外只有「库里那张仍是 pending ＋显式 `--force`」——跑过、签过字的卡不给替。
+   `--dry-run` 只报收不收，一张不写。
+2. **卡级船员 `crew` 段**：四席（sailor／captain／mate／second_mate），每席命令串或 `{command, model}`。
+   **整席覆盖**，⛔ 不做字段半合并（免得造出「命令取自卡、模型取自全局」的组合）；没写的席仍用全局。
+   这就是「为某个航次单独指定船长、大副而不动全局」的那条路。`probe_cached` 见到 `_card_override`
+   就⛔ 不写回 `~/.config/aurora/crew.json`——那是另一条船的账。
+3. **批次门 `preflight`（`--all` 语义）**：只读，不改 state、不发船。逐卡闸门齐不齐、
+   四席缺谁／哪席可执行文件探不通（只查文件在不在，模型落档留到发船深探）、
+   `cost_ceiling` 之和、同坞处数与自动串行组、并卡候选。退出码 `4`＝有硬伤。
+   撞坞扫不出来时印「这轮没扫」，⛔ 不写成「没冲突」。
+4. **并行器自动串行**：撞同一处的卡默认排一队——分派前在本进程的 task 副本上给同一簇的卡
+   赋同一个 `berth-xxxxxxxx`，靠组锁排队；卡文件与索引一个字不改。`--no-auto-serial` 关掉。
+5. **⛔ 没做的（用户否决）**：自动并卡＋先发后告知。并卡要改任务边界（判断不是读数）、
+   会把证据／指纹／回滚粒度搅在一起、签字对象变糊；串行拿得到同样的防撞效果，且不碰卡内容。
+6. 判据表补 `intake-gate`（gate，带真用例）、`card-crew`、`auto-serial`（notice）；
+   SKILL.md 新增「收卡与批次门」一节（同时把「有限二叉树」压成指针，行数守回 497／500）；
+   机制与坑另立 `references/intake.md`。自检补 10 条（收卡两向、dry-run 不写、id 三态、
+   卡级形状与不写回、批次门读数、只读不推状态、自动串行与开关）。
+   **并发用例显式加 `--no-auto-serial`**：它量的是线程池真并发，不是撞坞策略。
+   自检 280/280。未取用任何第三方代码，⛔ 无需外部署名。
+
+## 1.30.8 — 2026-11-27（撞坞按「处」聚簇：66 行压成 1 行，外加可粘贴的串行组）
+
+起因是真实读数：13 张卡里 12 张都声明同一个 `check-shape-parity.py`，两两清单于是印了
+66 组（= C(12,2)）——同一个问题报 66 次，人只会学会跳过这一栏。
+
+1. **`berth_clusters()`**：用连通分量把 `berth_overlaps` 的对并成簇（嵌套坞位因此自然归一处）。
+   一簇只报三样：那**一处**的名字（覆盖数相同取更具体的路径，故 12 张卡时印的是那个文件、
+   不是它所在的目录）、簇里的卡、对数。`unknown` 仍单列，⛔ 不进「无冲突」。
+2. **可粘贴的串行组**：每簇给一段 `"resource_group": "berth-xxxxxxxx"`（8 位 hex，由那处的名字定）。
+   同簇各卡写同一段字符串 ⇒ 运行时真串行，而证据、指纹、回滚粒度仍各归各卡。
+   ⛔ 本件不代改卡、不改批次、不进裁决。
+3. **「疑似同一件事」候选**：同簇内 `acceptance` 指纹相同、且真撞同一处的几张卡单列一行。
+   这是「并卡」唯一安全的形态——只点名，合并仍由人做（并卡会把证据与签字范围搅在一起）。
+4. **视图跟着换形状**：告警条从「N 组撞坞」改成「N 处撞坞（M 张卡，K 对；扫了 S 张）」，
+   每处写清要串行的 `resource_group` 与并卡候选，仍只提醒。
+5. **旧清单退到 `--verbose`**：聚簇是默认形状，逐对明细要捞还能捞。
+6. 判据表补 `berth-cluster`（notice，带真用例作证）；自检补 5 条（12 卡聚 1 处／组名形状／
+   指纹相同才凑并卡候选／不撞就没有簇但 scanned 仍记／`--verbose` 两种形状都在）。
+
+## 1.30.7 — 2026-11-27（产品债四笔：取票、提交、端口、停因）
+
+四笔都是实测撞出来的，不是推演：
+
+1. **评审取票改两把尺 + 重问**（`review_bridge.py`）
+   - `parse_verdict()` 先扫全文所有 `{…}` 片段（`raw_decode` 逐个试），再回落末行；容忍 ``` 包裹与夹散文。
+   - 取不到票时**重问一次**，且 `repair_prompt()` 把上一轮原话的**尾巴 1500 字**带回去——
+     ⛔ 只发「只回一行 JSON」等于让模型空口猜一张票，比 abstain 更坏。
+   - abstain 理由拆成三种：`输出被截断（finish_reason=length）`／`两轮都没有可解析的票`／`通道断`。
+     ⛔ 不再一律写「模型未给出合规末行」——那句话把额度、态度、网络混成一件，
+     实测 `lescio-pyramid-p2/logs/0003-review.log` 原文停在「3. ✓ CSS」，桥却报「末行不合规」。
+   - HTTP 通道 `max_tokens` 6000→9000（额度一半花在 reasoning_content），并回传 `finish_reason`。
+
+2. **提交通路真能提交**（`aurora.py`）
+   - `commit_task` 里 `for path_root in ...` 却用 `root` 的 `NameError` 修掉；`is_within` 收到字符串时被按字符迭代，改为先 `Path()`。
+   - 提交正文走 `-F` 临时文件：反引号、换行、`$HOME` 原样保留（`-m` 会被 shell 再吃一遍）。
+   - 新增 `-m/--message`；提交后把 sha 写回卡并同步 `.aurora/tasks.json` 索引；`state=committed`。
+   - `--ref` 自动回落：工作区干净（改动已提交）时按 `HEAD^..HEAD` 取 diff。⛔ 否则评审席收到空 diff——matrix 卡整轮作废就是这条。
+
+3. **GUI 端口段挪出争用区**：`PORT_RANGE` 8765–8784 → **8870–8889**。
+   实测 8765 起那一段同时被别的 skill 的自检预览页与中断的 run 占着（8766–8769 四只残留），
+   真 GUI 与残留夹在一起时来雪亭 `selftest` 整轮 FAIL；同一份代码清完端口再跑 2/2 绿。
+   `reap_stale_views()` 仍是「只回收仓已不在磁盘或位于临时目录的」，⛔ 不碰别人正在看的真仓。
+
+4. **停因不再把环境债记成代码红**：失败信息为空时不再写成一句「不过」，
+   由第 1 条的三种 abstain／失败理由与 `output` 尾段兜住（同一处改动）。
+
+五闸：`selftest.py`、`selftest_view.py`（11 例）、`selftest_bridge` 全绿。
+
+## 1.30.6 — 2026-11-27（判据当数据管：已知红登记／缺口栏／索引单向生成／闸门要武装过）
+
+形状借自 DeskFleet 的四样「判据管理」做法（`checks/baseline.txt` 的登记制、
+`create-pr-with-evidence` 的「证据／缺口」那一栏、`checks/gen_index.py` 的索引单向生成、
+「guard 未 armed 不许声称 blocked」），**判据全部自拟**：⛔ 未取用其代码与规则文本，
+⛔ 不引入 265 条规则那样的规模，也 ⛔ 抄它的 MIT 署名——本库没有一处第三方代码。
+
+1. **已知红登记（`scripts/selftest-baseline.txt`）**：一行「用例名 :: 为什么算已知 :: 复查日期」。
+   登记过的红只印 `KNOWN`、不拦回归；**没登记的红立刻变召回**（`UNFIXED`，rc=1）。
+   坏行直接 `ValueError` 停下，⛔ 不静默跳过。每次复跑都把登记行连同原因与复查日印在屏幕上
+   ——豁免不等于闭嘴，看不见的豁免会变成永久豁免。`--no-baseline` 可绕开基线只看裸读数。
+   首条登记：`same task cannot run twice in parallel`（靠 0.5s 抢锁，负载高必假红；
+   已 A/B 证过非本轮引入、锁本身正常；复查日 2026-12-31）。
+2. **缺口栏（`gaps`）**：卡上可写 `known_gaps`（只收非空字符串数组，⛔ 不参与判）；
+   引擎另按现有判据认定三条里的前两条——「有 goal 无 goal_check」「`approval_policy=none` 故独立票豁免」。
+   两者合进 `receipt.gaps`，`result.md` 单开「## 没验的（gaps）」逐条点名并注明**这栏不参与放行**；
+   没有缺口时写「无（三类证据到齐，且卡上没声明额外缺口）」并补一句「『无』是按现有判据算出来的，
+   ⛔ 不等于这段代码全对」——「无」是个结论，得交代它的来源（§2.386 零条目不算通过）。
+   靠岸说明加一行「没验 N 条」，⛔ 不把缺口混进 `ready` 合取。
+   成本那条**没进缺口栏**：多数卡不上报用量，每张卡都报一次会把这一栏吵成没人读的噪音；
+   成本读数的边界仍由 `meter` 与规则 16 承担。
+3. **判据索引单向生成（`judgments/` ＋ `scripts/gen_index.py`）**：一条判据一个文件，
+   头三行固定（`# id`／`> 一句话`／`> kind:`），可再给 `> proof:`；`references/judgments.md`
+   由生成器从 `judgments/` 生成，⛔ 手改即红（`--check` 比对全文，自检里跑）。
+   首铺 17 条：8 条闸门（gate）／6 条提醒（notice）／3 条规矩（rule），每条都点名一句真能验它的自检用例。
+4. **没武装过的闸不许说是闸**：`kind: gate` 必须给 `proof:`，且那个用例名要真出现在
+   `scripts/selftest.py` 里，否则生成器直接拒收（不是警告）。只有「真拒过一次」的判据能叫闸，
+   其余一律降级为提醒——提醒只出声、不动裁决。这条把 `panel`（能拦不能放）、同坞预警、
+   探活 `landing_unverifiable` 之类的边界从「口头说明」变成机器可查的分类。
+5. **停卡补 `result.md`（本轮自检抓到的真漏）**：`attempts_exhausted` 这条路以前只写
+   `receipt.json`，而 `status`／停因表一律把人指向 `evidence/result.md`——指过去是空的。
+   现在停卡同样落一份航次报告（停因／停点／各闸结果／改动清单），并由同一份 `gaps_section`
+   补上缺口栏；`receipt.gaps` 在停卡回执里也有了。⛔ 找这一条纯属意外：新用例写的实现命令
+   少建一层目录，卡停在 stuck，才发现停卡没有报告。
+6. 自检补 7 条（基线往返／基线坏行报错／缺口栏两向／停卡也有 result.md／索引漂移即红／
+   闸门缺 proof 与假 proof 被拒收）。体量：主文件仍 496 行；新增正文都落在 `judgments/` 与
+   `references/judgments.md`。
+
+## 1.30.5 — 2026-11-27（视图三件读数件：航迹点／探活句／告警条）
+
+形状借自 DeskFleet 的三处读数习惯（`ScheduleRunDot`／`ChangesPanel.unavailable`／`AgentLiveNotices`／
+`TeamMachines.status`），**只借形状，判据全部自拟**：⛔ 未取用其代码、配色与组件，也没有引入任何前端依赖
+（⛔ 它的拖拽多窗口、按会话存布局、pin 一律不借——`SKILL.md` 的「零安装、可无头」是硬边界）。
+
+1. **一趟一个点（航迹）**：`attempt_dots(attempts, max)` 把每轮压成一个点，红／绿／虚线三色，
+   tooltip 写清「哪一段触浅」（实现器／构建／试航／会审／目标）。数据本来就在 `/api/state` 的
+   `attempts` 里，⛔ 不新增后端字段、不复算裁决。
+   **0 趟也占位**：空白会被读成「一次过」（禅院塔 §2.386）；没落 `ok` 读数的轮次涂虚线，⛔ 不替它判成红或绿。
+2. **探活句（三态说人话）**：`probe_state`／`probe_line` 把「没探过」与「探过没过」分开——
+   ⛔ `ok is None` 不再灰点糊过去（§2.341 缺席式断言在空域恒真）。探活结论是整批一笔记的
+   （`crew.json` 的 `probe_cache.at`），所以每席共用同一时刻，⛔ 不按席编造「刚探过」；
+   过 `PROBE_STALE_S`（900s，与 `crew.probe_cached` 同值）才附「已过期，发船前会重探」。
+   时间戳落在未来（时钟差）不报「刚刚 · 已过期」这种自相矛盾的句子。
+3. **告警条**：`collect_notices` 让撞坞／成本闸／船员探活三件事在横幅下并排站着，各按各的判据出声。
+   撞坞复用并行器的 `berth_overlaps`（⛔ 不在这里另写一份），并单独报 unknown；**扫不了要出声**：
+   并行器读不进、任务卡读不出，都出一条 info「这轮没扫」，⛔ 不静默当「没冲突」。
+   id 由「种类＋正文」定，正文一变就是新的一条；前端关掉后按 1800s 重说一遍，⛔ 不做「关了就永远闭嘴」。
+4. **只读红线没动**：三件全是读数，任何一条都不改批次、不改 `state`、不写 `.aurora/`、
+   不 commit／push；⛔ 视图里没有一处能替人做决定。
+5. 自检补 9 条（零趟不算过／按趟上色且说得出哪一段／无 ok 读数涂虚线／未探过不写未通过／
+   TTL 前后两种说法／未来时间戳不自相矛盾／撞坞与超支各出一条且没超支不出声／无成本条／id 稳定）。
+
+## 1.30.4 — 2026-11-27（同坞预警：发船前先报哪两张卡要动同一处）
+
+1. **`aurora_parallel.py` 分派前加一道静判**：两张卡都声明要动同一处（`allowed_paths` 相同、
+   或一方裹在另一方里——`src/` 与 `src/search/` 算撞），先印一行 `[同坞]`。船坞只有一处，
+   两条船同时靠就必有一半的活白做。
+2. **三态分开记，⛔ 不把「没扫到」当「没冲突」**（禅院塔 §2.386 零条目不算通过）：输出固定报
+   「扫了 N 张卡：M 组撞坞」，N=0 与 M=0 不是一回事；`allowed_paths` 读不出的卡单列 unknown，
+   ⛔ 不进「无冲突」那一栏（禅院塔 §2.341 缺席式断言在空域上恒真）。
+3. **判据自拟，只用卡上已有的字段**：不从标题／描述里抽词猜路径——那类分词判冲突误报不可控，
+   卡上没那句话时还会静默返回空。未取用任何第三方代码，⛔ 无需外部署名。
+4. **只预警，不动裁决**：不改批次、不改 `stage`、不改 `state`、不进 `ready` 合取；要真串行仍靠
+   卡上显式 `resource_group`（那是运行时锁），这条只让人先看见。
+5. 自检补 5 条（同坞命中／嵌套算撞／各在各处时 scanned 仍记 2／unknown 不当无冲突／预警真的印进分派输出），
+   两向都验：先证它抓得住真撞，再证不撞时不乱报。
+6. 顺手把主文件从硬限外拉回来：`SKILL.md` 原 520 行已超 500 行硬限，本次把「外部网关接口」「计量（opt-in）」
+   两节整段下沉到 `references/gateway.md`（含第三节公共判据「把那个数字删掉，裁决会变吗？」），
+   原位留四行摘要＋一句指路；并行节补一条同坞预警。`SKILL.md` 520 → 492 行，⛔ 没删任何现有判据。
+
+## 1.30.3 — 2026-11-27（船名概率分配：ID 33.33%／东十四 9.33%／其余均分）
+
+- 船名不再「有身份源就 100% 用身份名」，改为按 hostname 确定性掷骰分配：
+  **用户 ID 名 33.33%**（`git config user.name` > `USER`）、**东十四号 9.33%**（彩蛋份额的 14%）、
+  **其余 36 条真实老船名均分 57.34%**（各约 1.59%）。显式 `AURORA_VESSEL` 仍是硬覆盖，不走概率。
+- ⛔ 掷骰用 hostname 哈希，同一台机器反复 status 同一条船；只在落在身份份额时才跑 git（省子进程）。
+- 修了一个实现坑：彩蛋分支的 p 需先从 `[1/3,1)` 归一化到 `[0,1)` 再按 14/86 分，否则东十四永远中不了。
+- 2 万次虚拟 hostname 实测：身份 33.53%／东十四 8.98%／其余 57.48%，38 种船名齐全；`naming.md` 同步。
+
+## 1.30.2 — 2026-11-27（航海日志默认对局域网开放）
+
+1. **默认绑 0.0.0.0**：`aurora_view.py` 的 `--host` 默认由 `127.0.0.1` 改成 `0.0.0.0`，同网段的手机、
+   同事机器能直接打开航海日志；`AURORA_VIEW_HOST=127.0.0.1` 或 `--host 127.0.0.1` 退回只本机可见。
+2. **每次发船都印可点地址**：`run`／`aurora_parallel.py` 起页后打一行「航海日志 GUI（只读）→ http://<局域网IP>:8765/?task=<id>」，
+   地址独占一行（塞两只地址同一行，宿主界面只认第一只，同事那只就点不开），本机地址另起一行。
+3. **取地址不自欺**：用 UDP `connect` 让内核选出口网卡拿 IPv4，⛔ 不用 `gethostbyname(gethostname())`
+   ——macOS 上常回 127.0.0.1 或 `*.local` 画名，别人连不上。拿不到就明说「只在本机可见」，不假装。
+4. **写清代价**：页面仍无鉴权，同网段谁都能看任务卡与账本；SKILL 里写明「不可信网络先 `--host 127.0.0.1`」。
+5. 自检：`selftest_view.py` 补两条（绑 0.0.0.0 时算局域网地址、不传 `--host` 时默认 0.0.0.0），11 条全过。
+
+## 1.30.1 — 2026-11-27（晚清温州出发：江心双塔千年航标彩蛋）
+
+- 新增 `PAGODA_LINES`／`PAGODA_LINES_EN` 层：仅晚清段、温州出港阶段（pending／planning）触发，
+  确定性掷骰约 45%。四句均含史实（宋至光绪塔顶燃灯、瓯江千年航标、兼祈福、两塔重合＝进正确航道），
+  口吻仍是维护员「老辈人说／据说点了上千年」，⛔ 不写成考据文章。
+- 放在 `atmosphere_line` 通用 state 门槛之前判定，让温州出发时也有旁白；非晚清／已出港不触发。
+- 中英提示词素材同步补双塔史实；从朔门古港池移走原那句双塔（避免与专属层重复）。
+  `voice.md`／`彩蛋提示词.md` 同步。
+
+## 1.30.0 — 2026-11-27（时代带扩到晚清 1877–1999；船名彩蛋备选）
+
+1. **时代带 1912–1999 → 1877–1999**：新增晚清段 `qing_late`（1877–1911），船型为木壳／铁壳帆汽船、
+   水砣测深、磁罗经＋灯浮叠标、旗语号灯；天光分支同步（夜航认号灯＋水砣探深，昼航看叠标＋手抛水砣）。
+   `ERA_ORDER` 五段，卡上可写 `era: qing_late` 指定。⛔ 同一次任务内仍不自洽不得换船。
+2. **默认船名彩蛋**：身份源（AURORA_VESSEL／git user.name／USER）全不可用时，不再硬编码「民主」，
+   改从 37 条真实老船名（东十四／工农兵19／康克斯特／海平……）里按 hostname 确定性抽一条——
+   对外像随机分到一艘，对内同一台机器反复 status 稳定，不会昨天东十四今天海平。
+3. **维护员认知按时代锁死**：ERA_BANDS 每段加 `knows`／`unknows`（＋英文版）词表，中英提示词注入
+   「你的认知只到这个年代」——晚清记录员认得水砣罗经、听都没听过雷达 GPS；遇见后世船只只写形状、
+   ⛔ 不叫出后世设备名。风物彩蛋（跨时代的船）仍可写，但用记录员那个年代的眼睛看。
+   `voice.md`／`彩蛋提示词.md`／`SKILL.md` 的时代描述同步；selftest 时代段断言 4→5。
+
+## 1.29.5 — 2026-11-27（GUI：残留自收、端口池加宽、动效三档降级）
+
+1. **残留查看器自收**：实测本机有 9 只 `aurora_view.py` 挂在 `/tmp/aurora-selftest-*/` 上，把 `8765–8774` 占满——
+   下一次 run 的 `ensure_view` 找不到空口就抛错，GUI 静默消失（只在 stderr 留一行「不影响本次 run」）。
+   现加 `reap_stale_views()`：只收「仓已不在磁盘」或「仓在系统临时目录」的，**别人正在看的真仓一律不碰**；
+   `ensure_view` 找口前先收一遍，并给 `ps` 单独打命令解析仓路径。
+2. **端口池 10 → 20**（`8765–8784`）。占满时的报错也带上可操作信息（「均被占用，且无可回收的残留」）。
+3. **动效三档，按设备自己往下走**：`60fps → 30fps → 关`。判据只用**相邻两帧的真实间隔**
+   （full 期 >20ms 判跑不住 60；half 期 >45ms 判连 30 都难），连推 45 帧才降一档；
+   ⛔ 不拿 `draw()` 自身耗时判——GPU 异步，量到的只是提交时间。
+   降过档记进 `localStorage`，下次接着用；状态条新增「动效 N fps」一档，一眼看得出当前代价。
+4. **手动与系统开关**：`?fx=60|30|off` 锁档（`?fx=60` 可把已降档的机器强行拉回）；`?reduce=1` 与系统
+   「减少动态效果」直接到「关」；标签页隐藏仍照旧停帧；「关」档不再响应鼠标涟漪（静态一帧）。
+
+验证：`selftest_view.py` 9 例全绿（新增 3 例：20 口、只收残留不收真仓、占满时报错带提示）；
+jsdom 模拟六种设备——16.7ms 停 60fps、30ms 降 30fps、50ms 降到关并停止排帧、`fx=off`／`reduce=1` 直接关、
+`fx=60` 在慢机上不被降级；30fps 档实绘 122 次／200 帧（前 45 帧满速 + 其余隔帧）。
+
 ## 1.29.4 — 2026-11-26（abstain 不算通过票；改标准自动重开预算）
 
 **1.29.4 补记（评审桥）**：`acceptance_of` 原先只在「传进来的仓库」里找 `.aurora/tasks.json`；

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 DEFAULT_FORBIDDEN_TOKENS = (
     'AURORA_MANUAL_COMMIT',
@@ -86,6 +87,54 @@ def decide(call, repo=None):
     return True, 'allow'
 
 
+# ── 执航号简报注入（2026-11-29 教师令）─────────────────────────────────────
+# 用户拿「船号＋航次号」（61128VF／荣新号）当调用天明渡的自然语言入口。钩子在
+# SessionStart／UserPromptSubmit 把用户话喂进来时，扫到执航线索就把卡的上下文
+# 简报打进 stdout——宿主会把它注入会话，非宿主会话跑 `aurora.py brief --ref …`
+# 也拿同一条输出，上下文不分会话出身。best-effort：任何异常都不拦流程。
+
+BRIEF_EVENTS = ('SessionStart', 'UserPromptSubmit', 'session_start', 'user_prompt_submit')
+
+
+def sailing_brief(text: str, repo=None) -> str | None:
+    """话里有执航线索时返回简报文本，否则 None。静默失败（⛔ 注入不打断对话）。"""
+    try:
+        aurora_dir = Path(__file__).resolve().parent.parent
+        if str(aurora_dir) not in sys.path:
+            sys.path.insert(0, str(aurora_dir))
+        import aurora as _aur
+        repo = Path(repo) if repo else _aur.find_store_root(Path.cwd()) or Path.cwd()
+        refs = _aur.parse_sailing_refs(text or '')
+        if not (refs['voyages'] or refs['vessels']):
+            return None
+        hits = _aur.resolve_sailing_refs(repo, refs)
+        if not hits:
+            return None
+        # 多命中也注入：列候选行（⛔ 不猜单张；agent 看到候选会自己问用户挑哪条）
+        lines = ['[天明渡执航简报] 话里提到执航号，已按仓库 %s 对卡：' % repo]
+        for h in hits[:3]:
+            rec = h['record']
+            lines.append('· %s  [state=%s]  %s  船=%s'
+                         % (h['task_id'], rec.get('state') or 'pending',
+                            h['matched_by'], (rec.get('vessel') or '?').strip()))
+        if len(hits) > 1:
+            lines.append('（对上 %d 张卡——向用户确认是哪一条，或跑 '
+                         '`aurora.py brief --ref <航次号>` 看单卡详情）' % len(hits))
+        else:
+            # 单命中补状态一句话，让 agent 不跑命令就能接话
+            t = hits[0]['task_id']
+            try:
+                st = _aur.status_summary_line(repo, t) if hasattr(_aur, 'status_summary_line') else None
+            except Exception:
+                st = None
+            if st:
+                lines.append('  详情：`aurora.py brief --ref %s`' % t)
+        lines.append('  用户用执航号指航次时，先读上面这张卡再接话。')
+        return '\n'.join(lines)
+    except Exception:
+        return None
+
+
 DIALECT_DENY = {
     # claude／dsh 兼容层：退出码 2 即拦，stdout 供宿主记录
     'claude': {},
@@ -119,6 +168,19 @@ def main(argv=None):
     if not allow:
         out.update(DIALECT_DENY[args.dialect])
     print(json.dumps(out, ensure_ascii=False))
+    # 执航简报注入：SessionStart／UserPromptSubmit 且话里有执航线索时，把简报
+    # 追加到 stdout（决策行在前，简报在后——宿主两层都读得到）。best-effort：
+    # 失败静默，⛔ 注入不改变 allow/deny 结论、不打断流程。
+    if allow and call['event'] in BRIEF_EVENTS:
+        user_text = ''
+        for key in ('prompt', 'user_prompt', 'message', 'text'):
+            v = payload.get(key) if isinstance(payload, dict) else None
+            if isinstance(v, str) and v.strip():
+                user_text = v
+                break
+        brief = sailing_brief(user_text or call['command'], repo=payload.get('repo') if isinstance(payload, dict) else None)
+        if brief:
+            print(brief)
     return 0 if allow else 2
 
 

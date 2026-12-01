@@ -22,16 +22,24 @@
 | `timeout_seconds` | 单条命令的超时 |
 | `cost_ceiling` | 成本上限 |
 
+**角色与执行命令**：默认全部留空，发船时从全局 `crew.json` 继承。⛔ 写卡 agent 不主动把当前模型或全局命令固化进卡；只有用户明确要求本卡使用某角色／模型／命令时才填写。下列字段是**覆盖入口**，不是要求每张卡都手写的必填项：
+
 **执行命令**（外部执行器，本件只看退出码，不假设是哪个模型或供应商）：
 
 | 字段 | 作用 |
 |---|---|
-| `implement_command` | 第 1 轮跑。没配 ⇒ 记 `adapter_missing` 后停，⛔ 不会输出 PASS |
+| `implement_command` | 第 1 轮跑。默认留空并继承全局水手；全局也没有 ⇒ 记 `adapter_missing` 后停，⛔ 不会输出 PASS |
 | `fix_command` | 第 2 轮起接手修错。没配 ⇒ 只有 1 次机会 |
 | `build_command` | 硬门，非零退出本轮判红 |
 | `test_command` | 硬门，同上 |
-| `review_commands` | 评审命令列表，各自退出码都要过（`legacy_all` 下） |
+| `test_groups` | **可选，与 `test_command` 二选一**：测试组列表，由引擎并行编排（见下「测试编排」） |
+| `review_commands` | 评审命令列表，各自退出码都要过（`legacy_all` 下）。默认留空并继承全局船长 |
 | `goal_check` | 目标验证，review 之后跑，进 `ready` 合取 |
+| `risk` | `high` | `low`＝想试快道（脚本另按改动实据判，不靠嘴说）；其它值/缺省＝全量 |
+| `smoke_command` | — | 快道前台跑的测试子集（须和 `risk:low` 同写才生效）；全量 `test_command` 后台补跑落 `evidence/deferred_test.json` |
+| `falsifier` | — | 反向用例：非空字符串数组，写「什么情况这张卡应判失败」；只校验形状、⛔ 不进 `ready` 合取，在 `verdict.md` 缺口栏标「卡上判负条件」，旧卡兼容 |
+| `auto_commit` | `false` | 显式授权自动签字：须 `risk:low`＋`ready_to_commit`＋改动只在主仓 git 内，`aurora autocommit` 条件全满足才提交，并默认接入正本；⛔ 无 push，失败返回 3；默认 false，签字闸不动 |
+| `land` | `true` | 提交后是否把该分支还没等价合入的提交接入正本（cherry-pick 进正本当前分支）；`false`＝只提交不接入。暂存区脏／同文件有人的未提交改动／冲突三种情形不硬来：提交仍成功，但明确报未接入，分支原样保留，可 `aurora land --task <id>` 续；环境变量 `AURORA_NO_LAND=1` 本轮全关，CLI `--no-land` 单次关闭 |
 
 **可选调参**：
 
@@ -51,15 +59,19 @@
 | `reviewer_models` | — | 每席的 `{provider, model}` 二元组，与 `reviewer_ids` 一一对应。默认档下与 `sailor_model` 完全相同的那票**作废**（同源自评不算独立评审）；放宽档见 `independence_policy` |
 | `independence_policy` | `cross_vendor` | `cross_vendor` 不同厂商才算独立票（默认）／`multi_session` 允许同一 (provider, model) 多席，票**有效但打标 `same_vendor`**、且要**全票一致**才放行／`single_model_serial` 单模型串行，评审只进回执与 `result.md`、**不参与放行**。⚠️ 三档是三种不同的事，⛔ 不是松紧旋钮 |
 | `sailor_model` | — | 实现器的 `{provider, model}`。缺它或 `reviewer_models` ⇒ 身份校验跳过，回执记 `identity_check: skipped_no_model_declared` |
+| `resources` | `lanes=1, memory_mb=640, disk_mb=512` | 可选资源预算；缺字段按激进缺省估算，只有实测需求才写更大值。`exclusive` 仍表示独航；成本与超时不冒充资源需求 |
 | `require_model_selfreport` | `false` | 置 `true` 时要求评审产物首行写 `MODEL=<provider/model>`，不符或缺失该票作废。⚠️ **自报是弱证据**（模型自己写的，可以撒谎），只拦「换模型」事故，⛔ 不是强身份证明 |
 
-**四个容易踩的坑**：
+**角色覆盖纪律（2026-11-29）**：`implement_command`、`fix_command`、`review_commands`、`sailor_model`、`reviewer_models`、`panel_commands`、`crew` 默认都不写。只有用户明确强调「这张卡」的角色配置才写，并记下指定来源；「改全局默认」不是逐卡固化授权。收卡、预检与发船会在内存中补全局角色，⛔ 不把继承值写回卡面。旧卡显式覆盖仍有效。
+
+**几个容易踩的坑**：
 
 1. **`allowed_paths` 指向的目录必须在仓库里真实存在**。git 不跟踪空目录，worktree 里就不会有它，实现器往里写会直接失败（`step=1`，`blocking=tests_fail`）。新建目录时先种一个文件（哪怕是 `.gitkeep`）再提交。
 2. **`goal` 不给 `goal_check`** ⇒ 记 `ignored_no_check` 警告，按「没声明」处理（2026-11-23 晚放宽：不再停 `stuck`，⛔ 也不补判通过）。两字段都没有 ⇒ 旧卡兼容路径，照常只按 build/test/review 判，`dry-run` 会打印提示。
 3. **`goal_check` 写成 `echo 0` 一样能过**——脚本只认退出码。这条**不防作弊，只把作弊从「无声」变「可审计」**。要求它验用户可见结果（真实接口返回、真实文件产物），⛔ 不验实现内部步骤。
 4. **`clean` 遇到脏 worktree 不会删**（2026-11-24 加）。worktree 里有未提交改动时，`clean` 打印文件清单、退出码 **10**、worktree 与分支原样保留。`--force` 单独不够——必须在交互终端里输入 `yes` 才回收；非交互（stdin 不是 tty）一律不动盘。想保住改动就先 `git -C <worktree> stash` 或 commit。这条防的是「早上 clean 一下，昨天的半成品没了」。
 5. **`feedback_command` 写成会改代码的脚本＝自伤**。它在 review 之后单独跑，耗 `timeout_seconds`，产物只落 `evidence/feedback.md`；退出码**不计** `ready`、不驱动任何状态转移。跑完立刻做二次 diff 扫描，worktree 内出现任何新写入即记 `feedback_side_effect` ⇒ 阻断 `ready_to_commit`、反馈标 `adopted: false`。
+6. **快道（`risk:low`）不是免检牌**（2026-11-29）。脚本按改动实据判：CI/构建/配置/Schema/安全路径（`.github/`、`Dockerfile`、`package.json`、`*schema*`、`*auth*` 等）**永不快道**，改动不在 docs/注释白名单或 >3 文件也升全量。`smoke_command` 红了**照旧判本轮红、照旧重试**——快道只换「测哪些子集」，⛔ 不改判据链；全量 test 后台补跑落 `evidence/deferred_test.json`，回执记 `fast_lane`/`deferred_full_test`。补跑红了不等于白跑：快道结论仍须复核，⛔ 别把 smoke 绿当全量绿。
 
 ## 写卡三约定（2026-11-26 补，外部互证 BV12ZWi6kEdF）
 
@@ -68,3 +80,111 @@
 1. **acceptance 底线项前置，一票否决。** 列表前几条先写底线：内容正确、对象完整、时长合规——任一不满足直接判负，⛔ 拿布局好看、节奏漂亮去抵。底线全过之后，其余条目才比布局与节奏。外部教训：只罚溢出的奖励函数会教出「截断内容刷分」的模型，修补后才把 16:9 合规率从四成拉到九成以上；验收卡同构——底线不分层，打磨分就会吃掉完整性。
 2. **total_timeout_seconds 先切出全片渲染与集成窗口。** 写卡时从总预算里显式预留末段渲染/导出/联调的时间，再分给各段生成。外部教训：可播放交付失败的轨迹里约四分之三死于局部打磨过度、全片渲染超时——加推理时间只买交付、不买质量。段内打磨再精，末段窗口被挤掉就是零分交付。
 3. **闸与组件登记假设，升级时复审。** 卡里每条机判闸（溢出/遮挡/黑帧/静音）都编码了一条「模型自己还干不了」的假设；模型升级或连续多轮全绿时复审一遍，防的失败不再出现的就降级或删。⛔ 把过期组件永远留在链路里。（Anthropic 在 Opus 4.5/4.6 后删阶段切分组件即此例。）
+
+## 写卡四、五约定（2026-11-30 教师令）
+
+### 四、默认朦胧，只在两种情形写死
+
+除以下两种，卡上**只写三件事**：为什么做、做到什么算成、哪些线不能碰。具体改哪几个文件、
+分几步、叫什么名字、用什么手法，**留给船员自己定**。
+
+1. **机械修改**：改版本号、重命名、补一行 import、按既定格式搬字——这类写死，朦胧只会让它猜错。
+2. **用户明确指令**：用户原话就是「必须这样」，照原话写死；含糊就等于替用户改需求。
+
+为什么留白（教师令原话：增加成员自己的可发挥性）：写得太满，船员只是执行器；留白才有
+**无证渔获**——计划外但真有价值的东西（顺手发现的真 bug、更好的做法、该记没记的判据）。
+渔获不是免检品，三条边界照旧：① 改动仍须落在 `allowed_paths` 内；② ⛔ 碰 `protected_paths`
+与禁忌；③ 证据可核（`evidence/result.md` 单列「计划外所得：做了什么、凭什么算好、没验什么」）。
+⛔ 为渔获扩边界、⛔ 把渔获悄悄塞进 acceptance 充数。
+
+### 五、每条卡带来源与用户元指令，作参考不作裁决
+
+- `source`：这活哪来的。`{"kind": "user|card|incident|reading", "ref": "…", "note": "…"}`，或一行字符串。
+- `user_intent`：**用户元指令原文**（新开这张卡时用户说的话）。⛔ 不许改写、润色、摘要成「需求」。
+- `lineage`：拆并血缘。拆出的项在被拆卡记 `split_from: ["原卡"]`，原卡记 `split_into: ["新卡"]`；
+  `note` 写清哪几条搬走了。⛔ 不重写历史记录。
+
+三件都是显示层自述（`intake` 只校形状，⛔ 不进 `ready` 合取、⛔ 不进裁决）。优先级写死：
+**agent 写入的 acceptance 为先**；来源与元指令是船员在要求模糊时回看的原始意图，不是第二套验收。
+两者确有出入时，按卡上要求做，并在 `evidence/result.md` 记一行「与元指令的出入」。
+
+## 写卡六：卡不入库，判据上提（2026-12-01 教师令批）
+
+卡是消耗品：卡面不进 git（`cards/` 已排），`.aurora/tasks/<id>/` 也不进 git。**卡里新立的
+边界／口径／禁令，收航前必须抄进 `references/` 对应卷**——那是判据正本，也只有它进 git。
+没上提的判据等于没落地：卡一旦清理或 supersede，就再没人找得到它。
+详见 [card-lifecycle.md](card-lifecycle.md) 第七节。
+
+## 发船前预检：会拒什么、会警告什么（2026-11-27 索引）
+
+`preflight_refusals` 在**建 worktree、跑实现器之前**过一遍卡。拒＝exit 4、卡停 `stuck(preflight_refused)`，一分钱不花；警告只落日志与回执，不拦。每条拒都带一句 `fix:`，照着补就行。
+
+| 码 | 类别 | 一句话 |
+|---|---|---|
+| `adapter_missing` | 拒 | 卡与全局默认都没有 `implement_command`，也没声明 `implementer: "host"` |
+| `acceptance_commands_missing` | 拒 | 缺 `build_command` 或 `test_command` |
+| `reviews_never_pass` | 拒 | 卡与全局默认都没有 `review_commands` ⇒ `ready` 合取永不成立（真要免评审写 `approval_policy: "none"`） |
+| `review_quorum_invalid` | 拒 | `majority` 档要 2–3 条互不相同、且与 `reviewer_ids` 一一对应的评审命令 |
+| `reviewer_capability_missing` | 拒 | 评审命令被放进明确没有工具的档位（如 ask 模式），它会说「看不到不能判」而退出码 0 被读成通过 |
+| `cost_ceiling_unset` | 拒 | 没写正的 `cost_ceiling`——那是「成本闸一直开着」，不是「不花钱」 |
+| `card_command_syntax_error` | 拒 | 卡内 `python -c` 的代码编不过（1.30.40 加）。**红的是语法，但失败正文全是命令原文，读起来像实现坏了**；只编译不执行，取不出代码形态的命令一律跳过（heredoc 管不了，写在脸上） |
+| `goal_without_check` | 警告 | 声明了 `goal` 却没 `goal_check` ⇒ 按 `ignored_no_check` 处理 |
+| `slow_brain_timeout` | 警告 | 外部慢脑配 `timeout_seconds < 3600`，大概率钱花了零落盘 |
+| `attempts_without_fix` | 警告 | `max_attempts>1` 但没 `fix_command`，实际只跑一次 |
+| `reviews_ignored` | 警告 | `approval_policy: "none"`，卡上的 `review_commands` 不会被执行 |
+| `implement_command_shell_var` | 警告 | 命令里有 `$`：经 `/bin/sh -c` 展开会切坏紧邻的多字节字符 |
+| `doubao_gui_needs_home` / `doubao_no_local_computer` | 警告 | 豆包两席的起手前提与「只回规划不落盘」，见 [doubao-mode.md](doubao-mode.md) |
+| `allowed_paths_outside_repo` | 警告 | 卡上 `allowed_paths` 有绝对路径落在 `--repo` 之外（改的是另一个仓）⇒ 那些改动永不进 worktree，**「只改了允许路径」与「被测指纹」两类证据对它全瞎**。不拦：`build`/`test`/`goal_check` 读绝对路径照样真验，但卡上要写清本卡由谁裁决 |
+| `acceptance_outside_allowlist` | 警告 | acceptance 里点名的落点不在本卡 `allowed_paths` 内 ⇒ 改到那儿会判 `outside_allowlist`，或这卡管了别人家的事（拆/并卡后最常见的残留）。只报不改：路径也可能写在命令里，机器判不准 |
+| `lineage_card_missing` / `lineage_card_not_pending` | 警告 | `lineage.split_from`／`split_into` 点的卡读不到，或已不是 `pending`（committed 的卡拆不动：验收项搬过去没人执行） |
+
+**为什么这两条是 1.30.40 加的**：同一张卡连着撞上。先是自带的测试命令括号配不上，跑到测试阶段必红；修好之后跑通了，回执却写「改动 0 个文件」——因为卡改的是仓外另一个目录。两条都不属于「实现难不难」，都属于「这卡能不能被监督」，所以都该在花钱之前说话。
+
+---
+
+## 测试编排（`test_groups`，2026-11-27）
+
+**起因（用户令）**：「如果有其他用户也遇到这种浮龟超长阻塞情况，天明渡就这么干等着？有没有优化方案」
+
+现场（航次 61127LC）：卡上 `test_command` 是一整串内联 `python3 -c "..."`，
+用 `capture_output=True` 串跑四个项目的 `unittest discover`。vudgio 单独 **545s**，
+四个串起来 10 分钟起；且 vudgio 内部进 `take_shots`（真浏览器）后 **9 分 04 秒零输出**，
+看门狗（600s）判死发 SIGTERM，日志记 `test=-15`——**不是测试失败，是闸把心跳饿死了**。
+
+⛔ 这不是「某张卡写得不好」，是引擎缺一条约定：每个写卡的人都要自己重想一遍
+「怎么并行、怎么分档、怎么保心跳」。`test_groups` 把它变成引擎能力。
+
+### 写法
+
+```json
+"test_groups": [
+  {"name": "rassarpa", "cmd": ["python3","-m","unittest","discover","-s","tests","-q"],
+   "cwd": "/Users/nath/gitty/rassarpa", "tier": "fast"},
+  {"name": "vudgio-slow", "cmd": ["python3","-m","unittest","-q","test_take_shots"],
+   "cwd": "/Users/nath/gitty/vudgio/tests", "tier": "slow"}
+]
+```
+
+与 `test_command` **二选一**。给了 `test_groups` 就走编排器（`scripts/test_orchestrator.py`）。
+
+### 三条编排规则
+
+| 规则 | 说明 |
+| :--- | :--- |
+| **同档并行** | 同 `tier` 的组同时起，总耗时＝最慢那个，不是各组之和。实测 3×2s 组 → **2.07s**（串行 6s） |
+| **快档先跑** | `fast` 全过才跑 `slow`；快档红就收工，⛔ 不为一条慢测试陪跑 |
+| **段内心跳** | 每组逐行转发输出；超过 `heartbeat_s`（默认 120s）没新行，自己打一行「仍在跑」 |
+
+### 两条实测踩到的坑（写卡必看）
+
+1. **`python3 -m unittest test_xxx` 必须在 `tests/` 下跑**。模块名按 cwd 解析，
+   在仓库根跑会 `ModuleNotFoundError`，**0 秒就红，看起来像测试失败**。
+   ⇒ `cwd` 要指到 `tests/`，不是仓库根。
+2. **⛔ 不要用 `capture_output=True` 跑慢测试**。它让「在拼命跑」与「卡死」在父进程侧
+   完全同形，看门狗只能判死。编排器已经不用它了，但卡上内联命令仍可能踩。
+
+### 判据
+
+- 任一组 `rc≠0` 即整体 `rc=1`。⛔ 不做「多数通过」——测试是合取，不是投票。
+- 快档必须**秒级**。若某个「快档」组要跑几分钟，它就不是快档，该挪到 `slow`。
+- 慢档里若单组仍可能超过看门狗阈值（600s），把 `heartbeat_s` 压到 120s 以下。

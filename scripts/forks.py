@@ -294,6 +294,22 @@ def close(repo, task_id, fork_id, reason=""):
             f"  {n['id']}　{n['question']}　→ {tag}"
             + (f"（{n['note']}）" if n.get("note") else "")
         )
+    # 被放弃的那一臂要点名（A·#8，2026-11-27 加）：只改输出文本，
+    # ⛔ score_leaf 与 decision.by 语义不动。为什么要点名：人复核时最想知道的是
+    # 「另一条路为什么没走」，而不是「还有几条路」。
+    losers = [n for n in arms if n["id"] != d["arm"]]
+    if losers:
+        choice_block.append("被放弃的臂（点名，带理由与当时预判）：")
+        pred = fork.get("prediction") or {}
+        for n in losers:
+            tag = {"gates_pass": "过闸", "gates_warn": "有告警", "gates_fail": "未过闸",
+                   "infeasible": "判不可行", "pending": "未做"}.get(n["status"], n["status"])
+            why = f"；当时预判：{pred['why']}" if pred.get("why") else "；当时未预登记"
+            choice_block.append(
+                f"  ✗ {n['id']}　{n['question']}　→ {tag}"
+                + (f"（{n['note']}）" if n.get("note") else "")
+                + why
+            )
     if fork.get("prediction"):
         choice_block.append("预判（已预登记，事后⛔ 不改）：" + fork["prediction"]["why"])
     choice_block.append(f"要换臂：`aurora forks choose --task {task_id} --fork {fork_id} --arm <id> --redo --reason \"…\"`")
