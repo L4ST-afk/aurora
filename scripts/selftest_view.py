@@ -749,7 +749,7 @@ class ViewReaperTest(unittest.TestCase):
         self.assertIn("except OSError", floor_branch[:400])  # EDEADLK 走 404，不抛栈
 
     def test_default_floor_is_bundled_not_cloud(self):
-        """底图必须内化在技能里（1.30.13）：默认素材路径⛔ 指向云盘，且文件确实在仓内。"""
+        """底图必须内化在技能里（1.30.13）：默认素材路径⛔ 指向云盘或家目录，且文件确实在仓内。"""
         floor = Path(aurora_view.DEFAULT_FLOOR)
         self.assertTrue(floor.is_file(), f"内置底图缺失：{floor}")
         self.assertTrue(floor.resolve().is_relative_to(aurora_view.SKILL_ROOT.resolve()))
@@ -1158,6 +1158,49 @@ class ViewReaperTest(unittest.TestCase):
         self.assertIn("setAttribute('data-kind'", html)
         coord_rule = html.split('html.tglow[data-kind="coordination"]')[1].split('\n')[0]
         self.assertNotIn('22px', coord_rule, '协图减档里又出现 22px 空气层：小字会再糊成一片')
+
+
+    def test_stage_height_ignores_toolbar_shrink(self):
+        """2026-12-01 用户报（移动端）：「手指滑动页面右侧，左侧容器的高度跟着变」。
+
+        链条：iOS 滚动 → 工具栏／地址栏伸缩 → visualViewport.resize 连发 → 既重排背景 canvas，
+        又把 `--stage-h` 写成新的可视高度 → `#ui` 的 grid 第三行（1fr）重算 → 左栏 `#log` 高度跳。
+
+        判据：宽度没变且高度变化 < 150px ⇒ 工具条在动，不算尺寸变化（转屏必改宽度）。
+        闸认五件——① 两个使用者都拦；② `visualViewport` 的 scroll 监听必须没有（滚动不改可见区高度）；
+        ③ 阈值在；④ 两份独立 last（共用一份会让后判的把同一件事认成真变化）；
+        ⑤ 触摸设备才启用（桌面拖窗口是真变化）。
+        """
+        html = aurora_view.HTML
+        self.assertIn("if(panCanvas())return;", html, "resizeSettled 没有拦工具条伸缩：跑步时每滚一下重排三次 canvas")
+        self.assertIn("if(panStage())return;", html, "syncStageH 没有拦工具条伸缩：--stage-h 会被滚动改写，左栏跟着跳")
+        self.assertNotIn("visualViewport.addEventListener('scroll'", html,
+                         "又挂了 visualViewport 的 scroll 监听：滚动只改偏移，跟着它算高度就一定误判")
+        self.assertIn("Math.abs(h-lastH)<150", html, "工具条伸缩的判据（同宽 + 高度变化 <150）被改了")
+        self.assertIn("var panCanvas=makePanGuard(),panStage=makePanGuard();", html,
+                      "两份 last 必须各持一份：共用会让第二个判定的把变化吃掉")
+        self.assertIn("(navigator.maxTouchPoints||0)>0", html, "触摸设备开关没了：桌面拖窗口会被当成工具条伸缩")
+
+
+    def test_page_layer_does_not_scroll(self):
+        """2026-12-01 用户报（移动端）：「整个页面都被上下滑动，理应除了左侧的部分容器之外，整个画面固定」。
+
+        三层都要钉（缺一层就会漏）：
+        ① 文档层不许滚：`html,body{overflow:hidden}` + `overscroll-behavior:none`（挡住 iOS 橡皮筋）；
+        ② 滚动链不许外传：内滚容器 `overscroll-behavior:contain`，否则滚到底继续拖＝整页回弹；
+        ③ 桌面这一档的间距与字号不许吃 vmin：vmin 跟「宽高中的小者」走，视口一矮就缩，
+           顶栏两条（em 定高）跟着矮、`1fr` 行把它吃回去——实测左栏高度差 4px，正是两道 em 的差。
+           改成 vw 后只随宽度变，1194 宽下与旧值差 <0.1px（25.07／25.02、15.04／15.01、12.90／12.93）。
+        """
+        html = aurora_view.HTML
+        self.assertIn("html,body{height:100%;overflow:hidden;overscroll-behavior:none}", html,
+                      "文档层又允许滚动了：舞台是 fixed 的，滚只该发生在 #log 的流与 #side 里")
+        self.assertIn("#log,#stream,#side{overscroll-behavior:contain}", html,
+                      "内滚容器缺 overscroll-behavior:contain：滚到底会链式传给文档，整页回弹")
+        self.assertIn("#ui{padding:clamp(12px,2.1vw,28px);gap:clamp(10px,1.26vw,18px)}", html,
+                      "桌面档的 #ui 间距又写成 vmin：视口一矮，左栏高度就跟着变")
+        self.assertIn(":root{--fs:clamp(11px,1.08vw,15px)}", html,
+                      "桌面档的 --fs 又写成 vmin：字号缩，顶栏两条跟着矮，1fr 行把差额全给左栏")
 
 
 if __name__ == "__main__":

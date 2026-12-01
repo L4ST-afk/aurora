@@ -981,6 +981,7 @@ _PLAIN_RULES = (
     ("worktree cleaned", "收泊", "泊位收了，账留着。"),
     ("worktree ", "泊位", "泊位备好了，路写在原文。"),
     ("silence_timeout:", "静默", "半天没动静，先把船停住看看。"),
+    ("stall_timeout:", "空转", "桨在空划：不落盘也不出声，换人。"),
     ("静默看门狗：", "看表", "立了看表的规矩：多久没声算卡住。"),
     ("轻巡狩提醒：", "巡看", "顺手巡了一圈，机器有点吃紧。"),
     ("crew gate:", "点名", "点过名了，该到的都到。"),
@@ -2079,6 +2080,10 @@ body:not(.log-raw) #stream .ln.draft .m{color:var(--text-2)}
 
 #side>*{flex:0 0 auto}   /* ⛔ 别让 flex 先缩卡片：行高不够时卡片会被压扁、再被 overflow:hidden 切掉字 */
 #side>.card{pointer-events:auto}   /* #side 本体不接指针（它向外垫了一圈给辉光衰减），只让卡自己接 */
+/* 2026-12-01（移动端）：滚动链不许往外传——右栏滚到底继续拖，iOS 会把剩下的滑动交给文档，
+   文档虽然 overflow:hidden，仍会整页橡皮筋回弹，人看到的就是「整个画面被上下滑动」。
+   ⛔ 不是给文档再加一层 hidden 能解决的：挡的是「滚动传递」这件事，所以在内滚容器上收口。 */
+#log,#stream,#side{overscroll-behavior:contain}
 #side{grid-area:side;display:flex;flex-direction:column;gap:clamp(8px,1.4vmin,14px);min-height:0;overflow-y:auto;padding-block:24px;margin-block:-24px;padding-inline:22px;margin-inline:-22px;pointer-events:none;scrollbar-width:thin;scrollbar-color:rgba(139,152,166,.5) transparent;background:none!important;border:0!important;box-shadow:none!important;filter:none!important;
 }
 #side::before,#side::after{content:none!important;display:none!important;background:none!important;box-shadow:none!important}
@@ -2371,6 +2376,25 @@ button:focus-visible{outline:2px solid var(--state-hi);outline-offset:2px}
    ⚠ 只改高度、不改结构：UI 层还是 grid，自己会跟着长。 */
 /* ⚠ 只在桌面分支生效：窄屏分支的 #stage 是 static（整页流淌），⛔ 别给它钉高度，否则不能滚。 */
 @media (min-width:960px) and (min-height:620px){#stage{height:var(--stage-h,100%)}}
+/* 2026-12-01 用户报（移动端）：「有极大概率整个页面都被上下滑动，理应除了左侧的部分容器之外，
+   整个画面都是固定的」。
+   ⛔ 页面层（html/body）不许滚：舞台是 fixed 的，滚动只该发生在 #log 的流与 #side 自己的滚动条里。
+   来由：这一档 body 带 padding + min-height:100vh，而 fixed 舞台不占流——body 因此比视口高出一截
+   （padding 上下各一份），整页就能被拖着走；一滚 iOS 就收工具栏，--stage-h 跟着变，
+   左侧 #log 的高度就跟着跳（同一晚的另一条报障，见 makePanGuard）。
+   ⚠ 只在「舞台是 fixed」这一档收口：窄屏分支 stage 是 static（整页流淌），页面必须能滚。 */
+@media (min-width:960px) and (min-height:620px){
+  html,body{height:100%;overflow:hidden;overscroll-behavior:none}
+  /* 同一晚的第二层（同宽伸缩的余量）：`#ui` 的内边距与间距原来是 `3vmin`／`1.8vmin`，
+     vmin 吃的是「宽高中的小者」——视口一矮，它们跟着缩，行高就变几 px，左栏照样在动。
+     ⇒ 这一档改用 vw（只随宽度变；转屏改宽才是真变化）。系数按 1194 宽回算：
+     2.1vw ≈ 25.07px（原 3vmin@1194×834 = 25.02），1.26vw ≈ 15.04px（原 15.01）。 */
+  #ui{padding:clamp(12px,2.1vw,28px);gap:clamp(10px,1.26vw,18px)}
+  /* 第三层：全局字号 --fs 也是 vmin（`1.55vmin`）。字号一动，顶栏两条（em 定高）跟着矮，
+     1fr 行把它吃回来——实测视口矮 44px，左栏反而长 4px，正好是两道 em 高的差。
+     ⇒ 这一档按宽算：1.08vw@1194 = 12.9px，与原来 1.55vmin@1194×834 的 12.93 对齐。 */
+  :root{--fs:clamp(11px,1.08vw,15px)}
+}
 /* 底部安全区：内容不许压在 home indicator 那条横线上（桌面分支才有意义，窄屏分支自带 padding）。 */
 @supports(padding:max(0px)){
   #ui{padding-bottom:calc(clamp(12px,3vmin,28px) + env(safe-area-inset-bottom,0px))}
@@ -2807,6 +2831,9 @@ void main(){gl_FragColor=vec4(texture2D(uScene,vUv).rgb+texture2D(uB1,vUv).rgb*u
      缺的正是转屏后那一拍。 */
   var rzTimer=0;
   function resizeSettled(){
+    /* 工具栏伸缩不是转屏：滚动页面时 iOS 会连发 resize，若照单全收，就是滚一下重排三次 canvas（闪），
+       还顺手把 --stage-h 改成新的可视高度（左栏跟着呼吸）。拦在这里，见 makePanGuard 的判据。 */
+    if(panCanvas())return;
     resize();
     clearTimeout(rzTimer);
     rzTimer=setTimeout(resize,120);
@@ -2821,12 +2848,38 @@ void main(){gl_FragColor=vec4(texture2D(uScene,vUv).rgb+texture2D(uB1,vUv).rgb*u
 })();
 
 /* ── 数据层：只读轮询 ── */
+/* ── 视口守卫（2026-12-01 移动端）：滚动不该让舞台「呼吸」 ──
+   用户报「手指滑动页面右侧，左侧容器高度跟着变」。链条是：iOS 滚动 → 工具栏/地址栏伸缩 →
+   visualViewport.resize 连发 → 既重排背景 canvas，又把 --stage-h 写成新的可视高度 →
+   #ui 的 grid 第三行（1fr）重算 → 左栏 #log 高度跳。
+   ⛔ 舞台是「装内容的盘」，不该跟着工具条伸缩；判据：宽度没变 且 高度变化 < 150px 就是工具条在动
+   （iOS 工具栏+地址栏合计 ≤110px；转屏必改宽度，分屏也改宽度），触摸设备才启用——
+   桌面上拖窗口边缘是真变化，照常重算。
+   ⚠ 两个使用者各持一份 last：共用一份的话，先判的那个把 last 更新掉，后判的就把同一件事认成真变化。 */
+function makePanGuard(){
+  var coarse=(navigator.maxTouchPoints||0)>0;
+  var lastW=0,lastH=0;
+  return function toolbarPan(){
+    var w=Math.round(window.innerWidth||0);
+    var vv=window.visualViewport;
+    var h=Math.round((vv&&vv.height)||window.innerHeight||0);
+    if(!h||!w)return false;
+    if(!lastH){lastW=w;lastH=h;return false;}
+    var pan=coarse&&w===lastW&&Math.abs(h-lastH)<150;
+    if(!pan){lastW=w;lastH=h;}
+    return pan;
+  };
+}
+var panCanvas=makePanGuard(),panStage=makePanGuard();
+
 /* 舞台高度跟随可视视口（2026-12-01，iPad 独立网页应用的黑边）。
    visualViewport 在 iOS 上才是「人真正看见的那块」；没有它就退回 innerHeight。
-   ⛔ 不写 document.documentElement.clientHeight：独立应用里它停在首次布局的高度。 */
+   ⛔ 不写 document.documentElement.clientHeight：独立应用里它停在首次布局的高度。
+   ⛔ 也不挂 visualViewport.scroll：滚动只改偏移，不改可见区高度，跟着它只会把工具条伸缩算成尺寸变化。 */
 (function syncStageH(){
   var root=document.documentElement;
   function set(){
+    if(panStage())return;
     var vv=window.visualViewport;
     var h=Math.round((vv&&vv.height)||window.innerHeight||0);
     if(h>0)root.style.setProperty('--stage-h',h+'px');
@@ -2834,7 +2887,7 @@ void main(){gl_FragColor=vec4(texture2D(uScene,vUv).rgb+texture2D(uB1,vUv).rgb*u
   set();
   addEventListener('resize',set);
   addEventListener('orientationchange',function(){setTimeout(set,120);});
-  if(window.visualViewport){visualViewport.addEventListener('resize',set);visualViewport.addEventListener('scroll',set);}
+  if(window.visualViewport)visualViewport.addEventListener('resize',set);
 })();
 
 var BUILD='__BUILD__';
@@ -4331,7 +4384,7 @@ def stop_views(repo=None, port=None, quiet=False):
     请你写入机制，要求调用的 agent 在自行打开检阅完 gui 后，需要自己关闭。」
 
     现场：`reap_stale_views` 只清「仓已不在」或「在临时目录」的——它明确写着
-    「仓仍存在、且不在临时目录的，一律不碰」。于是 agent 打开的真实仓页面（如 ~/<库>）
+    「仓仍存在、且不在临时目录的，一律不碰」。于是 agent 打开的真实仓页面（如技能库根）
     **永远不清**，一整天下来 8870–8878 全被占满。
 
     判据：**谁开的谁关**。`--stop` 是给人/agent 用的显式关法，
