@@ -346,7 +346,7 @@
 - **运行身份闭环**：新增 `runtime_policy.py`，统一 task/episode/run/launch/attempt/decision/event 与 policy version。同 episode 的普通或等签 resume 保留逻辑 run/started_at 并刷新 launch/attempt；checkpoint resume 优先复用 resume plan，watcher 只接受当前 launch 的新终态写入。
 - **交付与自检记账**：commit/land/delivery 分开投影；commit 成功但 land blocked/skipped 报 `partial` 并退出 11，多仓提交与 cherry-pick 每成功一步立即持久化。`selftest.py` 分开 full/sparse 与 KNOWN/SKIPPED/INCONCLUSIVE，任一变体账 INCONCLUSIVE 或运行中源码变化即 fail closed。
 - **受控改进生命周期**：新增 `improvement.py`，把 observed→reproduced→proposed→approved→implementing→shadow→canary→adopted/rejected/reverted 落成 append-only hash-chain，并提供独立 head 锚；approve/adopt 必须来自交互终端、actor=host、host signature 与显式确认，`core_source` 只能记录外部补丁引用。
-- **证据边界与回归**：评审桥在 perch/mcode 与 HTTP provider 发送前统一核对证据覆盖，缺清单、正文、来源或运行边界时本地 abstain、模型调用数为 0。合并主仓后全量回归 CORE 683/683，full 676/676、sparse 7/7，KNOWN/SKIPPED/INCONCLUSIVE 均为 0，源码首尾指纹 `ff994f7df017dc5b85ddbfeba36cbf579f5e826628dbe3f26ef1988cd0b978be`。
+- **证据边界与回归**：评审桥在 perch/本地 CLI 席 与 HTTP provider 发送前统一核对证据覆盖，缺清单、正文、来源或运行边界时本地 abstain、模型调用数为 0。合并主仓后全量回归 CORE 683/683，full 676/676、sparse 7/7，KNOWN/SKIPPED/INCONCLUSIVE 均为 0，源码首尾指纹 `ff994f7df017dc5b85ddbfeba36cbf579f5e826628dbe3f26ef1988cd0b978be`。
 
 ## 未发布 — 2026-11-30（背景水光与荧屏解耦：关屏照亮，但减轻一档）
 
@@ -455,7 +455,7 @@
 - **独立发船**：`run --detach` 以新 session、DEVNULL 和日志启动引擎与监视器，`evidence/launch.json` 保存 PID／命令／日志／状态；登记锁＋真实 PID／run 锁双重查重，终态也不覆盖仍存活的 watcher。健康核对必须看到本轮新写入，不拿旧 `current_run` 或旧终态冒充已发船。
 - **可靠落盘与监听**：`task.json`／`launch.json` 等 JSON 改为同目录临时文件、fsync、保留模式后原子替换；监听容忍缺失／半写 JSON，只把新写入的终态当本轮靠岸，旧终态＋引擎死亡归 `engine_interrupted`。待签字等提前停卡的 `run --json` 也输出已落盘回执，stdout 不再空手。
 - **主动监听**：全部状态变化入 `.aurora/notifications.jsonl`；`watch --follow` 输出状态、待签字、停滞与引擎中断。默认 1800 秒无阶段心跳报停滞，可调；只报告，不判死活或改裁决。
-- **评审证据不再平均稀释**：mcode 证据包升到 120k 字符预算，diff 按 hunk 拆分；本 skill 的 AST 改动函数正文、脚本／测试、交付账依次优先，长块按长度加权并保头尾。61130JA 实测 60 个改动对象时，关键 `parse_review_verdict`／`evaluate_escalation`／`legacy_exit`／修复分支全部进入 92,669 字符提示；文件清单、正文与来源覆盖闸不变。
+- **评审证据不再平均稀释**：本地 CLI 席 证据包升到 120k 字符预算，diff 按 hunk 拆分；本 skill 的 AST 改动函数正文、脚本／测试、交付账依次优先，长块按长度加权并保头尾。61130JA 实测 60 个改动对象时，关键 `parse_review_verdict`／`evaluate_escalation`／`legacy_exit`／修复分支全部进入 92,669 字符提示；文件清单、正文与来源覆盖闸不变。
 - **待签字简报**：首次 `waiting_host_signature` 立即写 `evidence/waiting.md` 并强提醒，列本轮机器闸、改动、票、缺口和签字／续跑／提交命令；按 run/episode/证据指纹去重，简报走 stderr，`run --json` stdout 保持纯 JSON。
 - **断点恢复**：无回执的外层中断只从命令一致的成功实现／修复及其后成功 build/test 活账恢复；build/test 的测试前后指纹均须等于当前工作树且无漂移。恢复只免重跑实现器，其余闸与人工签字照常；证据不足或被改动就重跑实现器。
 - **边界**：不自动签字、commit、push、发布或同步镜像；不删除／放宽既有测试、保护路径或证据边界。新增回归覆盖待签字时序与 JSON 纯度、中断恢复与篡改失效、启动器进程组死亡后的真实 PPID=1 与 PGID=PID（macOS 不拿 `ps sess` 当唯一判据）、活引擎与终态 watcher 重复拒绝、旧终态不冒充新靠岸。
@@ -491,7 +491,7 @@
 ## 未发布 — 2026-11-29（自检隔离、通道根因与协图弹窗收口）
 
 - **全量自检可判定**：同一源树单实例锁；起止源码／文档 SHA256 不同、运行器异常或中断统一 `SELFTEST_INCONCLUSIVE`（exit 3），⛔ 多开重试挑绿。执航号测试改自造卡，发布副本不依赖开发机历史账。
-- **通道错误归因**：Qoder 桥保留 `root_cause`、`upstream_status`、`credential_missing`、`model_called`、`fallback_used`；桥 502 不覆盖上游 401，缺 key 明示尚未真实调用且未回退。
+- **通道错误归因**：本地 IDE 桥 桥保留 `root_cause`、`upstream_status`、`credential_missing`、`model_called`、`fallback_used`；桥 502 不覆盖上游 401，缺 key 明示尚未真实调用且未回退。
 - **协图弹窗**：嵌入模式隐藏内页页头与「返回航海日志」，不再 GUI 套 GUI；协图容器与主 GUI／报告弹窗共用暗色变量、玻璃卡与骨架。
 - **执航胶囊**：移除时钟；船名／航次／耗时强制单行，耗时不可收缩，⛔ 用换行掩盖拥挤。
 - **验证**：隔离副本全量 **493/493**、起止指纹一致；GUI **50/50**；1440／1280／960／390 四宽实测无时钟、全 `nowrap`、耗时在条内；协图可见内页头 0；桥缺 key 回执字段实测齐。
@@ -580,7 +580,7 @@
 
 ## 1.30.59 — 2026-11-28（61128SA 排障：按执行者探活、只读诊断、测试版本身份）
 
-- **水手改 WorkBuddy GLM 档位**：用户称 `oc-wb-glm-5.4`，本机实际引用 `wb/glm-5.4`；`~/.config/aurora/crew.json` 首选与 fix 均改 opencode，保留原 fallback。opencode 不支持 `--cwd`，工作目录由 `run_command(cwd=worktree)` 传入；实测回「在的」、`finish=stop`，天明渡探活按 `landing_unverifiable` 放行记账。
+- **水手改 WorkBuddy GLM 档位**：用户称 `oc-wb-glm-5.4`，本机实际引用 `wb/glm-5.4`；`~/.config/aurora/crew.json` 首选与 fix 均改 通用 CLI 宿主，保留原 fallback。通用 CLI 宿主 不支持 `--cwd`，工作目录由 `run_command(cwd=worktree)` 传入；实测回「在的」、`finish=stop`，天明渡探活按 `landing_unverifiable` 放行记账。
 
 - **按本轮执行者探活**：`implementer=host` 且交接单已在，或 `can_skip_implement=True` 时，sailor 不执行也不深探／fallback；记 `skipped=True, ok=None, reason`，实际评审席仍走原闸。旧日志两轮各等至少 150 秒，新定向卡水手探活 0 次、评审照跑。
 - **doctor 真只读**：不再创建 `.aurora` 与探针文件；权限只报现有目录的 `os.access`。可选增强复用真实 `crew_harness.detect_harnesses()`，⛔ 不虚构 rich 渲染、不把 CLI 在册当模型可用。
@@ -595,12 +595,12 @@
 
 ## 1.30.58 — 2026-11-28（水手回落链接受 landing_unverifiable）
 
-- **用户令**：水手探活失败时改派 `loomy-gml-flash` 再开船。实测 `loomy-gml-flash` 不是 perch 的合法
-  模型名；本地 AI 通道里对应的是 **`loomy186/GLM Flash 档位`**（经 opencode，x0.8 档）。
-- **实测**：`opencode run ... --model loomy186/GLM Flash 档位 --standalone --auto --format json`
+- **用户令**：水手探活失败时改派 `GUI 通道-gml-flash` 再开船。实测 `GUI 通道-gml-flash` 不是 perch 的合法
+  模型名；本地 AI 通道里对应的是 **`GUI 通道二号/GLM Flash 档位`**（经 通用 CLI 宿主，x0.8 档）。
+- **实测**：`通用 CLI 宿主 run ... --model GUI 通道二号/GLM Flash 档位 --standalone --auto --format json`
   回「在的」、`finish=stop`，冷启约 100s。⛔ 必须带 `--standalone --auto`，否则 headless 停在权限门。
 - **配置**：`~/.config/aurora/crew.json` 的 `sailor.fallback` 加这一条。
-- **修的真缺口**：`resolve_fallback` 只认 `ok is True`，而 opencode 回执不带模型身份 ⇒
+- **修的真缺口**：`resolve_fallback` 只认 `ok is True`，而 通用 CLI 宿主 回执不带模型身份 ⇒
   `probe_role` 返 `ok=None + unverifiable` ⇒ 回落链**永远判 no_channel**，配了也白配。
   现在 `landing_unverifiable` 也算可用，并落 `_fallback_landing_unverifiable` 留痕，⛔ 不冒充「核过落档」。
 - **新增 2 条回归**：unverifiable 算可用／真失败仍判 no_channel。
@@ -767,7 +767,7 @@ changes=0；旧代码的 build/test/goal 全绿不能当交付。两处修复：
 - **旧卡实现器接管**：卡内命令与当前水手不同源时，不预探、不改卡；只有真 step 失败后
   才探当前水手，可用则接管一次并落日志／回执，⛔ 静默换席。fallback 链照旧。
 - 船员真源是 `~/.config/aurora/crew.json`（仓内 `.aurora/crew.json` 只是旧备份）；
-  本次已把真源恢复为水手 perch/auto、大副 mcode MiniMax-M3.1-Flash、船长宿主。
+  本次已把真源恢复为水手 perch/auto、大副 本地 CLI 席 云端模型档位、船长宿主。
 - selftest 新增 3 条回归，**388/388 PASS**。
 
 ## 1.30.50 — 2026-11-28（GUI 地址稳定与「第二次启动不新开」；顺手修 /api/log 的 NameError）
@@ -890,27 +890,27 @@ TTY 闸：committed 的卡用 `clean --task`；`stuck`／`ready_to_commit` 的�
 ② `worktree_dirty_files` 把 `loop.jsonl`／`loop.log` 当未提交改动（`git status` 因 .gitignore 看不见），
 会让干净的卡被判脏而收不掉。
 
-## 1.30.42 — 2026-11-27（mcode 席长提示只能直发 relay；手稿证据不许过白名单）
+## 1.30.42 — 2026-11-27（本地 CLI 席 席长提示只能直发 relay；手稿证据不许过白名单）
 
 真发一张卡（`github-l4st-account-refit-p1`）时撞出的两处硬伤，都是「机制看起来很对、现场必死」那类：
 
-- **mcode 席的长提示通路只有一条是通的**：`mcode exec` 短提示（<30 字）15s 内回话，
+- **本地 CLI 席 席的长提示通路只有一条是通的**：`本地 CLI 席 exec` 短提示（<30 字）15s 内回话，
   但 8k／26k 字符提示必在 60s 后撞 `BYOK provider … upstream error: 502 中转连不上 远端 provider 域名`
   或 `The run failed: BYOK provider …`，重试三次也回不来；**同一段 36k 字符提示直发
-  `:8994` 桥的 `/messages`（Anthropic 形状）只用 4.6s**，响应里还带 `model: MiniMax-M3`。
-  结论落进代码：`ask_mcode()` 默认直发 relay（两次重试 + 明码等待行），relay 连不上且提示 ≤4000
+  `:8994` 桥的 `/messages`（Anthropic 形状）只用 4.6s**，响应里还带 `model: 云端模型档位`。
+  结论落进代码：`ask_本地 CLI 席()` 默认直发 relay（两次重试 + 明码等待行），relay 连不上且提示 ≤4000
   字符才退回 CLI；`--probe` 因此能拿到真模型身份（CLI 时代的 `landing_unverifiable` 保留在兜底分支）。
   ⛔ 长提示退回 CLI 等于明知会 502 还硬等。
 - **「证据瘦身白名单」不许套到手写证据上**：`--evidence auto` 里那套 keep_words 过滤是给
   `ledger.jsonl`／日志去噪的。宿主席写的 `host-notes.md` 是散句（「NOTICE 次行：Copyright (c) 2026 …」），
   一个白名单词都不含 ⇒ 整段被滤掉，评审连吃两轮「证据未提供 LICENSE/NOTICE 正文及提交身份」。
   改成：`evidence/*.md` 里除固定产物（`result.md` 等）外一律**原文追加**、先于过滤后的账本进提示。
-- **12k 预算回退**：为 mcode 缩提示曾经缩到 12000 字符，结果被评审席正当反问「证据被截断」
+- **12k 预算回退**：为 本地 CLI 席 缩提示曾经缩到 12000 字符，结果被评审席正当反问「证据被截断」
   ⇒ 缩预算治不了通路问题，只会把票打回 abstain。relay 既然 36k 都 4.6s，就回到 26000。
 
 自检 338/338 全绿（本轮不改判目语义，只补桥的派发路径）。
 
-## 1.30.41 — 2026-11-27（船长＝宿主、大副＝mcode M3、水手＝Loomy GUI：三席都能落档）
+## 1.30.41 — 2026-11-27（船长＝宿主、大副＝本地 CLI 席 M3、水手＝GUI 通道 GUI：三席都能落档）
 
 船长令换三席，三席各自撞出一条机制缺口，逐条落成代码与判据：
 
@@ -919,21 +919,21 @@ TTY 闸：committed 的卡用 `clean --task`；`stuck`／`ready_to_commit` 的�
   没有签字就投 `abstain` 并打印签字命令；`reviewer_id` 对不上也投 `abstain`（那是「同源自评」的变体）。
   探活走 `--probe` 打 `__AUR_LANDING__`，`_harness_of` 判成 `bridge` ⇒ 与评审桥同一套落档路径。
   ⛔ 不替人判：机器判 pass 就等于把唯一通过权交回给模型。
-- **mcode 复用解禁**（`crew.py`／`review_bridge.py`）：以前 `mcode` 是硬判「401 派不动」。实测：
-  mcode 自己没登录，直连 `<provider>/*` 恒 401；把它配成 custom provider
+- **本地 CLI 席 复用解禁**（`crew.py`／`review_bridge.py`）：以前 `本地 CLI 席` 是硬判「401 派不动」。实测：
+  本地 CLI 席 自己没登录，直连 `<provider>/*` 恒 401；把它配成 custom provider
   （`custom_provider:provider-255348` → 本机 OAuth 桥 `http://127.0.0.1:8994/mavis/api/v1/llm/v1`，
-  吃 MiniMax Code App 的额度）并用 **node@26** 跑，`mcode exec --model …/MiniMax-M3` 真能派活
-  （node22/24 的 better-sqlite3 ABI 对不上）。评审桥新增 `--provider mcode`：走 argv 传提示，
-  ⛔ 不经 shell（`$` 与引号会被切坏）；探活时**model 留空**——mcode 回执不带模型身份，
+  吃 云端模型 Code App 的额度）并用 **node@26** 跑，`本地 CLI 席 exec --model …/云端模型档位` 真能派活
+  （node22/24 的 better-sqlite3 ABI 对不上）。评审桥新增 `--provider 本地 CLI 席`：走 argv 传提示，
+  ⛔ 不经 shell（`$` 与引号会被切坏）；探活时**model 留空**——本地 CLI 席 回执不带模型身份，
   拿命令里的 `--model` 顶账就是 §2.384 的假阳性。
 - **「核不到」单列一态**（`crew.probe`）：`landing_unverifiable` 以前仍被算进 `hard_fail`，
   于是界面打 ✗、探活退 1，与 references/crew.md 的三态表（放行并记账）自相矛盾。
   现在 `ok=None` + `unverifiable`，summary 单列「… 核不到落档 N 席（发船不拦，已记账）」。
-- **水手席**（新件 `scripts/loomy_seat.py`）：Loomy 只有 GUI 入口，真活只能宿主用 computer use
+- **水手席**（新件 `scripts/gui_seat.py`）：GUI 通道 只有 GUI 入口，真活只能宿主用 computer use
   驱动、宿主落盘。该命令显式声明 `AUR_GUI=1`（探活记「待核」），被当实现器调用时**立刻退 3**
   并说明「要发船请把卡写成 `implementer: host`」——⛔ 不静默退 0 让回执写「改动 0 个文件」再一路绿灯。
 - 自检 329 → **338 全绿**：宿主席三态（未签/已签/归属不符）、GUI 水手探活留空、退 3 语义、
-  mcode 判目、桥的 provider 选择表。
+  本地 CLI 席 判目、桥的 provider 选择表。
 
 ## 1.30.40 — 2026-11-27（两张卡都能被监督了吗：命令先编译、路径出仓要说清）
 
@@ -1651,7 +1651,7 @@ jsdom 模拟六种设备——16.7ms 停 60fps、30ms 降 30fps、50ms 降到关
 ## 1.29.3 — 2026-11-26（评审桥：让评审席真看见改动）
 
 **事故**：`lescio-band-p1` 一张卡连触两次「两席 abstain」——perch 说「第三次同一处截断，四个代码文件原文全缺」，
-loomy 回 504/429。人是照着提示改了实现、跑了闸门，票却白花：**不是活没干，是证据没递到**。
+GUI 通道 回 504/429。人是照着提示改了实现、跑了闸门，票却白花：**不是活没干，是证据没递到**。
 逐条查下去是四件事：
 
 1. **整段切**（1.29.1 遗留）：perch 走 CLI 传参，超过上限只能截；早先拼好一整段再 `[:14000]`，
@@ -1662,7 +1662,7 @@ loomy 回 504/429。人是照着提示改了实现、跑了闸门，票却白花
 3. **证据瘦身**：账本同一行常打两遍，全塞进去等于把预算烧在重复行上；改为只留能判条款的行
    （读数/闸门结论/降级/JSON），且 `evidence/` 下**所有**小文本文件都带上——宿主手跑的 live 产物
    （如 `c-degrade.txt`）早先因「只认四个固定文件名」被漏，评审席自然判「无 live 证据」。
-4. **通道情绪**：perch 的 `ok=false + error=…busy…` 和 loomy 的 429/5xx 早先一律记 abstain，
+4. **通道情绪**：perch 的 `ok=false + error=…busy…` 和 GUI 通道 的 429/5xx 早先一律记 abstain，
    看着像评审席不表态。改为**退避重试**（perch 45/90s、HTTP 30/60s），仍失败才 abstain 并写明状态码；
    `--ref <sha>` 新增，供已 commit 的卡评「该提交相对父提交」——早先 commit 后工作区是干净的，
    一张票连 diff 都没有。
@@ -1705,7 +1705,7 @@ loomy 回 504/429。人是照着提示改了实现、跑了闸门，票却白花
 
 **用户令**：「全批。并针对本次天明渡的运行情况，对天明渡做出优化。」
 
-**起因（真事故，两次零落盘）**：`lescio-metrics-p0` 派给水手席（Loomy `loomy156/spark-x2.6` 脑 ＋ `opencode` 手）。
+**起因（真事故，两次零落盘）**：`lescio-metrics-p0` 派给水手席（GUI 通道 `GUI 通道一号/spark-x2.6` 脑 ＋ `通用 CLI 宿主` 手）。
 ① 无 TTY、无 `--auto`：11 分钟 `no_assistant_text`，worktree 零改动；② 伪 TTY ＋ `--auto`（32 号档配方，先在
 `/tmp/oc-test` 冒烟确认能写盘）：跑满 `timeout_seconds=1800` 被 `exit -9`，worktree **仍零改动**。原因是每回合
 约 2 分钟，30 分钟走不到「写文件」那一步 ⇒ 它只能当脑，不能当手。
@@ -1827,7 +1827,7 @@ stderr 是被整条丢掉的，**默认关就等于默认真看不见**，等于
 都不是代码写错，而是**豆包这两个字没被认出来**。
 
 **① harness 不认识豆包。** `crew assign` 四席全部报「不认识的 harness，无法构造探活命令」——
-`_harness_of()` 只认 perch／relay(:8994)／opencode／mcode。补三处：`_harness_of` 认出
+`_harness_of()` 只认 perch／relay(:8994)／通用 CLI 宿主／本地 CLI 席。补三处：`_harness_of` 认出
 `cli-anything-doubao`（包装脚本名必须字面带这个词，探活按命令首个词认人）；`_build_probe_command`
 发最小问；`_landing_from_output` 认豆包回执（只有正文＋「· 用时／后端 applescript」，无 provider/model）
 ⇒ `("doubao","",has_text)`，`probe_model` 放它走 `landing_unverifiable`（记账放行，不当不可用废席位）。
@@ -1925,21 +1925,21 @@ plain 返回空、run_task 源码接入点。自检 201 → 204。
 
 ## 1.23.0 — 2026-11-25（三席换 harness；探活认各自回执；落档不可自证要记不要拦）
 
-**一、三席换人（用户令）。** 大副改 `mcode` 的 M3、二副改 `perch-deepseek-v4.1-flash`、
-水手改 `oc-loomy-spark`。实测三席都能跑，但落档姿势各不相同：
-- 大副 M3：`mcode exec` 本身 401 派不动（本地AI通道 43 号档 §七），唯一可跑姿势是经
+**一、三席换人（用户令）。** 大副改 `本地 CLI 席` 的 M3、二副改 `perch-deepseek-v4.1-flash`、
+水手改 `oc-GUI 通道-spark`。实测三席都能跑，但落档姿势各不相同：
+- 大副 M3：`本地 CLI 席 exec` 本身 401 派不动（本地AI通道 43 号档 §七），唯一可跑姿势是经
   `:8994` relay 直发 Anthropic Messages。命令用 `AUR_PROMPT` 传 prompt、`python3 -c` 内联调用。
 - 二副：perch `--model deepseek-v4.1-flash`，落档 `openrouter/deepseek/deepseek-v4.1-flash`。
-- 水手：opencode `--model loomy156/spark-x2.6`。
+- 水手：通用 CLI 宿主 `--model GUI 通道一号/spark-x2.6`。
 
-**二、`probe_model` 按 harness 分派。** 旧版只认 perch 的 `contextSnapshot`——mcode relay 和
-opencode 的回执形状完全不同，会判假阳性或假阴性。新增 `_harness_of()` 按命令内容识别
-perch／relay／opencode／mcode 四路，各自构造探活命令、各自读落档字段（§2.389「答案在哪个字段」）：
+**二、`probe_model` 按 harness 分派。** 旧版只认 perch 的 `contextSnapshot`——本地 CLI 席 relay 和
+通用 CLI 宿主 的回执形状完全不同，会判假阳性或假阴性。新增 `_harness_of()` 按命令内容识别
+perch／relay／通用 CLI 宿主／本地 CLI 席 四路，各自构造探活命令、各自读落档字段（§2.389「答案在哪个字段」）：
 - relay：评审命令 print 裸正文（票能被 `extract_assistant_text` 抽到），探活时加 `AUR_PROBE=1`
   多打一行 `__AUR_LANDING__{...}` 供落档核验。
-- opencode：实测 `--format json` 的流**不带任何模型身份字段** ⇒ 跑通也只标 `landing_unverifiable`，
+- 通用 CLI 宿主：实测 `--format json` 的流**不带任何模型身份字段** ⇒ 跑通也只标 `landing_unverifiable`，
   ⛔ 不把「命令里写了 --model」当成核过（§2.384）。
-- mcode CLI：探活直说 401 不可用并指向 relay 配方，不真跑。
+- 本地 CLI 席 CLI：探活直说 401 不可用并指向 relay 配方，不真跑。
 
 **三、`landing_unverifiable` 放行但记账。** `needs_reassign` 旧版把所有 `ok:False` 都当「不可用」拦
 run。落档不可自证不是不可用——是「跑通了、有正文，但该 harness 不报身份」。现在单列这类：
@@ -1952,7 +1952,7 @@ run。落档不可自证不是不可用——是「跑通了、有正文，但�
 非贪婪匹配会在 prompt 里转义的 `\"`（评审票 JSON）处提前闭合，留下半截垃圾 ⇒ shell 语法错；
 改用引号跨度定位 `AUR_PROMPT` 的值，只换它、不动 `python3 -c` 的代码。
 
-自检 184 → 190（新增 6 条：harness 识别、relay 落档标记、opencode 不可自证、mcode 401、
+自检 184 → 190（新增 6 条：harness 识别、relay 落档标记、通用 CLI 宿主 不可自证、本地 CLI 席 401、
 转义引号不截断、不可自证放行/真不可用拦）。`crew probe` 三席落档核实，全链通。
 
 ## 1.22.0 — 2026-11-25（跑的时候看得见；票面优先于退出码；静默期也有日志）
@@ -2101,7 +2101,7 @@ about 4d 15h.`——**评审席根本没启动**，产物从头到尾没被审�
 **三、P7 闸补内容扫描。** 第一版只查文件名（`mcp.json`／`.perch`），漏了「内容里的宿主残留」。
 外发件里出现本机绝对路径或宿主配置根，等于把写作者的机器布局带出去——对读者无用，对作者是泄露。
 新增 `scan_host_leaks()`：扫解包后的文本文件，抓 `/Users/<名>/`、`/home/<名>/`、`C:\Users\<名>`、
-`~/.{orca,dsh,copilot,codex,claude,config/opencode}/`。判据是「泄露了写作者的机器布局」而不是
+`~/.{orca,dsh,copilot,codex,claude,config/通用 CLI 宿主}/`。判据是「泄露了写作者的机器布局」而不是
 「出现了斜杠路径」，所以 `/Users/someone/`（测试反例占位符）、`<配置根>`（通用示例）不算；
 `scripts/hooks/install.py`（用法示例）与本闸自身（正则字面量，自指）进白名单。
 首跑抓出 4 处，其中 `CHANGELOG.md` 的 `~/<库>/...` 与 `triggers-and-hooks.md` 的五条宿主配置根是真泄露，已改。
@@ -2555,7 +2555,7 @@ acceptance_commands_missing`）。新手的第一个动作就是抄示例，结�
 
 首读盲判（`blindread.js` ⭢ 两席外部模型无上下文作答，不同家族）：
 
-- 第 1 席（MiniMax）：指到「角色称谓换喻密集」这一具体形状 ⭢ 删 `甲批`／`丙批` 内部代号，首句改成「约束来自卡上的验收命令与人工 commit 门」，说清受谁控制。
+- 第 1 席（云端模型）：指到「角色称谓换喻密集」这一具体形状 ⭢ 删 `甲批`／`丙批` 内部代号，首句改成「约束来自卡上的验收命令与人工 commit 门」，说清受谁控制。
 - 第 2 席（gpt-6.1-sol）：指到「三种可计算的分歧没列举」（读不懂）与「没有它之前不要对外说」这半句（内部口径漏进 README）⭢ 三种触发逐条列名，删那半句。
 - 第 3 席（gpt-6-sol，改后版）：指到「允许路径和保护路径」无主语、「恒 0 的船长让整道闸变装饰」比喻搭不上、「独立测试与审查」是抽象名词清单 ⭢ 三处改成有施事的句子。
 - 按复判规矩只判改动段，⛔ 不全文重跑（那是给评审喂疲劳）。

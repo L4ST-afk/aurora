@@ -25,9 +25,9 @@
 一个会话一个模型 ⇒ 「每席开一个会话」而不是命令行选模型。评审席必须能读本机 worktree：电脑版 App＋「本地电脑」档位＋全部允许。
 回执不带 provider/modelId ⇒ `landing_unverifiable`：放行记账，不冒充核过。详见 `references/doubao-mode.md`。
 
-## opencode 不带模型身份
+## 通用 CLI 宿主 不带模型身份
 
-opencode 的回执不写 provider/modelId，探活标 `landing_unverifiable`：放行但记账，⛔ 不当不可用废掉席位，⛔ 不冒充核过。
+通用 CLI 宿主 的回执不写 provider/modelId，探活标 `landing_unverifiable`：放行但记账，⛔ 不当不可用废掉席位，⛔ 不冒充核过。
 模型声明仍写在角色命令里；`crew show` 打印生效配置时先 `redact_command` 抹掉命令里的凭据。
 
 ## 探活失败给修法（A·B3）

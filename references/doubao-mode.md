@@ -67,7 +67,7 @@
 | 态 | 含义 | 处置 |
 |---|---|---|
 | `ok: true` | 回执里读到了模型名且与声明一致 | 放行 |
-| `landing_unverifiable` | 跑通了，但 harness 回执不带模型身份（opencode／CLI 豆包） | 放行并记账 |
+| `landing_unverifiable` | 跑通了，但 harness 回执不带模型身份（通用 CLI 宿主／CLI 豆包） | 放行并记账 |
 | `needs_gui_probe` | 档位只能由宿主读界面 | 放行并标「待核」，宿主补一轮读标签 |
 | 其它 `ok: false` | 真不可用（找不到 exe、上游 401、超时） | 拦，不许出航 |
 
@@ -86,7 +86,7 @@
 ## 五、降级链
 
 `doubao_gui` 失败 ⇒ 去掉 `AUR_GUI=1` 前缀退回 `doubao`（兜底，记 `landing_unverifiable`）
-⇒ 仍不通就换别家 harness（qoder 桥 `:8993` 的 `qwen4-max`／`deepseek-flash` 是现成的可核替补）
+⇒ 仍不通就换别家 harness（本地 IDE 桥 桥 `:8993` 的 `qwen4-max`／`deepseek-flash` 是现成的可核替补）
 ⇒ 全断则按 `crew.md` 的三态表拦下，不出航。
 
 ⛔ 降级不是换掉证据链：降到 CLI 那一刻起，这一席的档位就只能记「不可自证」。

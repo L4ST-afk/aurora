@@ -138,7 +138,7 @@ references 拆分、判据归位、补自检闸、修死链字面、卡住时换
 | 宿主 | `implementer: "host"` | **不跑命令**。停在 `implementing`、退出码 3，等 `evidence/implement.done.json` 到场后 `run --resume` 续 build/test/评审 |
 | 都没有 | —— | 预检拒 `adapter_missing`（配 `fix:` 提示补哪个字段） |
 
-**为什么要宿主这一态**：`lescio-metrics-p0` 实测，水手席（Loomy 脑 ＋ oc 手）两次 run 都零落盘，第二次跑满
+**为什么要宿主这一态**：`lescio-metrics-p0` 实测，水手席（GUI 通道 脑 ＋ oc 手）两次 run 都零落盘，第二次跑满
 1800s 被 `-9`。它每回合约 2 分钟，30 分钟走不到「写文件」那一步 ⇒ **慢脑当脑，宿主当手**。
 ⛔ 别用「把 timeout 加到 5400」来解决：那是拿钱赌它某回合恰好变快，账单是真的，结论仍不可复现。
 
@@ -189,38 +189,38 @@ python3 <skill>/scripts/host_seat.py --role captain --reviewer-id captain-host \
 
 签字文件：`.aurora/tasks/<id>/evidence/host-verdict.json`（`AURORA_TASK_ID` 定位，逐级上溯找仓）。
 
-## 八、mcode 席（1.30.41）
+## 八、本地 CLI 席 席（1.30.41）
 
-mcode 的可用姿势只有一条，写在这里免得下次重试死路：
+本地 CLI 席 的可用姿势只有一条，写在这里免得下次重试死路：
 
 ```
 provider:  custom_provider:provider-255348
-base-url:  http://127.0.0.1:8994/mavis/api/v1/llm/v1     # 本机 OAuth 桥，吃 MiniMax Code App 的额度
+base-url:  http://127.0.0.1:8994/mavis/api/v1/llm/v1     # 本机 OAuth 桥，吃 云端模型 Code App 的额度
 node:      /opt/homebrew/opt/node@26/bin/node             # node22/24 起不来（better-sqlite3 ABI）
-调用:      node26 cli.js exec --cwd <dir> --prompt-mode work --model custom_provider:.../MiniMax-M3 "<提示>"
+调用:      node26 cli.js exec --cwd <dir> --prompt-mode work --model custom_provider:.../云端模型档位 "<提示>"
 ```
 
-- ⛔ 直连 `minimax/*` 恒 401（mcode 自己没登录）；⛔ 用 `mcode login` 之外的方式假装登录。
-- 评审走桥：`review_bridge.py --provider mcode --model MiniMax-M3 …`（提示走 argv，不经 shell）。
+- ⛔ 直连 `云端 provider/*` 恒 401（本地 CLI 席 自己没登录）；⛔ 用 `本地 CLI 席 login` 之外的方式假装登录。
+- 评审走桥：`review_bridge.py --provider 本地 CLI 席 --model 云端模型档位 …`（提示走 argv，不经 shell）。
 - 回执**不带模型身份** ⇒ 探活记 `landing_unverifiable`（放行并记账），⛔ 不写 `ok:true`。
 
-### 8.1 mcode 席的长提示只能直发 relay（2026-11-27 实测，v1.30.42）
+### 8.1 本地 CLI 席 席的长提示只能直发 relay（2026-11-27 实测，v1.30.42）
 
 | 通路 | 提示长度 | 结果 |
 | :--- | :--- | :--- |
-| `mcode exec`（custom provider） | < 30 字 | 15s 内回话（能用） |
-| `mcode exec` | 8k / 26k 字符 | 60s 后 502／`The run failed: BYOK provider`，重试三次不回 |
-| `POST :8994 /mavis/api/v1/llm/v1/messages` | 36k 字符 | **4.6s** 回话，`model` 字段带 `MiniMax-M3` |
+| `本地 CLI 席 exec`（custom provider） | < 30 字 | 15s 内回话（能用） |
+| `本地 CLI 席 exec` | 8k / 26k 字符 | 60s 后 502／`The run failed: BYOK provider`，重试三次不回 |
+| `POST :8994 /mavis/api/v1/llm/v1/messages` | 36k 字符 | **4.6s** 回话，`model` 字段带 `云端模型档位` |
 
 ⇒ 评审提示 12k 级是常态，默认直发 relay；CLI 只做「relay 挂了 + 提示 ≤4000 字符」的兜底。
-坏的不是桥与额度，是 mcode 那层 BYOK 包装对长 payload 不成立。
+坏的不是桥与额度，是 本地 CLI 席 那层 BYOK 包装对长 payload 不成立。
 
-## 九、Loomy 水手席（`loomy_seat.py`，1.30.41）
+## 九、GUI 通道 水手席（`gui_seat.py`，1.30.41）
 
-Loomy 只有 GUI（`/Applications/Loomy.app`），`loomy156/loomy186` 的云端 POST 实测 90 秒无响应。
-所以这一席的写盘只能由宿主代笔：宿主用 `general_computer_use` 打开 Loomy、下发任务、读回正文，
-再把正文落成文件，并在 `implement.done.json` 的 `why_host` 里写明「脑＝Loomy GLM，手＝宿主」。
-`loomy_seat.py` 被当实现器调用时退 3 并说明原因，⛔ 不静默退 0。
+GUI 通道 只有 GUI（`/Applications/GUI 通道.app`），`GUI 通道一号/GUI 通道二号` 的云端 POST 实测 90 秒无响应。
+所以这一席的写盘只能由宿主代笔：宿主用 `general_computer_use` 打开 GUI 通道、下发任务、读回正文，
+再把正文落成文件，并在 `implement.done.json` 的 `why_host` 里写明「脑＝GUI 通道 GLM，手＝宿主」。
+`gui_seat.py` 被当实现器调用时退 3 并说明原因，⛔ 不静默退 0。
 
 ## 通道降级链（`fallback`，2026-11-28 用户令）
 
