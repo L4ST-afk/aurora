@@ -7974,6 +7974,11 @@ def main():
             "执航号解析：西文船名带空格（dia-shadow 号）也收",
             _refs2.get("vessels") == ["dia-shadow"] and _refs2.get("voyages") == [],
         )
+        _refs3 = _aur_mod.parse_sailing_refs("（61128VAA） 61128VZ 261128VF 61128VAAA x61128VAA")
+        total += 1; passed += test(
+            "brief accepts two-letter voyage sequences without matching partial identifiers",
+            _refs3["voyages"] == ["61128VAA", "61128VZ", "261128VF"],
+        )
         # 对卡：自造最小账本，⛔ 不依赖开发机真仓里的某张历史卡（发布副本也能跑）。
         _real_repo = Path(tempfile.mkdtemp(prefix="aurora-sailing-refs-"))
         _ref_dir = _real_repo / ".aurora" / "tasks" / "mutual-learning-operations-p1"
@@ -7995,6 +8000,18 @@ def main():
             "执航号对卡：船号去空格模糊命中（荣新号→荣新 号）",
             len(_hits2) == 1 and _hits2[0]["task_id"] == "mutual-learning-operations-p1",
         )
+        # 固定第 27 张的航次号，避免测试建卡过程跨整点。
+        _long_dir = _real_repo / ".aurora" / "tasks" / "batch-27"
+        write(_long_dir / "task.json", json.dumps({
+            "id": "batch-27", "state": "pending", "voyage_code": "61128VAA",
+        }))
+        _long_status = run(_real_repo, "status", "--task", "batch-27", "--json")
+        _long_code = json.loads(_long_status.stdout)["voyage_code"]
+        _long_brief = run(_real_repo, "brief", "--ref", f"查询航次（{_long_code}）")
+        total += 1; passed += test(
+            "brief resolves the extended voyage code shown by status to the same task",
+            _long_brief.returncode == 0 and "batch-27" in _long_brief.stdout,
+        )
         # 钩子：简报注入不拦流程、无线索时不注入
         import importlib.util as _ilu
         _spec = _ilu.spec_from_file_location(
@@ -8007,7 +8024,7 @@ def main():
             and _guard.sailing_brief("帮我看看代码", repo=_real_repo) is None,
         )
     except Exception as exc:  # noqa: BLE001
-        total += 5; FAILED_NAMES.append("执航号入口不可用：%s" % exc)
+        total += 7; FAILED_NAMES.append("执航号入口不可用：%s" % exc)
 
     # (h27j) 评审不得拿自己上一轮的 verdict 当证据（2026-11-28，浮龟卡六轮循环）。
     #        result.md 里有 `- Reviews: FAIL`，那是引擎把**上一轮评审结论**写进报告；

@@ -4003,8 +4003,8 @@ def status(repo, task_id, as_json=False, voice=None):
 # ⛔ 判据只认唯一命中：解析出多张卡时不猜，列候选让人挑（「轻微重复」的航次号
 #    在不同仓库同时存在是预期内的，跨仓解析不是本件的活）。
 
-# 航次号形状：5-7 位，年份末位+月日+小时字母+序号字母，如 61128VF／61126XA。
-_VOYAGE_REF_RE = re.compile(r"\b(\d{5,6}[A-Z]{1,2})\b")
+# 同小时第 27 张起序号为两位，如 61128VAA。保留原有六位数字引用的匹配范围。
+_VOYAGE_REF_RE = re.compile(r"\b(\d{5}[A-Z]{1,3}|\d{6}[A-Z]{1,2})\b")
 # 船号形状：以「号」结尾的短名（荣新号／dia-shadow 号／北辰 号），容忍中间空格。
 _VESSEL_REF_RE = re.compile(r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z\-]{0,11}?)\s*号")
 
