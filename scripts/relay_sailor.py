@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""天明渡水手席 · MiniMax-M3.1-Flash 经 :8994 relay 直派。
+"""天明渡水手席 · 本机 relay 直派（Anthropic Messages 形状）。
 
 为什么有这个脚本（2026-11-27）：
-- `mcode` CLI 的 401 到 11-25 仍未定位（本地AI通道 43 号档 §七：login 认已登录、auth-state 未过期、
-  三种改法全试过仍 401）。⛔ 别再试修 mcode。
-- 但同一模型 `MiniMax-M3.1-Flash` 经 `:8994` relay 直派是通的（实测 1.4 s 回话、end_turn）。
-- relay 是**纯补全端点**：没有工具能力。所以水手席在这里只能「提名/出稿」，不能改文件、不能 curl 自证。
-  ⇒ 事实性清单的核实必须由宿主席做（见 host-notes.md 水手席补席段的判据）。
+- CLI 席的 401 至今未定位（登录态看着是好的，几种改法都试过）。
+- 同一个模型经**本机 relay** 直派是通的（实测 1.4 s 回话、end_turn）。
+- relay 是**纯补全端点**：没有工具能力。所以水手席在这里只能「提名/出稿」，
+  不能改文件、不能 curl 自证。⇒ 事实性清单的核实必须由宿主席做
+  （见 host-notes.md 水手席补席段的判据）。
+
+端点／模型／健康口一律读本机 `~/.aurora/channels.json` 的 `cli` 段，
+仓里不写端口与厂商名；可用 `AUR_RELAY_MODEL` 覆盖模型、`--endpoint/--model` 临时改。
 
 调用契约（对齐 crew.py 的 relay 范式）：
     提示词走环境变量 `AUR_PROMPT`（不是命令行参数，避免含空格/引号的长串被拆坏）。
-    末行输出 `__AUR_LANDING__{"model":"MiniMax-M3.1-Flash"}` 供探活读落档字段。
+    末行输出 `__AUR_LANDING__{"model":"<模型>"}` 供探活读落档字段。
 
 用法：
     AUR_PROMPT="你的提示词" python3 relay_sailor.py [--max-tokens 12000]
@@ -29,9 +32,20 @@ import sys
 import urllib.error
 import urllib.request
 
-HEALTH = "http://127.0.0.1:8994/health"
-ENDPOINT = "http://127.0.0.1:8994/mavis/api/v1/llm/v1/messages"
-MODEL = "MiniMax-M3.1-Flash"
+import channels  # noqa: E402  （与 crew 同目录，运行时应已在 sys.path）
+
+_CLI = channels.cli_spec()
+RELAY = str(_CLI.get("relay") or "")
+# 健康口挂在 relay 的站点根上：有显式配置用配置，否则从 relay 路径里退到 scheme://host:port
+HEALTH = str(_CLI.get("relay_health") or "")
+if not HEALTH and RELAY:
+    from urllib.parse import urlsplit
+
+    _u = urlsplit(RELAY)
+    if _u.scheme and _u.netloc:
+        HEALTH = f"{_u.scheme}://{_u.netloc}/health"
+ENDPOINT = RELAY
+MODEL = os.environ.get("AUR_RELAY_MODEL") or str(_CLI.get("model") or "")
 
 
 def check_health(min_minutes=5):
@@ -47,7 +61,7 @@ def check_health(min_minutes=5):
         return None
     left = d.get("token_expires_in_min")
     if isinstance(left, (int, float)) and left < min_minutes:
-        print(f"token 只剩 {left:.0f} 分钟，先打开 MiniMax Code 让它自己刷新", file=sys.stderr)
+        print(f"token 只剩 {left:.0f} 分钟，先打开那个 App 让它自己刷新 token", file=sys.stderr)
         return None
     return d
 

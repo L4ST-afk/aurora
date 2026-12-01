@@ -48,7 +48,9 @@
 """
 from __future__ import annotations
 
+import channels
 import json
+import os
 import re
 import shlex
 import shutil
@@ -300,7 +302,7 @@ def probe_role(slot: dict) -> dict:
         if model_result.get("landing_unverifiable"):
             # 「跑通了、落档核不到」既不是 ✓ 也不是 ✗（1.30.41）：references/crew.md 的
             # 三态表写的是「放行并记账」，而 probe() 只按 ok is False 收硬失败 ⇒ 界面打 ✗。
-            # mcode 席就是这种：回执不带模型身份。这里同样改成 ok=None + unverifiable。
+            # 纯正文的执行器就是这种：回执不带模型身份。这里同样改成 ok=None + unverifiable。
             result["ok"] = None
             result["unverifiable"] = True
             result["reason"] = model_result.get("reason", "落档无法自证")
@@ -513,52 +515,70 @@ def _run_streaming(cmd: str, timeout: int, label: str, quiet: bool = True) -> tu
     return "".join(out_buf), "".join(err_buf), proc.returncode
 
 
+# 档位词：声明成「让 CLI 自己挑」的写法。本机配置里各执行器的 `tiers` 并进来，
+# 再并一组各家通用的档位词——仓里只放通用词，不点厂商。
+GENERIC_TIER_WORDS = ("auto", "default", "standard", "standard 1m", "pro", "pro 1m",
+                      "max", "high", "medium", "low")
+
+
+def _tier_words() -> set[str]:
+    words = {w.lower() for w in GENERIC_TIER_WORDS}
+    for spec in (channels.harness_table() or {}).values():
+        for tier in (spec.get("tiers") or []) if isinstance(spec, dict) else []:
+            words.add(str(tier).strip().lower())
+    return words
+
+
+def _kind_of(harness: str) -> str:
+    """外部执行器的回执形状：`json_snapshot`／`json_cli`／`plain`／`marked`。
+
+    形状表不在仓里：每个执行器的形状、以及它叫什么，写在本机
+    `~/.aurora/channels.json` 的 `harnesses` 段（键＝可执行文件名）。
+    仓里只剩「怎么读这四种形状」，不剩「你是谁」。
+    """
+    entry = channels.harness_table().get(harness) or {}
+    return str(entry.get("kind") or "")
+
+
 def _harness_of(command: str) -> str:
-    """判一条角色命令走哪个 harness。⛔ 按命令内容判，不按声明的 model 猜。
+    """判一条角色命令走哪个执行器。⛔ 按命令内容判，不按声明的 model 猜。
 
-    三种（2026-11-25 加，用户令「大副 mcode m3／二副 perch ds-flash／水手 oc spark」）：
-    - perch：`perch run ... --json`，落档在 `contextSnapshot.provider/modelId`。
-    - relay：`python3 ... 8994/mavis/.../messages`，MiniMax M3 经 :8994 直发
-      （mcode CLI 本身 401，唯一可跑姿势见本地AI通道 43 号档 §七）。回执是 Anthropic
-      Messages 形状，`model` 字段即落档。
-    - opencode：`opencode run --model ... --format json`，落档在 JSON 行的
-      `part`／`modelID` 或命令里的 `--model`（见 26/21 号档）。
-
-    ⛔ 判据只认命令里真实出现的执行器，不认角色名——大副也可能用 perch。
+    顺序即优先级：
+    1. 本仓自带的三种壳：GUI 席（`AUR_GUI=1`）、评审桥／宿主席（命令本身就是脚本）、
+       本机 relay（直发 :8994 的 messages 形状）。
+    2. 本机配置里的执行器表：取命令里出现的第一个可执行文件名去表里查。
+    3. 豆包桌面 CLI。
+    认不出就返回 `unknown`，⛔ 猜一个。
     """
     cmd = (command or "").strip()
     if "AUR_GUI=1" in cmd:
-        # 豆包 GUI 席（2026-11-26 加，「豆包模式」）：一席一会话，档位在界面里选，
-        # 因此同一台豆包能同时跑 Kimi Pro 与「自动」两档（CLI 那条路只有全局一档）。
-        # 判据看环境变量前缀 `AUR_GUI=1`；命令本体仍是 `cli-anything-doubao ask`，
-        # 这样浅探活查可执行文件、断网降级都还能走 CLI，不会因为界面卡住而整席失效。
+        # GUI 席：一席一会话，档位在界面里选；判据只看环境变量前缀。
         return "doubao_gui"
     if "review_bridge.py" in cmd or "host_seat.py" in cmd:
-        # 评审桥席（2026-11-27 加）：命令自己就是桥，探活走 `--probe`，
-        # 落档由桥打印 __AUR_LANDING__（⛔ 不读命令里的 --model）。
-        # 宿主席（1.30.41）同形状：`host_seat.py --probe` 也打 __AUR_LANDING__，
-        # 报 provider=host／model=宿主——它不是模型，是「票由人签」这个事实。
+        # 评审桥／宿主席：命令本身是桥，落档由桥打印 `__AUR_LANDING__`。
         return "bridge"
-    if re.search(r"(^|[\s;&|/])perch(\.exe)?\s", cmd + " "):
-        return "perch"
-    if "8993" in cmd and ("chat/completions" in cmd or "/v1/" in cmd):
-        # qoder 桥（OpenAI 形状，2026-11-26 加）：本机 :8993，实点 Qwen4-Max／
-        # DeepSeek-Flash／Qwen3.8-Flash 三档。落档由命令在 AUR_PROBE=1 时自己打
-        # `__AUR_LANDING__{"provider":"qoder","model":"..."}`，⛔ 不从命令里写的
-        # --model／"model": 读——那正是「写了就当中了」的假阳性。
-        return "qoder"
-    if "8994" in cmd and ("messages" in cmd or "mavis" in cmd):
+    # 直发端点：只认本机配置里出现过的主机/端口（仓里不写 8993／8994 这类指纹）。
+    relay = str(channels.cli_spec().get("relay") or "")
+    relay_host = relay.split("://")[-1].split("/")[0]
+    if relay_host and relay_host in cmd and ("messages" in cmd or "mavis" in cmd):
         return "relay"
-    if re.search(r"(^|[\s;&|/])opencode(\.exe)?\s", cmd + " "):
-        return "opencode"
-    if re.search(r"(^|[\s;&|/])mcode(\.exe)?\s", cmd + " "):
-        # mcode 席（1.30.41 改判）：不再是「一律 401 派不动」——经本机 OAuth 桥
-        # （:8994，吃 App 额度）配成 custom provider 后 node@26 可派活；
-        # 回执不带模型身份 ⇒ 判 landing_unverifiable（放行记账），由 _probe_mcode 真跑。
-        return "mcode"
+    for _ident in channels.channel_ids():
+        _ep = str(channels.endpoint(_ident) or "")
+        _host = _ep.split("://")[-1].split("/")[0]
+        if _host and _host in cmd and ("chat/completions" in cmd or "/v1/" in cmd):
+            # 本机回环上的 OpenAI 形状桥：形状与评审桥同（读 `__AUR_LANDING__`）。
+            return "bridge"
     if re.search(r"(^|[\s;&|/])cli-anything-doubao", cmd + " "):
-        # 豆包桌面 harness（2026-11-26 加）：`cli-anything-doubao ask --mode work <提示>`。
-        # 回执只有正文与用时，**不带模型身份字段** ⇒ 只能标 landing_unverifiable。
+        # 豆包桌面 CLI：回执只有正文与用时，不带模型身份 ⇒ landing_unverifiable。
+        # 先于表判：本机表里可能也有它，但两处口径必须一致。
+        return "doubao"
+    table = channels.harness_table()
+    for token in re.split(r"[\s;&|]+", cmd):
+        name = os.path.basename(token.strip("'\""))
+        if name and name in table:
+            return name
+    if re.search(r"(^|[\s;&|/])cli-anything-doubao", cmd + " "):
+        # 豆包桌面 CLI：回执只有正文与用时，不带模型身份 ⇒ landing_unverifiable。
         return "doubao"
     return "unknown"
 
@@ -584,58 +604,41 @@ def _model_ok(actual: str, expect: str) -> bool:
 def _landing_from_output(harness: str, output: str) -> tuple[str, str, bool]:
     """从一次探活输出里读出 (实际 provider, 实际 model, 这一跑成没成)。
 
-    三种 harness 的回执形状不同，⛔ 不共用一套字段假设——这正是 1.22.0
+    回执形状按 `_kind_of()` 分四类读，⛔ 不共用一套字段假设——这正是 1.22.0
     「答案在哪个字段」那条坑（§2.389）。读错字段，再好的比对也是空的。
     """
     text = output or ""
-    if harness == "perch":
-        payload = _extract_json(text)
-        if payload is None:
-            return "", "", False
-        if not payload.get("ok"):
-            return "", "", False
-        snap = payload.get("contextSnapshot") or {}
-        return (str(snap.get("provider") or ""),
-                str(snap.get("modelId") or ""), True)
-    if harness == "relay":
-        # 评审命令 print 裸正文（票能被 extract_assistant_text 抽到）；探活时
-        # _build_probe_command 加 AUR_PROBE=1，内联代码多打一行
-        # `__AUR_LANDING__{"model":"..."}`。只认这行标记，⛔ 不把正文里的 JSON 当落档。
+    kind = _kind_of(harness)
+    if harness in ("bridge", "relay", "doubao_gui"):
+        kind = "marked"
+    elif harness == "doubao":
+        kind = "plain"
+
+    def _marked(default_provider: str):
         for line in reversed(text.splitlines()):
             if line.startswith("__AUR_LANDING__"):
                 try:
                     obj = json.loads(line[len("__AUR_LANDING__"):])
                 except ValueError:
                     return "", "", False
-                return ("minimax", str(obj.get("model") or ""), True)
-        return "", "", False
-    if harness == "bridge":
-        for line in reversed(text.splitlines()):
-            if line.startswith("__AUR_LANDING__"):
-                try:
-                    obj = json.loads(line[len("__AUR_LANDING__"):])
-                except ValueError:
-                    return "", "", False
-                return (str(obj.get("provider") or ""), str(obj.get("model") or ""), True)
-        return "", "", False
-    if harness == "qoder":
-        # qoder 桥：OpenAI 形状回执，`model` 字段由桥原样回（qwen4-max 等）。
-        # 探活时命令多打一行落档标记，provider 由标记给——⛔ 不写死成 minimax。
-        for line in reversed(text.splitlines()):
-            if line.startswith("__AUR_LANDING__"):
-                try:
-                    obj = json.loads(line[len("__AUR_LANDING__"):])
-                except ValueError:
-                    return "", "", False
-                return (str(obj.get("provider") or "qoder"),
+                return (str(obj.get("provider") or default_provider),
                         str(obj.get("model") or ""), True)
         return "", "", False
-    if harness == "opencode":
-        # ⚠️ 实测（2026-11-25）：opencode --format json 的流只有 step_start／text／
-        # step_finish 三类，**不带任何模型身份字段**。所以无法从回执核落档——
-        # ⛔ 不能把「命令里写了 --model」当成「落档核到了」，那是 §2.384 的假阳性。
-        # 这里返回 ran_ok=True（进程跑通、有正文），但 model 留空 ⇒ probe_model 会
-        # 判 landing_unverifiable，如实告诉调用方「这一席跑通了，但落档无法自证」。
+
+    if kind == "json_snapshot":
+        payload = _extract_json(text)
+        if payload is None or not payload.get("ok"):
+            return "", "", False
+        snap = payload.get("contextSnapshot") or {}
+        return (str(snap.get("provider") or ""), str(snap.get("modelId") or ""), True)
+    if kind == "marked":
+        # 桥／relay／GUI 席：正文之外多打一行 `__AUR_LANDING__{…}`，只认这行标记。
+        # relay 没打 provider 时记成 CLI 席（它直发的就是这一席）。
+        return _marked("cli" if harness == "relay" else "")
+    if kind == "json_cli":
+        # 结构化流的 CLI：只有 step/text 之类，不带模型身份。
+        # 跑通＋有正文 ⇒ 进程通了，但 model 留空 ⇒ landing_unverifiable，
+        # ⛔ 不把「命令里写了 --model」当成「落档核到了」（§2.384 的假阳性）。
         has_text = False
         for line in text.splitlines():
             line = line.strip()
@@ -647,69 +650,49 @@ def _landing_from_output(harness: str, output: str) -> tuple[str, str, bool]:
                 continue
             if obj.get("type") == "text" and (obj.get("part") or {}).get("text"):
                 has_text = True
-        return ("opencode", "", has_text)
-    if harness == "doubao_gui":
-        # GUI 席的落档不是「命令说自己用了哪档」，而是「会话头部标签写着哪档」。
-        # 宿主派活后在读回文件末行补一行 `__AUR_LANDING__{"provider":"doubao","model":"<标签>"}`
-        # ⇒ 这里能真核到模型名（比 CLI 那条 landing_unverifiable 强一档）。
-        # ⛔ 没有这一行就老老实实返回 False，不拿 crew.json 里声明的 tier 顶替。
-        for line in reversed(text.splitlines()):
-            if line.startswith("__AUR_LANDING__"):
-                try:
-                    obj = json.loads(line[len("__AUR_LANDING__"):])
-                except ValueError:
-                    return "", "", False
-                return (str(obj.get("provider") or "doubao"),
-                        str(obj.get("model") or ""), True)
-        return "", "", False
-    if harness == "mcode":
-        # mcode 的 stdout 只有正文，没有 provider/modelId（2026-11-27 实测）：
-        # 有正文即已跑通；model 留空 ⇒ probe_model 判 landing_unverifiable。
-        # ⛔ 不拿命令里的 --model 顶账，那是 §2.384 的假阳性。
-        return ("mcode", "", bool(text.strip()))
-    if harness == "doubao":
-        # 豆包 CLI 回执是「答案正文 + 一行『· 用时 …／后端 …』」，没有 provider/model。
-        # 有正文即已跑通；model 留空 ⇒ probe_model 判 landing_unverifiable。
-        # ⛔ 不拿「命令里没写 --model，档位在 App 里」当理由去报 ok:true。
-        has_text = bool(text.strip())
-        return ("doubao", "", has_text)
+        return (harness, "", has_text)
+    if kind == "plain":
+        # 纯正文的执行器：有正文即已跑通；model 留空 ⇒ landing_unverifiable。
+        return (harness, "", bool(text.strip()))
     return "", "", False
 
 
-MCODE_NODE = "/opt/homebrew/opt/node@26/bin/node"
-MCODE_CLI = "/opt/homebrew/lib/node_modules/@minimax-ai/code/cli.js"
-MCODE_PREFIX = "custom_provider:provider-255348"
+def _probe_cli(declared: dict, timeout: int) -> dict:
+    """本机 CLI 席探活：真派一句最小问，判它能不能把话送出去。
 
-
-def _probe_mcode(declared: dict, timeout: int) -> dict:
-    """mcode 席探活：真派一句最小问，判它能不能把话送出去。
-
-    为什么不再一句「401 派不动」拒掉（1.30.41）：本地 OAuth 桥把 mcode 救了回来，
-    但桥的额度是 App 的，授权不在这儿——所以这里只回答「通不通」，
-    ⛔ 不回答「落档对不对」。后者 mcode 的回执压根不报 ⇒ landing_unverifiable。
+    配方全在本机 `~/.aurora/channels.json` 的 `cli` 段：`node`／`script`／
+    `model_prefix`／`app_key_env`。仓里不写解释器路径、不写模型前缀——
+    这些一写就是把「装在哪、挂哪个 provider」贴出去。
     """
-    if not Path(MCODE_NODE).exists():
-        return {"ok": False, "reason": f"缺 node@26（{MCODE_NODE}）：mcode 在 node22/24 上"
-                                      "因 better-sqlite3 ABI 起不来"}
+    spec = channels.cli_spec()
+    node = str(spec.get("node") or "")
+    script = str(spec.get("script") or "")
+    if not node or not script:
+        return {"ok": False, "reason": "本机没配 CLI 席：请在 ~/.aurora/channels.json 的 "
+                                      "cli.node／cli.script 写明解释器与入口"}
+    if not Path(node).exists():
+        return {"ok": False, "reason": f"解释器不存在（{node}）：这一席要求的运行时没装"}
     model = str(declared.get("model") or "")
-    model_id = model if "/" in model else f"{MCODE_PREFIX}/{model or 'MiniMax-M3'}"
-    cmd = (f'MCODE_APP_KEY="${{MCODE_APP_KEY:-oauth-relay}}" '
-           f'"{MCODE_NODE}" "{MCODE_CLI}" exec --cwd /tmp --prompt-mode work '
+    prefix = str(spec.get("model_prefix") or "")
+    model_id = model if "/" in model else (f"{prefix}/{model}" if prefix else model)
+    key_env = str(spec.get("app_key_env") or "")
+    env_prefix = f'{key_env}="${{{key_env}:-oauth-relay}}" ' if key_env else ""
+    cmd = (f'{env_prefix}"{node}" "{script}" exec --cwd /tmp --prompt-mode work '
            f'--model "{model_id}" "{PROBE_PROMPT}" < /dev/null')
     try:
-        out, err, rc = _run_streaming(cmd, min(timeout, 180), "[mcode] probe")
+        out, err, rc = _run_streaming(cmd, min(timeout, 180), "[cli] probe")
     except subprocess.TimeoutExpired:
-        return {"ok": False, "reason": f"mcode 探活超时（{min(timeout, 180)}s）"}
+        return {"ok": False, "reason": f"CLI 席探活超时（{min(timeout, 180)}s）"}
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "reason": f"mcode 探活起不来：{exc}"}
+        return {"ok": False, "reason": f"CLI 席探活起不来：{exc}"}
     text = (out or "").strip()
     if not text:
         tail = (err or "").strip().splitlines()
-        return {"ok": False, "reason": (f"mcode 探活没回话（rc={rc}）："
+        return {"ok": False, "reason": (f"CLI 席探活没回话（rc={rc}）："
                                         f"{tail[-1][:120] if tail else '无输出'}")}
     return {"ok": False, "landing_unverifiable": True,
-            "provider": "mcode", "model": "",
-            "reason": (f"mcode 回执不带模型身份字段，无法核落档（声明 "
+            "provider": "cli", "model": "",
+            "reason": (f"这一席的回执不带模型身份字段，无法核落档（声明 "
                        f"{declared.get('provider')}/{model}）；这一席跑通了"
                        f"（回话「{text.splitlines()[0][:20]}」），但「落档对不对」不能自证")}
 
@@ -728,12 +711,12 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
         return {"ok": False, "reason": "model 声明缺 provider 或 model"}
 
     harness = _harness_of(command)
-    if harness == "mcode":
-        # 1.30.41：mcode 不再「一律 401 派不动」。2026-11-27 实测，经本机 OAuth 桥
-        # （:8994，吃 MiniMax Code App 的额度）配成 custom provider 之后，
-        # `node@26 cli.js exec --model custom_provider:<id>/MiniMax-M3` 能真派活；
-        # 未登录直连 `minimax/*` 才 401。探活走同一配方。
-        return _probe_mcode(declared, timeout)
+    if _kind_of(harness) == "plain" and channels.cli_spec().get("script"):
+        # 1.30.41：本机 CLI 席不再「一律判不可用」。2026-11-27 实测，经本机 OAuth 桥
+        # （:8994，吃桌面 App 的额度）配成 custom provider 之后，
+        # `node cli.js exec --model <本机 provider 前缀>/<模型>` 能真派活；
+        # 未登录直连厂商模型才 401。探活走同一配方。
+        return _probe_cli(declared, timeout)
     if harness == "unknown":
         return {"ok": False, "reason": "不认识的 harness，无法构造探活命令"}
 
@@ -766,7 +749,7 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
         return {"ok": False, "reason": f"模型探活起不来：{exc}"}
 
     actual_provider, actual_model, ran_ok = _landing_from_output(harness, _out or "")
-    if harness == "perch" and not ran_ok:
+    if _kind_of(harness) == "json_snapshot" and not ran_ok:
         # perch 特有：ok:false 要报原文（上游忙／额度／报错）
         payload = _extract_json(_out or "")
         if payload is not None and not payload.get("ok"):
@@ -777,7 +760,8 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
         hint = head[0][:120] if head else "（无输出）"
         return {"ok": False, "reason": f"探活没回可解析的落档：{hint}"}
 
-    if not actual_model and (harness in ("opencode", "doubao", "mcode") or harness == "bridge"):
+    if not actual_model and _kind_of(harness) in ("plain", "json_cli") or (
+            not actual_model and harness in ("doubao", "bridge")):
         # 跑通了但回执不报模型身份 ⇒ 落档无法自证。⛔ 不报 ok:true 冒充核过。
         return {"ok": False, "landing_unverifiable": True,
                 "reason": (f"{harness} 回执不带模型身份字段，无法核落档 "
@@ -787,6 +771,15 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
 
     if actual_model and _model_ok(actual_model, expect_model):
         return {"ok": True, "provider": actual_provider, "model": actual_model,
+                "gateway": actual_provider if actual_provider != expect_provider else None}
+
+    # 档位声明（2026-12-01 加，用户令「水手改 perch-auto」）：`--model auto/standard/pro`
+    # 本来就是「让 CLI 自己挑」，落档必然是某个具体模型名，⛔ 不能拿它当「没落档」判红——
+    # 那不是通道错，是声明方式不同。判据：**认档位即认它挑的那一个**，同时把实际落档
+    # 记进回执（`tier` + `model`），⛔ 不静默当成点名成功。
+    if actual_model and str(expect_model or "").strip().lower() in _tier_words():
+        return {"ok": True, "provider": actual_provider, "model": actual_model,
+                "tier": str(expect_model).strip(),
                 "gateway": actual_provider if actual_provider != expect_provider else None}
 
     return {
@@ -833,8 +826,8 @@ def _build_probe_command(command: str) -> str | None:
         return ('cli-anything-doubao ask --mode chat '
                 f'"{PROBE_PROMPT}" < /dev/null')
 
-    if harness in ("relay", "qoder"):
-        # relay／qoder 命令：prompt 在 `AUR_PROMPT="..."` 环境变量里，真正的代码在
+    if harness == "relay" or (_kind_of(harness) == "marked" and "AUR_PROMPT=" in cmd):
+        # 直发 relay／标记型命令：prompt 在 `AUR_PROMPT="..."` 环境变量里，真正的代码在
         # `python3 -c '...'`。⛔ 通用逻辑会把 python3 -c 的代码当最长引号串替换掉，
         # 造出 `python3 -c "提示词"` 这种语法错误。这里只换 AUR_PROMPT 的值。
         # ⛔ 用 _top_level_quoted_spans 而不是正则：prompt 里有转义的 \"（评审票 JSON），
@@ -851,8 +844,9 @@ def _build_probe_command(command: str) -> str | None:
                 return "AUR_PROBE=1 " + rebuilt
         return None
 
-    if harness == "opencode":
-        # opencode run --model X ... "<prompt>"：prompt 是位置参数（最长的顶层引号串）。
+    if _kind_of(harness) == "json_cli":
+        # 结构化流的 CLI：`<exe> run --model X ... "<prompt>"`，prompt 是位置参数
+        # （最长的顶层引号串）。
         # ⛔ 不能再追加 --json（已有）；保留 --standalone/--model 原样。
         spans = _top_level_quoted_spans(cmd)
         if spans:
@@ -1065,7 +1059,7 @@ def rotate_on_assign(slot: dict, new_command: str, new_model: dict | None = None
         新首选 = 用户这次指定的
         fallback = [旧首选] + 旧 fallback（各自顺位后移一位）
 
-    上限 FALLBACK_CAP=5：本机活通道就那么几个（perch/opencode/loomy/mcode/qoder），
+    上限 FALLBACK_CAP=5：本机活通道就那么几个（各席一个），
     5 个覆盖不完的说明配置在堆积；超限从**尾部**淘汰——链头是新降位的（最近用过的
     上下文最相关），尾部是最久没轮到的，先走它。
     ⛔ 旧首选与旧 fallback 全等的不重复收（同一命令收两次只会浪费探活次数）。
@@ -1174,8 +1168,8 @@ def resolve_fallback(crew: dict, role: str, probe_result: dict | None = None) ->
             except (OSError, subprocess.SubprocessError) as exc:
                 got = {"ok": False, "reason": f"真跑起不来：{type(exc).__name__}: {exc}"}
         # `landing_unverifiable`（跑通了但回执不带模型身份）也算可用：
-        # opencode／bridge 这类 harness 的回执本来就不报模型 id，若只认 ok is True，
-        # 回落链会永远判 no_channel（2026-11-28 实测：loomy186/GLM-5.3-Flash 真跑回 OK，
+        # 结构化 CLI／bridge 这类执行器的回执本来就不报模型 id，若只认 ok is True，
+        # 回落链会永远判 no_channel（2026-11-28 实测：备用席真跑回 OK，
         # 却因「落档无法自证」被拒）。这里放行并留痕，⛔ 不冒充「核过落档」。
         _unverifiable = bool(got.get("landing_unverifiable") or got.get("unverifiable"))
         if got.get("ok") is True or _unverifiable:
@@ -1324,7 +1318,7 @@ def needs_reassign(crew: dict | None, probe_result: dict | None = None) -> tuple
 
     ⚠️ 2026-11-25 分档（用户令换船员后）：`landing_unverifiable` **不算「不可用」**。
     它说的是「这一席跑通了、有正文，但该 harness 的回执不带模型身份字段，落档无法自证」
-    （opencode 就是这种）。⛔ 把它当不可用去拦 run，等于因为「核不到」而废掉一个能用的席位；
+    （结构化 CLI 就是这种）。⛔ 把它当不可用去拦 run，等于因为「核不到」而废掉一个能用的席位；
     ⛔ 反过来把它当 ok:true，又中了 §2.384「命令里写了 --model 就算核过」的假阳性。
     正确处置：**放行，但把不可自证这件事记进原因列表**，让上层能警告、能记账。
     """

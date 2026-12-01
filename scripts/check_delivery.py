@@ -284,7 +284,7 @@ HOST_LEAK_PATTERNS = [
 SCAN_SUFFIXES = {".md", ".txt", ".json", ".py", ".sh", ".yml", ".yaml", ".toml"}
 
 # 宿主配置根：只认「~/<具体宿主目录>/」，不认泛指的 ~/.local 之类安装位置
-HOST_ROOT_RE = re.compile(r"~/\.(orca|dsh|copilot|codex|claude|config/opencode)/")
+HOST_ROOT_RE = re.compile(r"~/\.(orca|dsh|copilot|codex|claude)/")
 
 # 允许出现宿主配置根的文件：这些是「告诉用户怎么装」的说明书，
 # 里面的 `~/.claude/settings.json` 是给读者用的通用路径，不是作者的本机布局。

@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -20,6 +21,34 @@ LIB_ROOT = SKILL_ROOT.parents[1]
 SKILLS_ROOT = SKILL_ROOT.parent
 AURORA = SKILL_ROOT / "scripts" / "aurora.py"
 SELFTEST_LOCK = SKILL_ROOT / ".aurora-selftest.lock"
+
+# ── 通道夹具（2026-12-01）：自检不读作者本机那份 `~/.aurora/channels.json` ─────────
+# 通道名一律用中性夹具 id（`hx` 结构化流／`hy` 纯正文／`hz` 标记型），真实厂商名与端点
+# 只存在使用者自己机器的配置里。`channels.CONFIG_PATH` 认 `AURORA_CHANNELS_HOME`，
+# 这里指到一个临时目录，测试与作者环境彻底解耦。
+_CHANNEL_HOME = Path(tempfile.mkdtemp(prefix="aurora-channels-"))
+(_CHANNEL_HOME / "channels.json").write_text(json.dumps({
+    "channels": {
+        "ide": {"endpoint": "http://127.0.0.1:9/v1/chat/completions", "auth": {"mode": "none"}},
+        "gui": {"endpoint": "http://127.0.0.1:9/v1/chat/completions", "auth": {"mode": "none"}},
+        "gui2": {"endpoint": "http://127.0.0.1:9/v1/chat/completions", "auth": {"mode": "none"}},
+        "cli": {"endpoint": "http://127.0.0.1:9/messages", "auth": {"mode": "none"}},
+    },
+    "cli": {"node": "/bin/echo", "script": "/bin/echo",
+            "model_prefix": "custom_provider:selftest",
+            "relay": "http://127.0.0.1:9/messages",
+            "relay_health": "http://127.0.0.1:9/health",
+            "app_key_env": "AURORA_TEST_APP_KEY", "app_key": "selftest"},
+    "harnesses": {
+        "perch": {"kind": "json_snapshot", "name": "Perch CLI",
+                  "tiers": ["standard", "standard 1m", "pro", "pro 1m", "auto"]},
+        "hx": {"kind": "json_cli", "name": "夹具·结构化流"},
+        "hy": {"kind": "plain", "name": "夹具·纯正文"},
+        "hz": {"kind": "marked", "name": "夹具·标记型"},
+        "cli-anything-doubao": {"kind": "cli", "name": "豆包 CLI"},
+    },
+}, ensure_ascii=False), encoding="utf-8")
+os.environ["AURORA_CHANNELS_HOME"] = str(_CHANNEL_HOME)
 
 
 def source_fingerprint():
@@ -2685,11 +2714,11 @@ def main():
             rp = repo / ".aurora" / "tasks" / card["id"] / "evidence" / "receipt.json"
             return r, (json.loads(rp.read_text()) if rp.exists() else {})
 
-        SAILOR = {"provider": "loomy156", "model": "spark-x2.6"}
+        SAILOR = {"provider": "gui", "model": "sp-x2"}
         OTHER = [
-            {"provider": "loomy156", "model": "qwen3.8-flash"},
-            {"provider": "minimax-app", "model": "MiniMax-M3.1-Flash"},
-            {"provider": "loomy156", "model": "GLM-5.3-Flash"},
+            {"provider": "gui", "model": "qw-3.8"},
+            {"provider": "cli-app", "model": "mx-3.1"},
+            {"provider": "gui", "model": "gl-5.3"},
         ]
 
         # ① 3-0：三席全过、身份各异 ⇒ 放行
@@ -4834,63 +4863,64 @@ def main():
     )
 
     # (h21) 三种 harness 探活（2026-11-25 加，用户令换船员）：
-    #       大副 mcode-M3 走 :8994 relay、二副 perch ds-flash、水手 oc spark。
+    #       大副 cli-M3 走 :8994 relay、二副 perch ds-flash、水手 oc spark。
     #       ⛔ 探活只认各自回执的落档字段，不共用 perch 的 contextSnapshot 假设。
+    _relay_ep = json.loads((_CHANNEL_HOME / "channels.json").read_text(encoding="utf-8"))["cli"]["relay"]
     relay_cmd = ('AUR_PROMPT="你是评审席" python3 -c \'import json,urllib.request;'
-                 'urllib.request.urlopen("http://127.0.0.1:8994/mavis/api/v1/llm/v1/messages")\'')
-    oc_cmd = 'opencode run --standalone --model loomy156/spark-x2.6 --format json "做事"'
-    perch_cmd = 'perch run "做事" --model deepseek-v4.1-flash --json'
-    mcode_cmd = 'mcode exec --model minimax/MiniMax-M3 "做事"'
+                 f'urllib.request.urlopen("{_relay_ep}")\'')
+    oc_cmd = 'hx run --standalone --model gui/sp-x2 --format json "做事"'
+    perch_cmd = 'perch run "做事" --model ds-v4.1-flash --json'
+    cli_cmd = 'hy exec --model cli/mx-3 "做事"'
     total += 1; passed += test(
         "harness is detected from command content, not role name or declared model",
         crewmod._harness_of(relay_cmd) == "relay"
-        and crewmod._harness_of(oc_cmd) == "opencode"
+        and crewmod._harness_of(oc_cmd) == "hx"
         and crewmod._harness_of(perch_cmd) == "perch"
-        and crewmod._harness_of(mcode_cmd) == "mcode"
+        and crewmod._harness_of(cli_cmd) == "hy"
     )
     # relay 落档标记：只认 __AUR_LANDING__ 行，正文里的 JSON 不算
-    relay_out = '在的\n__AUR_LANDING__{"model": "MiniMax-M3"}'
+    relay_out = '在的\n__AUR_LANDING__{"model": "mx-3"}'
     total += 1; passed += test(
         "relay landing is read only from the probe marker line",
-        crewmod._landing_from_output("relay", relay_out) == ("minimax", "MiniMax-M3", True)
-        and crewmod._landing_from_output("relay", '{"model":"MiniMax-M3"}') == ("", "", False)
+        crewmod._landing_from_output("relay", relay_out) == ("cli", "mx-3", True)
+        and crewmod._landing_from_output("relay", '{"model":"mx-3"}') == ("", "", False)
     )
-    # opencode 回执不带模型身份 ⇒ 跑通也标 landing_unverifiable，⛔ 不报 ok:true
+    # hx 回执不带模型身份 ⇒ 跑通也标 landing_unverifiable，⛔ 不报 ok:true
     oc_out = ('{"type":"text","part":{"text":"OK"}}\n'
               '{"type":"step_finish","part":{"reason":"stop"}}')
     orig_stream2 = crewmod._run_streaming
     crewmod._run_streaming = lambda *a, **k: (oc_out, "", 0)
-    r_oc = crewmod.probe_model(oc_cmd, {"provider": "loomy156", "model": "spark-x2.6"})
+    r_oc = crewmod.probe_model(oc_cmd, {"provider": "gui", "model": "sp-x2"})
     crewmod._run_streaming = orig_stream2
     total += 1; passed += test(
-        "opencode that runs but reports no model id is flagged unverifiable, not passed",
+        "hx that runs but reports no model id is flagged unverifiable, not passed",
         r_oc.get("ok") is False and r_oc.get("landing_unverifiable") is True
         and "无法核落档" in (r_oc.get("reason") or "")
     )
-    # 2026-11-28 用户令水手改 wb/glm-5.4：opencode 的工作目录由 run_command(cwd=...)
+    # 2026-11-28 用户令水手改 wb/gl-5.4：hx 的工作目录由 run_command(cwd=...)
     # 传入，⛔ 不支持 perch 的 --cwd。探活命令必须保留新模型且不带这个异 harness 参数。
-    _wb_cmd = ('opencode run "做事" --model wb/glm-5.4 '
+    _wb_cmd = ('hx run "做事" --model wb/gl-5.4 '
                '--standalone --auto --format json < /dev/null')
     _wb_probe = crewmod._build_probe_command(_wb_cmd) or ""
     total += 1; passed += test(
-        "opencode 水手探活保留 wb/glm-5.4，且不混用 perch --cwd",
-        "--model wb/glm-5.4" in _wb_probe and "--cwd" not in _wb_probe
+        "hx 水手探活保留 wb/gl-5.4，且不混用 perch --cwd",
+        "--model wb/gl-5.4" in _wb_probe and "--cwd" not in _wb_probe
         and "--standalone --auto" in _wb_probe,
     )
-    # 1.30.41 改判：mcode 不再「一律 401 报不可用」。经本机 OAuth 桥（:8994）配成
+    # 1.30.41 改判：cli 不再「一律 401 报不可用」。经本机 OAuth 桥（:8994）配成
     # custom provider 后 node@26 可派活；回执不带模型身份 ⇒ 记 landing_unverifiable。
     # ⛔ 这里不真跑网络（自检必须离线、可复算），只钉判据那层。
     total += 1; passed += test(
-        "mcode 不再被判成「一律 401 不可用」：拦路的旧句式已从探活分支里拿掉",
-        "mcode CLI 当前 401" not in (Path(__file__).resolve().parent / "crew.py").read_text(encoding="utf-8")
+        "cli 不再被判成「一律 401 不可用」：拦路的旧句式已从探活分支里拿掉",
+        "cli CLI 当前 401" not in (Path(__file__).resolve().parent / "crew.py").read_text(encoding="utf-8")
     )
     total += 1; passed += test(
-        "mcode 有正文就算跑通、但 model 留空 ⇒ 走 landing_unverifiable（⛔ 不拿命令里的 --model 顶账）",
-        crewmod._landing_from_output("mcode", "大副到位") == ("mcode", "", True)
+        "cli 有正文就算跑通、但 model 留空 ⇒ 走 landing_unverifiable（⛔ 不拿命令里的 --model 顶账）",
+        crewmod._landing_from_output("hy", "大副到位") == ("hy", "", True)
     )
     # relay prompt 含转义 \"（评审票 JSON）时，探活命令只换 AUR_PROMPT，⛔ 不截断
     relay_esc = ('AUR_PROMPT="评审，末行输出 {\\"verdict\\":\\"pass\\"}" '
-                 'python3 -c \'urllib.request.urlopen("http://127.0.0.1:8994/mavis/messages")\'')
+                 f'python3 -c \'urllib.request.urlopen("{_relay_ep}")\'')
     probe_esc = crewmod._build_probe_command(relay_esc) or ""
     total += 1; passed += test(
         "relay probe replaces only AUR_PROMPT even when it contains escaped quotes",
@@ -4987,7 +5017,7 @@ def main():
                 "probe_cache": {"fingerprint": "x", "at": "2026-11-27T00:00:00Z", "ok": False,
                                 "roles": {"captain": {"ok": None, "pending_host": True}}}}
     bad_land = crewmod.landing(bad_crew, "captain",
-                               '在的\n__AUR_LANDING__{"provider":"doubao","model":"GLM-5.3-Flash"}')
+                               '在的\n__AUR_LANDING__{"provider":"doubao","model":"gl-5.3"}')
     no_land = crewmod.landing({"captain": dict(land_crew["captain"])}, "captain", "在的")
     total += 1; passed += test(
         "crew landing writes a verified label, refuses a mismatched one, and never fakes one",
@@ -5503,16 +5533,16 @@ def main():
                                empty.returncode == 3)
 
     # ── 宿主实现模式 + 桥的能力豁免（2026-11-26 加）────────────────────
-    # 事故：水手席（Loomy 脑 + oc 手）两次 run 都零落盘，最后一次跑满 1800s 超时。
+    # 事故：水手席（桌面脑 + CLI 手）两次 run 都零落盘，最后一次跑满 1800s 超时。
     # 于是加两件：卡可声明 implementer=host（循环等交接单，不假装实现成功）；
     # 评审桥不再被 --mode 判据误杀（`--provider perch` 里的 perch 是参数值，不是执行器）。
     sys.path.insert(0, str(SKILL_ROOT / "scripts"))
     import crew as _crew
     bridge_cmd = ("python3 " + str(SKILL_ROOT / "scripts" / "review_bridge.py")
-                  + " --provider perch --model deepseek-v4.1-flash --reviewer-id second --evidence auto")
+                  + " --provider perch --model ds-v4.1-flash --reviewer-id second --evidence auto")
     total += 1; passed += test("capability: review_bridge.py is not mistaken for perch --mode ask",
                                _crew.probe_review_capability(bridge_cmd).get("ok") is True)
-    raw_perch = 'perch run "读一下 diff" --model deepseek-v4.1-flash --json'
+    raw_perch = 'perch run "读一下 diff" --model ds-v4.1-flash --json'
     total += 1; passed += test("capability: a bare perch run without --mode is still refused",
                                _crew.probe_review_capability(raw_perch).get("ok") is False)
 
@@ -5879,7 +5909,7 @@ def main():
     disk_task["implement_command"] = ("python3 -c \"from pathlib import Path;"
                                       "Path('src/disk.txt').write_text('new')\"")
     disk_task["fix_command"] = disk_task["implement_command"]
-    disk_task["sailor_model"] = {"provider": "qoder", "model": "hungerg-free"}
+    disk_task["sailor_model"] = {"provider": "ide", "model": "hg-free"}
     disk_task_path.write_text(json.dumps(disk_task), encoding="utf-8")
     disk_run = run(diskrepo, "run", "--task", "diskcmd")
     disk_receipt = json.loads(
@@ -5892,7 +5922,7 @@ def main():
         disk_run.returncode == 0
         and disk_receipt.get("state") == "ready_to_commit"
         and (diskrepo / ".aurora" / "worktrees" / "diskcmd" / "src" / "disk.txt").is_file()
-        and disk_task["sailor_model"]["provider"] == "qoder",
+        and disk_task["sailor_model"]["provider"] == "ide",
     )
 
     # ── 已知红登记（1.30.6）───────────────────────────────────────────────
@@ -6160,7 +6190,7 @@ def main():
                 f"--reviewer-id {shlex.quote(reviewer_id)}")
 
     captain_vote = reviewer_flag_command("captain-host")
-    mate_vote = reviewer_flag_command("mate-minimax-m31flash")
+    mate_vote = reviewer_flag_command("mate-cli-m31flash")
     majority_defaults = {
         "captain": {"command": captain_vote, "model": {"provider": "host", "model": "captain"}},
         "mate": {"command": mate_vote, "model": {"provider": "api", "model": "mate"}},
@@ -6177,7 +6207,7 @@ def main():
         "majority 卡继承全局两评审席且不降级，审核员 ID 取自命令",
         majority_valid
         and effective_majority["review_commands"] == [captain_vote, mate_vote]
-        and effective_majority["reviewer_ids"] == ["captain-host", "mate-minimax-m31flash"]
+        and effective_majority["reviewer_ids"] == ["captain-host", "mate-cli-m31flash"]
         and effective_majority["reviewer_models"] == [
             {"provider": "host", "model": "captain"},
             {"provider": "api", "model": "mate"},
@@ -6195,7 +6225,7 @@ def main():
         "继承后的审核员 ID 能匹配真实票面，两票都有效",
         inherited_votes["passed"] and inherited_votes["valid_total"] == 2
         and [vote["reviewer_id"] for vote in inherited_votes["votes"]]
-        == ["captain-host", "mate-minimax-m31flash"],
+        == ["captain-host", "mate-cli-m31flash"],
     )
     id_format_task = dict(card_base, id="reviewer-id-formats", approval_policy="majority")
     role_crew.apply_to_task({
@@ -6260,7 +6290,7 @@ def main():
     total += 1; passed += test(
         "评审模型部分缺失时整组省略，不把后席模型错配到前席",
         "reviewer_models" not in partial_model_task
-        and partial_model_task["reviewer_ids"] == ["captain-host", "mate-minimax-m31flash"],
+        and partial_model_task["reviewer_ids"] == ["captain-host", "mate-cli-m31flash"],
     )
 
     # 「这张卡永远 ready 不了」必须收不进来：以前要到花完一轮模型钱才发现
@@ -6960,7 +6990,7 @@ def main():
         and not (Path(_acceptance_only_record["worktree"]) / "src" / "fix-ran.txt").exists(),
     )
 
-    # ── 1.30.41：宿主席／mcode 大副／GUI 水手 三席的机制（2026-11-27 晚）───────────
+    # ── 1.30.41：宿主席／cli 大副／GUI 水手 三席的机制（2026-11-27 晚）───────────
     _sp = subprocess
     import crew as _crewm
     _tmp = tempfile.mkdtemp(prefix="aur-hostseat-")
@@ -7002,16 +7032,16 @@ def main():
         _crewm._harness_of("python3 " + _seat + " --role captain") == "bridge",
     )
     total += 1; passed += test(
-        "mcode 席判目的：落在 opencode/doubao/mcode/bridge 且无模型身份 ⇒ 记 landing_unverifiable"
+        "cli 席判目的：落在 hx/doubao/cli/bridge 且无模型身份 ⇒ 记 landing_unverifiable"
         "（放行记账，⛔ 不置 ok:true 冒充核过）",
-        _crewm._landing_from_output("mcode", "大副到位") == ("mcode", "", True),
+        _crewm._landing_from_output("hy", "大副到位") == ("hy", "", True),
     )
     total += 1; passed += test(
-        "GUI 水手席（loomy GUI）探活只报「待核」不冒充落档：--probe 的 model 必须留空",
+        "GUI 水手席（gui GUI）探活只报「待核」不冒充落档：--probe 的 model 必须留空",
         json.loads(_sp.run(
             [sys.executable, str(Path(__file__).resolve().parent / "gui_seat.py"), "--probe"],
             capture_output=True, text=True,
-            env=dict(os.environ, AUR_TIER="GLM-5.3-Flash")).stdout.split("__AUR_LANDING__")[-1]
+            env=dict(os.environ, AUR_TIER="gl-5.3")).stdout.split("__AUR_LANDING__")[-1]
         )["model"] == "",
     )
     total += 1; passed += test(
@@ -7019,10 +7049,15 @@ def main():
         _sp.run([sys.executable, str(Path(__file__).resolve().parent / "gui_seat.py")],
                        capture_output=True, text=True).returncode == 3,
     )
+    _rb_src = (Path(__file__).resolve().parent / "review_bridge.py").read_text(encoding="utf-8")
+    _rb_help = _sp.run(
+        [sys.executable, str(Path(__file__).resolve().parent / "review_bridge.py"), "--help"],
+        capture_output=True, text=True).stdout
+    _rb_ids = re.findall(r"--provider \{([^}]*)\}", _rb_help)
+    _rb_ids = _rb_ids[0].replace(",", " ").split() if _rb_ids else []
     total += 1; passed += test(
-        "评审桥收 mcode 通道（--provider 选择里有它，⛔ 不是只认 HTTP 那三家）",
-        "mcode" in (Path(__file__).resolve().parent / "review_bridge.py").read_text(encoding="utf-8")
-        .split('choices=[')[1].split(']')[0],
+        "评审桥的 --provider 由通道目录生成，含本机配置的每一个 id（⛔ 不写死厂商名单）",
+        "channels.channel_ids()" in _rb_src and "cli" in _rb_ids,
     )
 
     # (h22) 琐碎失败分诊（2026-11-27 加，用户令「跑完但因为琐碎事项而显示搁浅，
@@ -7423,6 +7458,14 @@ def main():
             and "step_fail_but_delivered" in aurora.STUCK_META
             and "已交付" in aurora.STUCK_META["step_fail_but_delivered"][1],
         )
+        # 2026-12-01 加（用户令「中途角色失效要自动降级」）：空转判死必须与 step_fail 分开，
+        # 否则人看到 step_fail 会去翻代码，而实际是通道在排队。
+        total += 1; passed += test(
+            "空转判死有独立停因 sailor_stall（⛔ 不与 step_fail 混为一谈）",
+            "sailor_stall" in aurora.STUCK_META
+            and "空转" in aurora.STUCK_META["sailor_stall"][1]
+            and aurora.stuck_meta("sailor_stall")["resume_kind"] == "awaiting_agent",
+        )
     except Exception as exc:  # noqa: BLE001
         total += 3; FAILED_NAMES.append("船员 fallback 不可用：%s" % exc)
 
@@ -7717,15 +7760,15 @@ def main():
     except Exception as exc:  # noqa: BLE001
         total += 3; FAILED_NAMES.append("在航仓库身份判据不可用：%s" % exc)
 
-    # (h27i) 回落链接受 landing_unverifiable（2026-11-28 用户令：水手探活失败改 loomy）。
-    #        opencode 回执不带模型身份 ⇒ probe_role 返 ok=None + unverifiable；
+    # (h27i) 回落链接受 landing_unverifiable（2026-11-28 用户令：水手探活失败改 gui）。
+    #        hx 回执不带模型身份 ⇒ probe_role 返 ok=None + unverifiable；
     #        旧版 resolve_fallback 只认 ok is True，于是回落链永远判 no_channel。
     try:
         import crew as _crew_mod
         _fb_crew = {"sailor": {
             "command": "perch run \"x\" --model auto --json",
-            "fallback": [{"command": "opencode run \"x\" --model loomy186/GLM-5.3-Flash",
-                          "model": {"provider": "loomy186", "model": "GLM-5.3-Flash"}}]}}
+            "fallback": [{"command": "hx run \"x\" --model gui2/gl-5.3",
+                          "model": {"provider": "gui2", "model": "gl-5.3"}}]}}
         _orig_probe = _crew_mod.probe_role
         try:
             _crew_mod.probe_role = lambda slot: {
@@ -7736,7 +7779,7 @@ def main():
             total += 1; passed += test(
                 "回落链：landing_unverifiable 也算可用，⛔ 不误判 no_channel",
                 _s.get("_fallback_used") == 1
-                and (_s.get("model") or {}).get("model") == "GLM-5.3-Flash"
+                and (_s.get("model") or {}).get("model") == "gl-5.3"
                 and not _s.get("_no_channel"),
             )
             # 反向：真失败（ok=False 且非 unverifiable）仍判 no_channel
@@ -8118,49 +8161,49 @@ def main():
             and all("sha256:" in row for row in _manifest)
             and "TAIL-14" in _blocks[-1],
         )
-        _mcode_repo = Path(tempfile.mkdtemp(prefix="aurora-review-mcode-"))
-        git(_mcode_repo, "init", "-q")
-        write(_mcode_repo / "large.md", "HEAD-EVIDENCE\n" + ("完整证据\n" * 14000) + "TAIL-EVIDENCE\n")
+        _cli_repo = Path(tempfile.mkdtemp(prefix="aurora-review-cli-"))
+        git(_cli_repo, "init", "-q")
+        write(_cli_repo / "large.md", "HEAD-EVIDENCE\n" + ("完整证据\n" * 14000) + "TAIL-EVIDENCE\n")
         _seen_prompt = []
-        def _fake_mcode(_model, _prompt, _timeout):
+        def _fake_cli(_model, _prompt, _timeout):
             _seen_prompt.append(_prompt)
-            return json.dumps({"reviewer_id": "mate", "verdict": "pass", "reason": "证据齐"}, ensure_ascii=False), "", "MiniMax-M3.1-Flash"
+            return json.dumps({"reviewer_id": "mate", "verdict": "pass", "reason": "证据齐"}, ensure_ascii=False), "", "mx-3.1"
         _old_cwd, _old_argv = os.getcwd(), sys.argv
         try:
-            os.chdir(_mcode_repo)
-            sys.argv = ["review_bridge.py", "--provider", "mcode", "--model", "MiniMax-M3.1-Flash",
+            os.chdir(_cli_repo)
+            sys.argv = ["review_bridge.py", "--provider", "cli", "--model", "mx-3.1",
                         "--reviewer-id", "mate", "--timeout", "300"]
-            with unittest.mock.patch.dict(os.environ, {"AURORA_REPO": str(_mcode_repo), "AURORA_TASK_ID": "",
+            with unittest.mock.patch.dict(os.environ, {"AURORA_REPO": str(_cli_repo), "AURORA_TASK_ID": "",
                                                        "AURORA_RUN_ID": "",
                                                        "AURORA_REPLY": "人类豁免基线计数差集",
                                                        "AURORA_STAGE": "acceptance_review"}), \
-                    unittest.mock.patch.object(_rb_pack, "ask_mcode", side_effect=_fake_mcode):
+                    unittest.mock.patch.object(_rb_pack, "ask_cli", side_effect=_fake_cli):
                 _rb_pack.main()
         finally:
             os.chdir(_old_cwd)
             sys.argv = _old_argv
-        _mcode_prompt = _seen_prompt[0] if _seen_prompt else ""
-        _mcode_checks = {
+        _cli_prompt = _seen_prompt[0] if _seen_prompt else ""
+        _cli_checks = {
             "single": len(_seen_prompt) == 1,
-            "length": 50000 < len(_mcode_prompt) <= 200000,
-            "tail": "TAIL-EVIDENCE" in _mcode_prompt,
-            "reply": "人类豁免基线计数差集" in _mcode_prompt,
-            "reply_order": (_mcode_prompt.find("人类豁免基线计数差集") >= 0
-                            and _mcode_prompt.find("人类豁免基线计数差集")
-                            < _mcode_prompt.find("## 验收条款")),
-            "timing": "## 本轮评审时点" in _mcode_prompt,
-            "timing_caveat": "不得仅因此判 fail" in _mcode_prompt,
-            "later_gates": "本次 pass 不等于放宽或免除后续闸" in _mcode_prompt,
-            "boundary": "## 本轮运行边界" in _mcode_prompt,
-            "run_id": "- run_id：adhoc:no-task" in _mcode_prompt,
-            "fingerprint": "- 评审证据指纹：sha256:" in _mcode_prompt,
-            "historical": "旧轮报告只作历史参考" in _mcode_prompt,
+            "length": 50000 < len(_cli_prompt) <= 200000,
+            "tail": "TAIL-EVIDENCE" in _cli_prompt,
+            "reply": "人类豁免基线计数差集" in _cli_prompt,
+            "reply_order": (_cli_prompt.find("人类豁免基线计数差集") >= 0
+                            and _cli_prompt.find("人类豁免基线计数差集")
+                            < _cli_prompt.find("## 验收条款")),
+            "timing": "## 本轮评审时点" in _cli_prompt,
+            "timing_caveat": "不得仅因此判 fail" in _cli_prompt,
+            "later_gates": "本次 pass 不等于放宽或免除后续闸" in _cli_prompt,
+            "boundary": "## 本轮运行边界" in _cli_prompt,
+            "run_id": "- run_id：adhoc:no-task" in _cli_prompt,
+            "fingerprint": "- 评审证据指纹：sha256:" in _cli_prompt,
+            "historical": "旧轮报告只作历史参考" in _cli_prompt,
         }
-        if not all(_mcode_checks.values()):
-            print("DIAG mcode", len(_seen_prompt), len(_mcode_prompt), _mcode_checks)
+        if not all(_cli_checks.values()):
+            print("DIAG cli", len(_seen_prompt), len(_cli_prompt), _cli_checks)
         total += 1; passed += test(
-            "mcode 实评提示不再锁死 26k：长文件全文进入证据包",
-            all(_mcode_checks.values()),
+            "cli 实评提示不再锁死 26k：长文件全文进入证据包",
+            all(_cli_checks.values()),
         )
         _priority_repo = Path(tempfile.mkdtemp(prefix="aurora-review-priority-"))
         git(_priority_repo, "init", "-q")
@@ -8184,18 +8227,18 @@ def main():
             write(_priority_repo / f"skills/天明渡Aurora/fixtures/file-{_i:02d}.txt", f"new-{_i}\n")
         write(_priority_repo / "large.md", "HEAD-EVIDENCE\n" + ("完整证据\n" * 14000) + "TAIL-EVIDENCE\n")
         _priority_seen = []
-        def _fake_priority_mcode(_model, _prompt, _timeout):
+        def _fake_priority_cli(_model, _prompt, _timeout):
             _priority_seen.append(_prompt)
-            return json.dumps({"reviewer_id": "mate", "verdict": "pass", "reason": "证据齐"}, ensure_ascii=False), "", "MiniMax-M3.1-Flash"
+            return json.dumps({"reviewer_id": "mate", "verdict": "pass", "reason": "证据齐"}, ensure_ascii=False), "", "mx-3.1"
         _old_cwd, _old_argv = os.getcwd(), sys.argv
         try:
             os.chdir(_priority_repo)
-            sys.argv = ["review_bridge.py", "--provider", "mcode", "--model", "MiniMax-M3.1-Flash",
+            sys.argv = ["review_bridge.py", "--provider", "cli", "--model", "mx-3.1",
                         "--reviewer-id", "mate", "--timeout", "300"]
             with unittest.mock.patch.dict(os.environ, {"AURORA_REPO": str(_priority_repo),
                                                        "AURORA_TASK_ID": "", "AURORA_RUN_ID": "",
                                                        "AURORA_REPLY": "", "AURORA_STAGE": "acceptance_review"}), \
-                    unittest.mock.patch.object(_rb_pack, "ask_mcode", side_effect=_fake_priority_mcode):
+                    unittest.mock.patch.object(_rb_pack, "ask_cli", side_effect=_fake_priority_cli):
                 _rb_pack.main()
         finally:
             os.chdir(_old_cwd)
@@ -8203,7 +8246,7 @@ def main():
         _priority_prompt = _priority_seen[0] if _priority_seen else ""
         _priority_manifests = [f"- skills/天明渡Aurora/fixtures/file-{_i:02d}.txt｜" for _i in range(35)]
         total += 1; passed += test(
-            "mcode 超预算证据包保关键脚本首中末 hunk，同时保全部文件清单",
+            "cli 超预算证据包保关键脚本首中末 hunk，同时保全部文件清单",
             len(_priority_seen) == 1 and len(_priority_prompt) <= 120000
             and all(marker in _priority_prompt for marker in
                     ("PARSE_MARKER", "EVAL_MARKER", "REPAIR_MARKER"))
@@ -8296,14 +8339,14 @@ def main():
         )
         _resp = unittest.mock.Mock()
         _resp.read.return_value = json.dumps({
-            "model": "MiniMax-M3.1-Flash", "stop_reason": "end_turn",
+            "model": "mx-3.1", "stop_reason": "end_turn",
             "content": [{"type": "text", "text": "在听"}],
         }).encode()
         with unittest.mock.patch.object(_rb_pack.urllib.request, "urlopen", return_value=_resp) as _open_mock:
-            _rb_pack.ask_mcode("MiniMax-M3.1-Flash", "短提示", 5)
+            _rb_pack.ask_cli("mx-3.1", "短提示", 5)
         _request_body = json.loads(_open_mock.call_args.args[0].data)
         total += 1; passed += test(
-            "mcode 输出额度足以写完逐条判断：32k 额度＋16k 自适应思考",
+            "cli 输出额度足以写完逐条判断：32k 额度＋16k 自适应思考",
             _request_body["max_tokens"] >= 32000
             and _request_body.get("thinking") == {"type": "enabled", "budget_tokens": 16000},
         )
@@ -8455,7 +8498,7 @@ def main():
         _mutual_paths = tuple(_prompt_paths[:2])
         _captured_prompt = []
         _saved_argv = sys.argv
-        sys.argv = ["review_bridge.py", "--provider", "mcode", "--model", "MiniMax-M3.1-Flash",
+        sys.argv = ["review_bridge.py", "--provider", "cli", "--model", "mx-3.1",
                     "--reviewer-id", "mate", "--evidence", "auto"]
         try:
             from unittest.mock import patch as _patch
@@ -8465,12 +8508,12 @@ def main():
                     _patch.object(_rb2, "collect_auto_evidence", return_value=("CURRENT-GATES", "")), \
                     _patch.object(_rb2, "run", return_value=""), \
                     _patch.dict(os.environ, {"AURORA_TASK_ID": "fixture-card"}), \
-                    _patch.object(_rb2, "ask_mcode", side_effect=lambda m, p, t: (_captured_prompt.append(p) or
-                                  ('{"reviewer_id":"mate","verdict":"pass","reason":"fixture"}', "", "MiniMax-M3.1-Flash"))):
+                    _patch.object(_rb2, "ask_cli", side_effect=lambda m, p, t: (_captured_prompt.append(p) or
+                                  ('{"reviewer_id":"mate","verdict":"pass","reason":"fixture"}', "", "mx-3.1"))):
                 _rb2.main()
             _prompt = _captured_prompt[0]
             total += 1; passed += test(
-                "mcode 提示完整容纳验收、新增脚本全文、两份互学账与来源／附属入口账摘要",
+                "cli 提示完整容纳验收、新增脚本全文、两份互学账与来源／附属入口账摘要",
                 len(_prompt) <= 100000 and _long_accept[-1] in _prompt
                 and all(_rel + "-TAIL" in _prompt for _rel in _mutual_paths)
                 and "NEW-SCRIPT-TAIL" in _prompt
@@ -8488,7 +8531,7 @@ def main():
 
         class _FakeResponse:
             def read(self):
-                return json.dumps({"model": "MiniMax-M3.1-Flash", "stop_reason": "end_turn",
+                return json.dumps({"model": "mx-3.1", "stop_reason": "end_turn",
                                    "content": [{"type": "text", "text": "ok"}]}).encode()
         _request_body = []
         def _fake_urlopen(req, timeout=None):
@@ -8497,13 +8540,13 @@ def main():
         try:
             from unittest.mock import patch as _patch
             with _patch.object(_rb2.urllib.request, "urlopen", side_effect=_fake_urlopen):
-                _content, _why, _seen = _rb2.ask_mcode("MiniMax-M3.1-Flash", "prompt", 1)
+                _content, _why, _seen = _rb2.ask_cli("mx-3.1", "prompt", 1)
             total += 1; passed += test(
-                "mcode 输出预算足够形成完整票，并限制自适应思考给正文留空间",
+                "cli 输出预算足够形成完整票，并限制自适应思考给正文留空间",
                 _request_body[0]["max_tokens"] >= 32000
                 and _request_body[0].get("thinking") == {"type": "enabled", "budget_tokens": 16000})
         except Exception as exc:  # noqa: BLE001
-            total += 1; FAILED_NAMES.append("mcode 输出预算不可用：%s" % exc)
+            total += 1; FAILED_NAMES.append("cli 输出预算不可用：%s" % exc)
 
         _orig_rb_run = _rb2.run
         try:

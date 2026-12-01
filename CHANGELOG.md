@@ -1,5 +1,26 @@
 # 变更记录
 
+## 1.35.2-beta — 2026-12-01（引擎级中性化：通道只留中性 id，真实取值落本机）
+
+> 这一版把「我用哪家通道、走哪个端口、key 放哪、解释器在哪」这类**环境事实**从源码里搬了出去。
+> clone 下来的人读到的是机制，不是别人的机器。⛔ 行为不变：老 crew.json 靠别名兼容。
+
+- **新增 `scripts/channels.py`**：中性通道目录。代码只认 `ide`／`gui`／`gui2`／`cli` 四个 id，
+  端点、身份文件与字段路径、密钥变量、CLI 解释器与脚本、模型前缀、relay 端点、执行器回执形状
+  一律读 `~/.aurora/channels.json`；缺配置就明说「没配」，⛔ 不拿缺省值冒充可用。
+  配置目录可用 `AURORA_CHANNELS_HOME` 覆盖（自检隔离用）。
+- **`crew.py`**：执行器判定改为「本仓三种壳（GUI 席／评审桥／relay）→ 本机执行器表 → 豆包 CLI」；
+  落地判定按四种回执形状（`json_snapshot`／`json_cli`／`plain`／`marked`）分别读；
+  CLI 席探活配方取自配置；档位词改为「通用档位词 ∪ 本机执行器的 `tiers`」。
+- **`review_bridge.py`**：端点与身份头全走 `channels`（删掉两个厂商专用的取 token 函数）；
+  CLI 请求配方读配置；`--provider` 由 `channels.channel_ids()` 生成，⛔ 源码里不再有厂商名单。
+- **`gui_seat.py`／`relay_sailor.py`／`crew_harness.py`**：席名、档位、端点、模型清单探针全部配置驱动；
+  `relay_sailor` 不再写死端口与模型。
+- **零散标识清理**：`aurora.py`／`aurora_view.py`／`check_lite.py`／`crew_resolve.py`／`check_delivery.py`
+  的注释、提示语、外发指纹表里不再出现厂商名与档位代号。
+- **自检夹具化**：`selftest.py` 注入临时通道夹具（`hx` 结构化流／`hy` 纯正文／`hz` 标记型），
+  断言改按夹具口径，本机不再依赖作者那份配置；本版自检 708/708 通过。
+
 ## 1.35.1-beta — 2026-12-01（公开镜像：beta 声明、封面与脱敏收口）
 
 > beta 续标：公开这一版是为了「先能用」，不是为了「已稳定」。已知缺陷照旧写在 README 顶部。

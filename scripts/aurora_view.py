@@ -27,6 +27,7 @@ import hashlib
 import html as _html
 import json
 import os
+import channels
 import re
 import signal
 import socket
@@ -356,9 +357,12 @@ def _collect_state_uncached(repo: Path) -> dict:
             match = re.search(r"(?:^|\s)--model(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|(\S+))", text)
             model_id = next((x for x in (match.groups() if match else ()) if x), None)
             harness = "host" if rec.get("implementer") == "host" else (
-                "perch" if re.search(r"(?:^|\s)perch\s+run(?:\s|$)", text) else
-                "opencode" if re.search(r"(?:^|\s)opencode\s+run(?:\s|$)", text) else
                 "card_command" if text else "unknown")
+            # 执行器名只从本机通道表认（仓里不写厂商名）
+            for _exe in (channels.harness_table() or {}):
+                if re.search(r"(?:^|\s)%s\s+run(?:\s|$)" % re.escape(_exe), text):
+                    harness = _exe
+                    break
             return harness, model_id
         actual_harness, actual_model_id = _command_identity(actual_command)
         declared_harness, declared_model_id = _command_identity(declared_command)
