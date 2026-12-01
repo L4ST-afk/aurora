@@ -6384,6 +6384,20 @@ def main():
         pre.returncode == 0 and "成本上限之和" in pre.stdout
         and "src/page.py 被 2 张卡声明" in pre.stdout and "berth-" in pre.stdout,
     )
+    unknown = run(batchrepo, "preflight", "--tasks", "absent-a,absent-b,absent-a",
+                  env={"AURORA_CREW_HOME": str(crew_home)})
+    total += 1; passed += test(
+        "preflight refuses each distinct unknown task ID",
+        unknown.returncode == aurora.EXIT_PREFLIGHT and "结论 REFUSED" in unknown.stdout
+        and unknown.stdout.count("卡 absent-a  拒") == 1 and unknown.stdout.count("卡 absent-b  拒") == 1,
+    )
+    mixed = run(batchrepo, "preflight", "--tasks", "甲,absent-b",
+                env={"AURORA_CREW_HOME": str(crew_home)})
+    total += 1; passed += test(
+        "preflight checks known selected tasks even when another ID is missing",
+        mixed.returncode == aurora.EXIT_PREFLIGHT and "卡 absent-b  拒" in mixed.stdout
+        and "卡 甲  可发" in mixed.stdout and "卡 乙 " not in mixed.stdout,
+    )
     # 只读：跑完不许把任何卡推走
     total += 1; passed += test(
         "preflight 只读：跑完两张卡仍在 pending（⛔ 预检不是发船）",

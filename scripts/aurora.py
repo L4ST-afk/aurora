@@ -1637,9 +1637,11 @@ def preflight_batch(repo, ids=None, chain_mode=None):
     撞坞聚簇），本件不新造一条裁决。
     """
     tasks = load_all_cards(repo)
+    unknown_ids = []
     if ids:
         wanted = set(ids)
         tasks = [item for item in tasks if item.get("id") in wanted]
+        unknown_ids = sorted(wanted.difference(item["id"] for item in tasks))
     # 索引少卡要说出来（2026-11-27）：静默少张卡＝静默少发一趟船。
     index_ids = set()
     index_path = Path(repo) / DEFAULT_STORE / "tasks.json"
@@ -1658,7 +1660,9 @@ def preflight_batch(repo, ids=None, chain_mode=None):
     _root = skills_root_now()
     _mode = chain_mode or chain_mode_now()
     lines = ["── 航卡预检 · 发船前（只读：不改状态、不发船）──"]
-    blocked_total = 0
+    for task_id in unknown_ids:
+        lines.append("卡 {}  拒  task_not_found：任务索引和磁盘记录里都没有这张卡".format(task_id))
+    blocked_total = len(unknown_ids)
     crew_base = crew.load(repo)
     for task in pending:
         blocking, warnings = preflight_refusals(task, repo=repo)
@@ -1743,7 +1747,7 @@ def preflight_batch(repo, ids=None, chain_mode=None):
                                    disk_free_mb=facts.get("disk_free_mb"))
                 lines.append("")
                 lines.extend(_cap.render(facts, scheme, lanes, reasons))
-    else:
+    elif tasks or not unknown_ids:
         lines.append("没有 pending 的卡：没什么可发的")
     lines.append("结论 " + ("PASS" if blocked_total == 0 else "REFUSED（{} 条硬伤）".format(blocked_total)))
     print("\n".join(lines))
