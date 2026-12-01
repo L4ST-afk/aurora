@@ -18,7 +18,7 @@
 `approval_policy=none` ⇒ 放行但大声警告（卡级豁免是既有开关，新闸不该废掉它）；卡上自带评审 ⇒ 不拦。
 
 **两级探活（1.20.1）**：第一版只查「命令第一个词在 PATH 里吗」。2026-11-25 实测证明这不够——
-`perch run --model gemini-4-hydrogen` 回 `ok:true`、正文正常，但回执 `contextSnapshot.provider`
+`<exe> run --model <名>` 回 `ok:true`、正文正常，但回执 `contextSnapshot.provider`
 是 `auto`：**模型名被静默回退，命令却成功了**。只查可执行文件会对这种情形报 `probe_ok: true`。
 第二级补上：角色声明了 `model: {provider, model}` 时，真跑一次最小探活，读回执
 `contextSnapshot.provider/modelId` 与声明比对，不符即判不可用。
@@ -28,8 +28,8 @@
 **随口说角色（1.22.0）**：`crew assign --say "船长用 gemini" --say "大副随便"` 就行，不必记全名也不必拼命令。
 `crew models` 认当前 harness、现取清单、按角色推荐；⛔ 只给候选不判可用，清单外的名字照样能填。见 `references/crew.md`。
 
-**多 harness 探活（1.23.0）**：船员可以分走不同通道（perch／`:8994` relay／通用 CLI 宿主），探活按命令内容认 harness、
-各读各的落档字段，⛔ 不共用 perch 的 `contextSnapshot` 假设。有的通道（通用 CLI 宿主）回执不带模型身份 ⇒
+**多 harness 探活（1.23.0）**：船员可以分走不同通道（快照型执行器／本机 relay／通用 CLI 宿主），探活按命令内容认 harness、
+各读各的落档字段，⛔ 不共用快照型执行器的 `contextSnapshot` 假设。有的通道（通用 CLI 宿主）回执不带模型身份 ⇒
 标 `landing_unverifiable`：**放行但记账，不冒充核过、也不当不可用废掉席位**。见 `references/crew.md`。
 
 **豆包 harness（1.26.1）**：船员可以走豆包桌面 App——角色命令里字面出现 `cli-anything-doubao` 即认成 `doubao`，

@@ -44,8 +44,12 @@ DEFAULTS: dict[str, Any] = {
                                           "secrets": "~/.secrets/api-keys.env"}},
         "cli": {"endpoint": "", "auth": {"mode": "none"}},
     },
-    "cli": {"node": "", "script": "", "model_prefix": "", "relay": ""},
+    "cli": {"node": "", "script": "", "model_prefix": "", "relay": "",
+            # 快照型执行器的命令模板；留空即用 crew_resolve 里的通用缺省。
+            "command_template": ""},
     "harnesses": {"cli-anything-doubao": {"kind": "cli", "name": "豆包 CLI"}},
+    # 工具一开就自建的运行时目录（不是实现器的改动，⛔ 不进提交闸）。
+    "tool_dirs": [".claude/", ".cursor/", ".idea/", ".vscode/"],
 }
 
 
@@ -109,6 +113,22 @@ def channel_ids() -> list[str]:
         ids.remove(preferred)
         ids.insert(0, preferred)
     return ids
+
+
+def exe_of_kind(kind: str) -> str:
+    """本机执行器表里第一个指定形状的可执行文件名（认不出返回空串）。"""
+    for exe, spec in (harness_table() or {}).items():
+        if isinstance(spec, dict) and str(spec.get("kind") or "") == kind:
+            return str(exe)
+    return ""
+
+
+def tool_dirs() -> tuple:
+    """工具自建的运行时目录（带尾斜杠）。本机配置 `tool_dirs` 覆盖缺省。"""
+    dirs = load().get("tool_dirs")
+    if not isinstance(dirs, list) or not dirs:
+        dirs = DEFAULTS["tool_dirs"]
+    return tuple(str(d) if str(d).endswith("/") else str(d) + "/" for d in dirs)
 
 
 def cli_spec() -> dict:

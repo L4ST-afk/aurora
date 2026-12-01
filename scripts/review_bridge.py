@@ -1189,9 +1189,15 @@ def truncated(content) -> bool:
     return tail not in ("。", "！", "？", ".", "!", "?", "}", "`", "）", ")")
 
 
-def ask_perch(model, prompt, timeout):
-    """perch 通道：CLI 传提示，取信封 assistantText。返回 (content, 说明)。"""
-    cmd = ["perch", "run", prompt, "--model", model, "--json"]
+def ask_snapshot(model, prompt, timeout):
+    """快照型执行器：CLI 传提示，取信封里的正文。返回 (content, 说明)。
+
+    可执行文件名形状表里取（`kind = json_snapshot`），⛔ 仓里不写具体是谁。
+    """
+    exe = channels.exe_of_kind("json_snapshot")
+    if not exe:
+        return "", "没配快照型执行器：请在 ~/.aurora/channels.json 的 harnesses 里写一条 json_snapshot"
+    cmd = [exe, "run", prompt, "--model", model, "--json"]
     last_error = None
     for attempt in range(2):
         try:
@@ -1207,25 +1213,25 @@ def ask_perch(model, prompt, timeout):
                 if re.search(r"busy|wait a moment", str(obj.get("error") or ""), re.I):
                     result_obj = dict(obj, error="model is busy")
                 last_error = review_policy.classify_channel_result(
-                    result_obj, attempt=attempt, root_cause="perch_command_failure",
+                    result_obj, attempt=attempt, root_cause="snapshot_command_failure",
                     handle=getattr(r, "handle", None),
                 )
                 if last_error.retryable and attempt == 0:
                     delay = _retry_after_seconds(last_error.retry_after, 45)
-                    print(f"评审桥等待：perch 通道临时失败，{delay:g}s 后重试（第 1 次）")
+                    print(f"评审桥等待：快照通道临时失败，{delay:g}s 后重试（第 1 次）")
                     time.sleep(delay)
                     continue
                 return "", _failure_text(
-                    f"perch 通道不可用（{last_error.code}）", last_error,
+                    f"快照通道不可用（{last_error.code}）", last_error,
                 )
             if r.returncode != 0 and not obj:
                 last_error = review_policy.classify_channel_result(
                     {"ok": False, "exit": r.returncode, "output": raw or r.stderr},
-                    attempt=attempt, root_cause="perch_command_failure",
+                    attempt=attempt, root_cause="snapshot_command_failure",
                     handle=getattr(r, "handle", None),
                 )
                 return "", _failure_text(
-                    f"perch 通道不可用（{last_error.code}）", last_error,
+                    f"快照通道不可用（{last_error.code}）", last_error,
                 )
             content = (obj.get("assistantText") or obj.get("text") or obj.get("content")
                        or obj.get("output") or raw)
@@ -1237,14 +1243,14 @@ def ask_perch(model, prompt, timeout):
             )
             print(f"评审桥起不来：{last_error.code}")
             return "", _failure_text(
-                f"perch 通道不可用（{last_error.code}）", last_error,
+                f"快照通道不可用（{last_error.code}）", last_error,
             )
     if last_error is None:
         last_error = review_policy.ChannelError(
             "reviewer_unavailable", retryable=False, owner="channel",
-            root_cause="perch_unavailable", attempt=1,
+            root_cause="snapshot_unavailable", attempt=1,
         )
-    return "", _failure_text(f"perch 通道不可用（{last_error.code}）", last_error)
+    return "", _failure_text(f"快照通道不可用（{last_error.code}）", last_error)
 
 
 def ask_http(provider, model, prompt, timeout, max_tokens=9000):
@@ -1446,7 +1452,7 @@ def main() -> int:
         return 0
     ap = argparse.ArgumentParser()
     ap.add_argument("--provider",
-                    choices=channels.channel_ids() + ["perch"],
+                    choices=channels.channel_ids() + ["snapshot"],
                     default=(channels.channel_ids() or ["ide"])[0])
     ap.add_argument("--model", default="qwen4-max")
     ap.add_argument("--reviewer-id", default="bridge")
@@ -1469,9 +1475,9 @@ def main() -> int:
                 landing["channel_error"] = _channel_error_from_why(why).to_dict()
             print("__AUR_LANDING__" + json.dumps(landing, ensure_ascii=False))
             return 0
-        if args.provider == "perch":
-            content, why = ask_perch(args.model, "只回两个字：在听", args.timeout)
-            landing = {"provider": "perch", "model": args.model, "ok": bool(content),
+        if args.provider == "snapshot":
+            content, why = ask_snapshot(args.model, "只回两个字：在听", args.timeout)
+            landing = {"provider": "snapshot", "model": args.model, "ok": bool(content),
                        "why": why, "echo": (content or "")[:40]}
             if not content:
                 landing["channel_error"] = _channel_error_from_why(why).to_dict()
@@ -1554,7 +1560,7 @@ def main() -> int:
             f = work / rel
         # .jsonl 逐条账（一份 300 KB / 289 行）不进正文：它的「编号／路径／字段数」
         # 已由 ledger_block 全量索引，正文本就是机器账不是人读件（VA 实测：两份 jsonl
-        # 直接把 perch 26k 预算吃到只剩 0 正文）。
+        # 直接把 快照通道 26k 预算吃到只剩 0 正文）。
         if not f.is_file() or rel.endswith((".pptx", ".png", ".jpg", ".jpeg", ".woff2", ".woff", ".jsonl")):
             continue
         if args.provider == "cli" and f.name in {"selftest.py", "selftest_view.py"}:
@@ -1709,7 +1715,7 @@ def main() -> int:
         fixed = (q_head + q_accept + q_paths + q_manifest + q_ledger
                  + q_constraints + q_verification + len(final_line) + 80)
         # 2026-12-01 修（VA 61128VA 第十一轮实测）：上面每项都写死了上限，
-        # 小预算通道（perch 26k）里 head/约束/清单三样就能吃掉全部预算 ⇒ 拼到「目标约束文件」
+        # 小预算通道（快照通道 26k）里 head/约束/清单三样就能吃掉全部预算 ⇒ 拼到「目标约束文件」
         # 就到顶，diff 与「文件正文」被整段切掉 ⇒ 席面自检 正文 0/8 弃审。
         # 现在：固定段超过预算七成就按比例缩，缩完再算剩余。
         if fixed > budget * 0.7:
@@ -1783,8 +1789,8 @@ def main() -> int:
 
     tool_prefix = ("⛔ 不要执行任何命令、不要调用任何工具：你拿不到本机文件系统，"
                    "证据已随提示给全；凭空跑命令只会把评审卡死。\n")
-    if args.provider in ("perch", "cli"):
-        prompt_budget = 48000 if args.provider == "perch" else 120000
+    if args.provider in ("snapshot", "cli"):
+        prompt_budget = 48000 if args.provider == "snapshot" else 120000
         prompt = tool_prefix + compose(prompt_budget - len(tool_prefix) - 2)
     else:
         prompt = compose(200000)
@@ -1813,10 +1819,10 @@ def main() -> int:
                           "reason": reason, "coverage": coverage}, ensure_ascii=False))
         return 0
 
-    if args.provider in ("perch", "cli"):
-        if args.provider == "perch":
+    if args.provider in ("snapshot", "cli"):
+        if args.provider == "snapshot":
             def ask(text):
-                return ask_perch(args.model, text, args.timeout)
+                return ask_snapshot(args.model, text, args.timeout)
         else:
             def ask(text):
                 out, why_, _seen = ask_cli(args.model, text, args.timeout)
@@ -1825,7 +1831,7 @@ def main() -> int:
         if not content:
             return emit_channel_failure(
                 args.reviewer_id, _channel_error_from_why(why),
-                f"{why or 'perch 通道不可用'}，未形成判断",
+                f"{why or '快照通道不可用'}，未形成判断",
             )
         obj = parse_verdict(content, args.reviewer_id)
         if obj is None:
@@ -1962,7 +1968,7 @@ def _self_test() -> None:
     assert review_policy.classify_channel_error(FileNotFoundError()).code == "command_failed"
     with patch.object(subprocess, "run", side_effect=FileNotFoundError("missing")), \
             contextlib.redirect_stdout(io.StringIO()):
-        content, why = ask_perch("model", "prompt", 1)
+        content, why = ask_snapshot("model", "prompt", 1)
     assert not content and why.channel_error.code == "command_failed"
 
     with patch.object(urllib.request, "urlopen", side_effect=http_error(403)) as opened, \
@@ -1982,7 +1988,7 @@ def _self_test() -> None:
     busy = Mock(returncode=0, stdout=json.dumps({"ok": False, "error": "model is busy"}), stderr="")
     with patch.object(subprocess, "run", side_effect=[busy, busy]), \
             patch.object(time, "sleep") as slept, contextlib.redirect_stdout(io.StringIO()):
-        content, why = ask_perch("model", "prompt", 1)
+        content, why = ask_snapshot("model", "prompt", 1)
     assert not content and slept.call_count == 1
     assert why.channel_error.code == "reviewer_unavailable" and why.channel_error.attempt == 1
 

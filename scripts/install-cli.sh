@@ -47,6 +47,7 @@ case "$BIN_DIR" in
     "$HOME"/*) config_entry="\$HOME/$(quote_path_entry "${BIN_DIR#"$HOME"/}")" ;;
 esac
 
+# 快照型执行器、CI 和 cron 可能不加载 shell 配置，因此也检查配置中已有的路径。
 # 只认字面 PATH 列表：整串双引号、逐项双引号或裸路径。其他写法留作未知。
 rc_path_entries() {
     awk '/^[[:space:]]*export[[:space:]]+PATH=/ {

@@ -1,5 +1,25 @@
 # 变更记录
 
+## 1.35.3-beta — 2026-12-02（执行器名也中性化：不再出现具体 CLI 的名字）
+
+> 上一版把端点与凭据搬出源码，但执行器名还留在代码与文档里。这一版把它也泛化：
+> 仓里只讲「快照型执行器／快照通道」（回执是一整包 JSON、跑完才吐），具体是谁由本机配置决定。
+
+- **`aurora.py`**：新增 `_command_kind()`／`_is_snapshot()`——按命令首个 token 查本机执行器表拿 `kind`，
+  替掉原先「正则认具体可执行名」的三处判定（静默杀、停滞杀、环境变量注入）。
+  环境变量改名 `AURORA_SNAPSHOT_SILENCE_KILL`／`AURORA_SNAPSHOT_IDLE_KILL_MS`／`AURORA_SNAPSHOT_PATCH_DEBUG`。
+- **空转补丁脚本更名为 `scripts/snapshot_idle_patch.mjs`**：匹配目标改为环境变量
+  `AURORA_SNAPSHOT_MODULE`（缺省 `/runtime.mjs`），不再写死模块名。
+- **`review_bridge.py`**：`ask_snapshot`（原按厂商命名）、执行器名取 `channels.exe_of_kind("json_snapshot")`、
+  provider id 为 `snapshot`、`root_cause` 前缀 `snapshot_*`。
+- **`crew.py`**：评审能力探测读本机执行器的 `capability`（`flag`／`allow`／`deny`），没声明就按本地脚本放行；
+  命令拼装读 `channels.cli_spec()["command_template"]`（缺省 `<exe> run "{task}" --model {model} --mode {mode} --json`）。
+- **`runtime_policy.py`／`pack.py`／`check_delivery.py`**：工具运行时目录改为 `channels.tool_dirs()`，
+  缺省 `.claude/.cursor/.idea/.vscode`。
+- **文档**：`references/` 三篇与 `CHANGELOG` 里的执行器名统一改为「快照型执行器／快照通道」。
+- **自检**：夹具改用中性执行器 `sx`；修了两处计数口径（跳过项未计入总数、循环用例误用同名变量）
+  与一处 provider 取值；全量 **707/707 rc=0**。
+
 ## 1.35.2-beta — 2026-12-01（引擎级中性化：通道只留中性 id，真实取值落本机）
 
 > 这一版把「我用哪家通道、走哪个端口、key 放哪、解释器在哪」这类**环境事实**从源码里搬了出去。
@@ -36,6 +56,22 @@
   `tests/` 夹具一并公开，克隆后 `python3 scripts/selftest.py` 可自证。
 - **自检夹具去个人化**：`is_self_edit`／越界扫描用例改按 `SKILL_DIR_NAME` 与临时小仓现推，改名成 `aurora` 的镜像仓也绿。
 
+## 未发版｜2026-12-01 移动端「滑一下左栏就长高」：三层一起收口
+
+- **现场**（用户两图连报）：「手指滑动页面右侧时，极大概率触发左侧容器的高度变化」；补一句「整个页面都被上下滑动，理应除了左侧的部分容器之外，整个画面都是固定的」。
+- **三层根因**（都是同一件事的三段，缺一层就漏）：
+  ① **文档层可滚**：桌面这一档 body 带 padding + `min-height:100vh`，而 `#stage` 是 fixed 不占流 ⇒ body 比视口高一截，整页能被拖走；一滚 iOS 就收工具栏。
+  ② **`--stage-h` 跟着工具条伸缩**：`visualViewport` 的 `scroll`／`resize` 连发，把它写成新的可视高度，`#ui` 的 `1fr` 行重算，左栏高度直接跳。
+  ③ **间距与字号吃 vmin**：`#ui{padding:3vmin;gap:1.8vmin}`、`--fs:1.55vmin` 都跟「宽高中的小者」走；视口一矮就缩，顶栏两条（em 定高）跟着矮，`1fr` 行把差额全给左栏——实测视口矮 44px，左栏反而长 4px，正好是两道 em 的高差。
+- **改法**：
+  ① 桌面档 `html,body{height:100%;overflow:hidden;overscroll-behavior:none}`（窄屏分支 stage 是 static，页面必须能滚，不收）；
+  ② `makePanGuard()`：宽度没变且高度变化 <150px ⇒ 判为工具条伸缩，`resizeSettled` 与 `syncStageH` 各拦一次（两份独立 last，共用会让后判的认成真变化）；⛔ 删掉 `visualViewport` 的 `scroll` 监听——滚动只改偏移，不改可见区高度；
+  ③ 桌面档间距与字号改 vw：`clamp(12px,2.1vw,28px)`／`clamp(10px,1.26vw,18px)`／`--fs:clamp(11px,1.08vw,15px)`，按 1194 宽回算，与旧值差 <0.1px；
+  ④ 内滚容器 `#log,#stream,#side{overscroll-behavior:contain}`——滚到底继续拖，iOS 会把剩下的滑动交给文档，文档哪怕 `overflow:hidden` 仍会整页橡皮筋回弹。
+- **取证**（CDP，1194×834、touch=5）：改后 `scrollHeight = clientHeight = 834`、`overflow hidden/hidden`；同宽 −44px 后 `--stage-h` 仍 `834px`、左栏 684→685（1px 亚像素）；转屏到 844×390 后 `--stage-h` 正确变 `390px`（该变的照变）。
+- **未动**：窄屏分支（单列流淌，本来就要能滚）、#side 内滚、船卡与顶栏结构。
+- **验收**：`selftest_view` 77 例全绿（新增 `test_stage_height_ignores_toolbar_shrink`、`test_page_layer_does_not_scroll` 两条静态闸）；8870 已重启。
+
 ## 1.35.0-beta — 2026-12-01（停航簿、排队档位、航道临界不跳档）
 
 > beta：这一版是把「开航纪律」补进引擎的那一批，先在自用机器上打标验证，⛔ 不当稳定版用。
@@ -49,7 +85,7 @@
   `LANE_ROUND_SLACK=0.45`（1.5 档按 2 档用，不做全局向上取整）、交互降档加底线（≥3 档才让一档），
   修掉 GUI 上航道在 2↔1 之间来回摆的问题。
 - **评审桥证据包预算**：固定段超预算七成按比例缩、改动清单必全列、正文三组按需分且每组至少 240 字／份，
-  `traversal-ledger-*.jsonl` 不进正文（编号与字段数已由长账索引覆盖），perch 预算 48k。新增 `--dry-prompt`。
+  `traversal-ledger-*.jsonl` 不进正文（编号与字段数已由长账索引覆盖），快照通道预算 48k。新增 `--dry-prompt`。
 - **宿主席签名**：签字钉内容指纹（run_id／episode 可顺延、指纹对即认），`task_dir` 落不到卡目录时按
   `AURORA_TASK_ID` 上溯；`_rebase_to_worktree` 对 `host_seat.py`／`review_bridge.py` 一律不改写
   ——装置脚本不是被测的树。
@@ -367,7 +403,7 @@
 - **运行身份闭环**：新增 `runtime_policy.py`，统一 task/episode/run/launch/attempt/decision/event 与 policy version。同 episode 的普通或等签 resume 保留逻辑 run/started_at 并刷新 launch/attempt；checkpoint resume 优先复用 resume plan，watcher 只接受当前 launch 的新终态写入。
 - **交付与自检记账**：commit/land/delivery 分开投影；commit 成功但 land blocked/skipped 报 `partial` 并退出 11，多仓提交与 cherry-pick 每成功一步立即持久化。`selftest.py` 分开 full/sparse 与 KNOWN/SKIPPED/INCONCLUSIVE，任一变体账 INCONCLUSIVE 或运行中源码变化即 fail closed。
 - **受控改进生命周期**：新增 `improvement.py`，把 observed→reproduced→proposed→approved→implementing→shadow→canary→adopted/rejected/reverted 落成 append-only hash-chain，并提供独立 head 锚；approve/adopt 必须来自交互终端、actor=host、host signature 与显式确认，`core_source` 只能记录外部补丁引用。
-- **证据边界与回归**：评审桥在 perch/本地 CLI 席 与 HTTP provider 发送前统一核对证据覆盖，缺清单、正文、来源或运行边界时本地 abstain、模型调用数为 0。合并主仓后全量回归 CORE 683/683，full 676/676、sparse 7/7，KNOWN/SKIPPED/INCONCLUSIVE 均为 0，源码首尾指纹 `ff994f7df017dc5b85ddbfeba36cbf579f5e826628dbe3f26ef1988cd0b978be`。
+- **证据边界与回归**：评审桥在 快照型/本地 CLI 席 与 HTTP provider 发送前统一核对证据覆盖，缺清单、正文、来源或运行边界时本地 abstain、模型调用数为 0。合并主仓后全量回归 CORE 683/683，full 676/676、sparse 7/7，KNOWN/SKIPPED/INCONCLUSIVE 均为 0，源码首尾指纹 `ff994f7df017dc5b85ddbfeba36cbf579f5e826628dbe3f26ef1988cd0b978be`。
 
 ## 未发布 — 2026-11-30（背景水光与荧屏解耦：关屏照亮，但减轻一档）
 
@@ -484,7 +520,7 @@
 
 - 面板与 legacy 评审共用 JSON 字段解析，支持 pass／fail／abstain／split，保留旧文本兼容；非法 JSON、缺字段、非法枚举显式记 unknown／invalid。
 - abstain、unknown、invalid、reviewer_unavailable、waiting_host_signature 不再凑 pass/fail 一致或触发实现器修复；只有有效实质 fail 才进入有上限的修复循环。
-- 新增 17 份真实输出夹具与端到端正反回归；Perch 缓冲 JSON 默认不按 stdout 静默杀沿用既有实现与回归，未重复造一套。
+- 新增 17 份真实输出夹具与端到端正反回归；快照型执行器的缓冲 JSON 默认不按 stdout 静默杀沿用既有实现与回归，未重复造一套。
 - 独立复审补修：`status=reviewer_unavailable` 即使误带 `verdict=fail` 也不进实质 fail；评审指纹漂移立即清空修复许可，不能借下一轮修复覆盖变化后的证据。
 
 
@@ -616,7 +652,7 @@
 
 ## 1.30.58 — 2026-11-28（水手回落链接受 landing_unverifiable）
 
-- **用户令**：水手探活失败时改派 `GUI 通道-gml-flash` 再开船。实测 `GUI 通道-gml-flash` 不是 perch 的合法
+- **用户令**：水手探活失败时改派 `GUI 通道-gml-flash` 再开船。实测 `GUI 通道-gml-flash` 不是快照型执行器的合法
   模型名；本地 AI 通道里对应的是 **`GUI 通道二号/GLM Flash 档位`**（经 通用 CLI 宿主，x0.8 档）。
 - **实测**：`通用 CLI 宿主 run ... --model GUI 通道二号/GLM Flash 档位 --standalone --auto --format json`
   回「在的」、`finish=stop`，冷启约 100s。⛔ 必须带 `--standalone --auto`，否则 headless 停在权限门。
@@ -725,7 +761,7 @@
 - **坏卡隔离**：`load_tasks` 逐张校验并标 `_card_error`；run 只拒坏卡本人，其它卡照常。
   `init` 仍显式拒坏卡，⛔ 把错误藏进库。61127LA 被另一张卡的 reviewer_models 字符串数组拖死，实证修复。
 - **fallback 补盲**：卡内命令与当前水手同 harness 时也可走 crew fallback；旧版同 harness 反而跳过。
-- **看门狗日志分型**：perch 缓冲 JSON 默认 30m、其它 10m；总预算耗尽与阶段超时分开记，⛔ 再报误导性的 `timeout 0s`。
+- **看门狗日志分型**：快照型缓冲 JSON 默认 30m、其它 10m；总预算耗尽与阶段超时分开记，⛔ 再报误导性的 `timeout 0s`。
 - **GUI 真源**：per-task task.json 优先于索引，坏卡显示具体定义错误。
 - **init 语义**：单卡更新保留未参与卡；多卡卡集仍按卡集替换。
 - **自检隔离**：并发锁测试等真正 flock；隔离船员配置全量 396/396 PASS。
@@ -734,7 +770,7 @@
 
 61127LA 续跑 3 秒退出，报 `reviewer_models entries must be dicts`；GUI 仍显示 07:26 旧搁浅。
 根因不是本卡，而是已交付的 `github-l4st-account-refit-p1` 把 reviewer_models 写成
-`["host/宿主", "perch/auto"]` 字符串数组，`load_tasks` 校验整库时所有 run 一起被挡。
+`["host/宿主", "sx/auto"]` 字符串数组，`load_tasks` 校验整库时所有 run 一起被挡。
 已把索引与 per-task 真源改成 `{provider, model}` 对象，整库 20 张加载通过；61127LA 已进入 implementing。
 
 ## 1.30.53 — 2026-11-28（水手自动探活、降级后后台复探与原席回切）
@@ -747,8 +783,8 @@
 - 原水手复探成功后，下一轮自动回切原命令；未恢复则继续降级席。切换点只在两轮之间，
   事件 `sailor_recovery_ready`／`sailor_recovered` 落日志，⛔ 静默换席。
 - 新增两条结构回归；`run_command` 实测有输出 lines=1、零输出超时 lines=0。
-- `perch run --json` 是结束时一次性回执，缓冲静默窗口默认 1800s（普通流式命令仍 600s），
-  ⛔ 再把「没吐 JSON」误当「没在干活」；可用 AURORA_PERCH_SILENCE_KILL 调整。
+- `run --json` 是结束时一次性回执，缓冲静默窗口默认 1800s（普通流式命令仍 600s），
+  ⛔ 再把「没吐 JSON」误当「没在干活」；可用 AURORA_SNAPSHOT_SILENCE_KILL 调整。
 
 ## 1.30.52 图标补记 — 2026-11-28（favicon 正本到位并分规格优化）
 
@@ -788,7 +824,7 @@ changes=0；旧代码的 build/test/goal 全绿不能当交付。两处修复：
 - **旧卡实现器接管**：卡内命令与当前水手不同源时，不预探、不改卡；只有真 step 失败后
   才探当前水手，可用则接管一次并落日志／回执，⛔ 静默换席。fallback 链照旧。
 - 船员真源是 `~/.config/aurora/crew.json`（仓内 `.aurora/crew.json` 只是旧备份）；
-  本次已把真源恢复为水手 perch/auto、大副 本地 CLI 席 云端模型档位、船长宿主。
+  本次已把真源恢复为水手 快照型/auto、大副 本地 CLI 席 云端模型档位、船长宿主。
 - selftest 新增 3 条回归，**388/388 PASS**。
 
 ## 1.30.50 — 2026-11-28（GUI 地址稳定与「第二次启动不新开」；顺手修 /api/log 的 NameError）
@@ -1053,7 +1089,7 @@ TTY 闸：committed 的卡用 `clean --task`；`stuck`／`ready_to_commit` 的�
 
 ## 1.30.31 — 2026-11-27（开船静默治理：心跳给硬数据、静默 10 分钟判死；并入并行线的收尾维护）
 
-**起因**：`aurora-refit-p1` 首航（crew 水手 perch `deepseek-v4.1-flash`）跑成 stuck／1948s：30 分钟零文件改动、日志里只有氛围句，人分不出「在慢」还是「死了」，最后只能等 `timeout_seconds=1800` 收场；收场后卡上的 `test_command` 又空跑 10 分钟自检。用户令：开船不允许十几分钟无日志，时间颗粒度要压小，要能判死而不是干等。
+**起因**：`aurora-refit-p1` 首航（crew 水手 快照型 `deepseek-v4.1-flash`）跑成 stuck／1948s：30 分钟零文件改动、日志里只有氛围句，人分不出「在慢」还是「死了」，最后只能等 `timeout_seconds=1800` 收场；收场后卡上的 `test_command` 又空跑 10 分钟自检。用户令：开船不允许十几分钟无日志，时间颗粒度要压小，要能判死而不是干等。
 
 - 心跳（`_heartbeat`）改先给账：每 30s 一行 `⏳ <stage> 已等 3m20s / 上限 30m（子进程静默 1m05s，已回显 N 行）`，氛围句降为每 4 条 1 条；每 5 条经 `log()` 落 `loop.log` 供 GUI 读。新增 `_human_dur()`（45s／3m20s／1h02m）。
 - 静默看门狗：`run_command()` 等子进程改 0.5s 轮询，`AURORA_SILENCE_KILL`（默认 600s，≤0 关）内一个字不吐即收工——先 SIGTERM 进程组、0.6s 宽限、再 SIGKILL；返回 `silence_timeout`／`silenced_seconds`，输出头 `silence_timeout: 子进程 Ns 没吐一个字…⛔ 静默≠慢`，并记账；`state_ref` 增 `started/timeout/lines`。
@@ -1671,11 +1707,11 @@ jsdom 模拟六种设备——16.7ms 停 60fps、30ms 降 30fps、50ms 降到关
 **自检**：`selftest` 243/243（新增两条：全 abstain 必须停在 `reviews_vote`＋票面留痕；标准变更必须重开预算且不出现「已达上限」）。
 ## 1.29.3 — 2026-11-26（评审桥：让评审席真看见改动）
 
-**事故**：`lescio-band-p1` 一张卡连触两次「两席 abstain」——perch 说「第三次同一处截断，四个代码文件原文全缺」，
+**事故**：`lescio-band-p1` 一张卡连触两次「两席 abstain」——快照型 说「第三次同一处截断，四个代码文件原文全缺」，
 GUI 通道 回 504/429。人是照着提示改了实现、跑了闸门，票却白花：**不是活没干，是证据没递到**。
 逐条查下去是四件事：
 
-1. **整段切**（1.29.1 遗留）：perch 走 CLI 传参，超过上限只能截；早先拼好一整段再 `[:14000]`，
+1. **整段切**（1.29.1 遗留）：快照型 走 CLI 传参，超过上限只能截；早先拼好一整段再 `[:14000]`，
    diff 排在证据之后，次次切在同一个字 ⇒ 三连「原文全缺」。改**分段配额**：头部/验收/改动清单/证据/diff/文件正文
    各有一份预算，谁超谁自己截并留标记。
 2. **平分又白给**：13 个文件平分 5.5K，每个 200 字符，评审席看到 13 个「本文件截断」。改**验收条点名的文件优先**，
@@ -1683,8 +1719,8 @@ GUI 通道 回 504/429。人是照着提示改了实现、跑了闸门，票却�
 3. **证据瘦身**：账本同一行常打两遍，全塞进去等于把预算烧在重复行上；改为只留能判条款的行
    （读数/闸门结论/降级/JSON），且 `evidence/` 下**所有**小文本文件都带上——宿主手跑的 live 产物
    （如 `c-degrade.txt`）早先因「只认四个固定文件名」被漏，评审席自然判「无 live 证据」。
-4. **通道情绪**：perch 的 `ok=false + error=…busy…` 和 GUI 通道 的 429/5xx 早先一律记 abstain，
-   看着像评审席不表态。改为**退避重试**（perch 45/90s、HTTP 30/60s），仍失败才 abstain 并写明状态码；
+4. **通道情绪**：快照型 的 `ok=false + error=…busy…` 和 GUI 通道 的 429/5xx 早先一律记 abstain，
+   看着像评审席不表态。改为**退避重试**（快照型 45/90s、HTTP 30/60s），仍失败才 abstain 并写明状态码；
    `--ref <sha>` 新增，供已 commit 的卡评「该提交相对父提交」——早先 commit 后工作区是干净的，
    一张票连 diff 都没有。
 
@@ -1705,19 +1741,19 @@ GUI 通道 回 504/429。人是照着提示改了实现、跑了闸门，票却�
 ## 1.29.1 — 2026-11-26（评审桥：找得到卡、看得见改动、读得懂回包）
 
 **起因**：`lescio-cfallback-p0` 首轮两席都 abstain，理由三条都不是「活没干」，是桥没喂到：
-验收条款段为空、四个脚本「零 diff」、perch 回包被当成「没有合规末行」。逐条查证后修五处。
+验收条款段为空、四个脚本「零 diff」、快照型 回包被当成「没有合规末行」。逐条查证后修五处。
 
 - `task_dir()`：评审命令的 cwd 是**卡的 worktree**，`.aurora/tasks/` 却在主仓 ⇒ 原先只认 `AURORA_REPO`，
   找不到卡就没有验收条款、没有 evidence。改为从 work/repo 各上溯 5 层找 `.aurora/tasks/<id>`。
 - `acceptance_of()`：主仓 `.aurora/tasks.json` 读不到时回落读 `<task>/task.json` 里的 `acceptance`。
 - diff 改**逐文件**：原先 `git diff HEAD` 一刀切截 24000 字，排在后面的脚本整段被切掉，
   评审因此判「零 diff」。现在每文件各给一份预算，未跟踪的新文件点名并附正文（`git diff HEAD` 看不见新文件）。
-- perch 回包键：正文在 `assistantText`，不是 `text/content/output`。取不到就回落成整个信封 ⇒
+- 快照型 回包键：正文在 `assistantText`，不是 `text/content/output`。取不到就回落成整个信封 ⇒
   末行永远不是 JSON ⇒ 无条件 abstain。
-- perch 提示词截断后再**接回末行要求**（原先 `prompt[:14000]` 把末尾「末行只输出 JSON」砍掉，
+- 快照型 提示词截断后再**接回末行要求**（原先 `prompt[:14000]` 把末尾「末行只输出 JSON」砍掉，
   模型给了大段分析也白判）。排障加 `AUR_BRIDGE_DUMP=<路径>`（只在显式给 env 时落模型原话）。
 
-**验证**：同卡用修好的桥复跑 perch：由「模型未给出合规末行」变为给出实质意见——
+**验证**：同卡用修好的桥复跑 快照型：由「模型未给出合规末行」变为给出实质意见——
 「L8 判据已见 diff 且三型红成立，但 selftest 负例零 diff、四脚本仍无 live 实跑」→ 仍 abstain。
 ⛔ 这条 abstain 是**真意见**，不是通道故障：卡上 test 只登记了 `selftest.py` 一条命令，
 其余闸是我在宿主侧实跑、写进交接单的「自述」。下一张卡要把多闸串进 `test_command`，账本才有 live 行。
@@ -1738,16 +1774,16 @@ GUI 通道 回 504/429。人是照着提示改了实现、跑了闸门，票却�
 - 新警告 `slow_brain_timeout`：实现器是外部模型且 `timeout_seconds < 3600` 时提示「慢脑配短超时＝钱白花」——
   把这次事故固化成卡面提醒（⛔ 不拦，慢脑也可能只是在等网络）。
 - `review_bridge.py` 加固：`--evidence auto` 自动拼 `.aurora/tasks/<id>/evidence/` 四件（`result.md`／
-  `ledger.jsonl`／`implement.done.json`／`verdicts.json`）。`perch` provider 自动加「禁工具跑命令」前缀并把
+  `ledger.jsonl`／`implement.done.json`／`verdicts.json`）。`快照型` provider 自动加「禁工具跑命令」前缀并把
   `stdin` 置 `DEVNULL`（不置就挂死在「等待标准输入」），提示词截 14000 字（超了它在非交互下直接超时）。
-- `crew.py` 修一处误杀：`probe_review_capability` 曾把 `review_bridge.py --provider perch …` 里的 `perch`
-  当执行器，判「没写 `--mode`」拒卡。现在先认桥（桥自己读 diff／证据，能力在桥这侧），perch 裸跑仍要 `--mode agents`。
+- `crew.py` 修一处误杀：`probe_review_capability` 曾把 `review_bridge.py --provider 快照型 …` 里的 `快照型`
+  当执行器，判「没写 `--mode`」拒卡。现在先认桥（桥自己读 diff／证据，能力在桥这侧），快照型 裸跑仍要 `--mode agents`。
 - `run_command` 修一处真漏杀（**这条正是自 1.28.0 起一直挂着的 `timeout terminates descendants`**）：旧逻辑只在
   「父进程还活着」时才补 `SIGKILL`；实测 macOS ＋ Python 3.14 下父被 `SIGTERM` 收掉后**孙进程仍留在同组继续跑**
   （孙 1.5s 就落盘，5s 宽限足够它写完）。改为：`TERM` → 宽限 0.6s → **无条件对整组补 `SIGKILL`** → 收尾 2s。
 - 船员正本 `.aurora/crew.json`：水手席定位改 `writer_only`（长文／改写／批量文本），新增 `implementers`
   段写明 host 契约与慢脑教训；备份 `.bak-20261126-pre-hostmode`。
-- 自检 ＋5（host 卡过预检／无交接单停 exit 3／桥不被误判／裸 perch 仍拒／超时漏杀）⇒ **241/241 全绿**
+- 自检 ＋5（host 卡过预检／无交接单停 exit 3／桥不被误判／裸 快照型 仍拒／超时漏杀）⇒ **241/241 全绿**
   （长期挂项已修，非豁免）。卡集新增 `lescio-cfallback-p0`（P0-2，host 实现）。
 
 ## 1.28.0 — 2026-11-26（豆包模式：一席一会话，档位可核）
@@ -1848,7 +1884,7 @@ stderr 是被整条丢掉的，**默认关就等于默认真看不见**，等于
 都不是代码写错，而是**豆包这两个字没被认出来**。
 
 **① harness 不认识豆包。** `crew assign` 四席全部报「不认识的 harness，无法构造探活命令」——
-`_harness_of()` 只认 perch／relay(:8994)／通用 CLI 宿主／本地 CLI 席。补三处：`_harness_of` 认出
+`_harness_of()` 只认 快照型／relay(:8994)／通用 CLI 宿主／本地 CLI 席。补三处：`_harness_of` 认出
 `cli-anything-doubao`（包装脚本名必须字面带这个词，探活按命令首个词认人）；`_build_probe_command`
 发最小问；`_landing_from_output` 认豆包回执（只有正文＋「· 用时／后端 applescript」，无 provider/model）
 ⇒ `("doubao","",has_text)`，`probe_model` 放它走 `landing_unverifiable`（记账放行，不当不可用废席位）。
@@ -1946,16 +1982,16 @@ plain 返回空、run_task 源码接入点。自检 201 → 204。
 
 ## 1.23.0 — 2026-11-25（三席换 harness；探活认各自回执；落档不可自证要记不要拦）
 
-**一、三席换人（用户令）。** 大副改 `本地 CLI 席` 的 M3、二副改 `perch-deepseek-v4.1-flash`、
+**一、三席换人（用户令）。** 大副改 `本地 CLI 席` 的 M3、二副改 `快照型-deepseek-v4.1-flash`、
 水手改 `oc-GUI 通道-spark`。实测三席都能跑，但落档姿势各不相同：
 - 大副 M3：`本地 CLI 席 exec` 本身 401 派不动（本地AI通道 43 号档 §七），唯一可跑姿势是经
   `:8994` relay 直发 Anthropic Messages。命令用 `AUR_PROMPT` 传 prompt、`python3 -c` 内联调用。
-- 二副：perch `--model deepseek-v4.1-flash`，落档 `openrouter/deepseek/deepseek-v4.1-flash`。
+- 二副：快照型 `--model deepseek-v4.1-flash`，落档 `openrouter/deepseek/deepseek-v4.1-flash`。
 - 水手：通用 CLI 宿主 `--model GUI 通道一号/spark-x2.6`。
 
-**二、`probe_model` 按 harness 分派。** 旧版只认 perch 的 `contextSnapshot`——本地 CLI 席 relay 和
+**二、`probe_model` 按 harness 分派。** 旧版只认 快照型 的 `contextSnapshot`——本地 CLI 席 relay 和
 通用 CLI 宿主 的回执形状完全不同，会判假阳性或假阴性。新增 `_harness_of()` 按命令内容识别
-perch／relay／通用 CLI 宿主／本地 CLI 席 四路，各自构造探活命令、各自读落档字段（§2.389「答案在哪个字段」）：
+快照型／relay／通用 CLI 宿主／本地 CLI 席 四路，各自构造探活命令、各自读落档字段（§2.389「答案在哪个字段」）：
 - relay：评审命令 print 裸正文（票能被 `extract_assistant_text` 抽到），探活时加 `AUR_PROBE=1`
   多打一行 `__AUR_LANDING__{...}` 供落档核验。
 - 通用 CLI 宿主：实测 `--format json` 的流**不带任何模型身份字段** ⇒ 跑通也只标 `landing_unverifiable`，
@@ -1999,7 +2035,7 @@ run。落档不可自证不是不可用——是「跑通了、有正文，但�
 
 **四、harness 检测与模型推荐（`crew_harness.py`）。** 用户通常只装一个 harness，他说的模型名
 是那个 harness 里的。新增 `aurora crew models [--role captain]`：认当前 harness（PATH + 环境变量）、
-现取该 harness 的模型清单（perch 对未知模型名会把整张表吐在报错里——不需要额外命令、不需要登录态）、
+现取该 harness 的模型清单（快照型 对未知模型名会把整张表吐在报错里——不需要额外命令、不需要登录态）、
 按角色给推荐（评审席偏强推理档，实现器偏快档）。⛔ 只给候选，不判可用；**清单外的名字照样能填**。
 交互选角也改了：先报「你手上有什么」，模型那一栏可以填编号、填名字、说「随便」，或直接回车自己拼命令。
 
@@ -2008,14 +2044,14 @@ run。落档不可自证不是不可用——是「跑通了、有正文，但�
 「无输出」⇒ 好模型被判死。现在扫出所有**顶层**引号串，取最长的那个当任务串。
 
 **六、票面优先于退出码（第五层假阳性，也是第一层假阴性）。** 旧版只在退出码 0 时才去读评审票。
-但 `perch run` 的退出码是它自己的约定（2 = 有工具调用失败或被拦），跟「评审席判了什么」无关。
+但 `快照型 run` 的退出码是它自己的约定（2 = 有工具调用失败或被拦），跟「评审席判了什么」无关。
 2026-11-25 实测：gemini 船长逐条核了 7 项 acceptance、跑了夹具、末行明确 `{"verdict":"pass"}`，
-而 perch 退 2 ⇒ 票被丢掉 ⇒ 记成 `review=fail` ⇒ **好产物被判死**。
+而 快照型 退 2 ⇒ 票被丢掉 ⇒ 记成 `review=fail` ⇒ **好产物被判死**。
 前四层都是「没跑被读成通过」，这一层反过来是「跑了且通过被读成没通过」。
 现在无条件读票；退出码只在没读到票时区分三种情形：`reviewer_timeout`（没跑完，不是不同意）、
 `no_matching_vote`（跑完了但没说票）、`command_failed`（真起不来）。
 
-**七、长输出头尾都留（`smart_keep`）。** `perch run --json` 的输出顺序是「正文在前、
+**七、长输出头尾都留（`smart_keep`）。** `<exe> run --json` 的输出顺序是「正文在前、
 contextSnapshot 在后」，而旧版 `output[-8000:]` 只留尾部 ⇒ 评审席说了什么被 token 统计整段挤掉，
 账本里只剩 `"inputTokens": 18401` 这类数字。**评审的理由比它的 token 数重要得多。**
 现在头留 60%、尾留 40%，中间插一行说明截了多少字。
@@ -2031,7 +2067,7 @@ contextSnapshot 在后」，而旧版 `output[-8000:]` 只留尾部 ⇒ 评审�
 静默期吐日志、阻塞日志不抢裁决层的活、正文从 JSON 信封里取出、无正文时报 error、
 普通输出不被当信封拆、抽取先于截断。
 
-**十、正文抽取（第六层，2026-11-25 实跑抓到）。** `perch run --json` 的顶层字段是
+**十、正文抽取（第六层，2026-11-25 实跑抓到）。** `<exe> run --json` 的顶层字段是
 `{ok, status, prompt, cwd, threadId, runId, durationMs, assistantText, events, segments,
 contextSnapshot, error}`——**模型说的话在 `assistantText`**，而 `contextSnapshot` 一个字段
 就占整个 JSON 的 **96%**（实测 200,714 字里 147,897 字）。前五层一直在修「怎么截这段
@@ -2085,7 +2121,7 @@ about 4d 15h.`——**评审席根本没启动**，产物从头到尾没被审�
 - 折叠打「已略 N 行」计数，⛔ 不静默吞。
 - 自检加 h19 断言（bulk 折叠、verdict/reason 照显）→ 182/182。
 
-**实测处置**：船长换 `perch-auto`（`--model auto`，Roost 自动路由，实跑落档 wandb/Qwen3.6-35B-A3B）。卡集源 `.aurora/tasks.json` 与单卡状态文件的 `review_commands`／`reviewer_ids` 都从 `captain-gemini` 改成 `captain-auto`——之前只改了后者，`--rework` 从卡集源读命令，所以第一轮仍用限额的 gemini。三席探活全 ✓；重跑船 `review=pass goal=pass`、`state=ready_to_commit`，评审票 `captain-auto` 给了 7 项 acceptance 逐条实测的实质理由，不是限额也不是空票。货在 worktree，未 commit。
+**实测处置**：船长换 `快照型-auto`（`--model auto`，Roost 自动路由，实跑落档 wandb/Qwen3.6-35B-A3B）。卡集源 `.aurora/tasks.json` 与单卡状态文件的 `review_commands`／`reviewer_ids` 都从 `captain-gemini` 改成 `captain-auto`——之前只改了后者，`--rework` 从卡集源读命令，所以第一轮仍用限额的 gemini。三席探活全 ✓；重跑船 `review=pass goal=pass`、`state=ready_to_commit`，评审票 `captain-auto` 给了 7 项 acceptance 逐条实测的实质理由，不是限额也不是空票。货在 worktree，未 commit。
 
 
 ### 十七、靠岸说明：证据齐了还得有人讲成人话
@@ -2119,13 +2155,13 @@ about 4d 15h.`——**评审席根本没启动**，产物从头到尾没被审�
 `probe_role()` 把角色名传进 slot 副本，只有 `captain`／`mate`／`second_mate` 走这条闸。
 改完船长重跑：逐条核了 7 项 acceptance、自己跑夹具、末行给 `verdict: pass`——这才是真票。
 
-**三、P7 闸补内容扫描。** 第一版只查文件名（`mcp.json`／`.perch`），漏了「内容里的宿主残留」。
+**三、P7 闸补内容扫描。** 第一版只查文件名（`mcp.json`／`.快照型`），漏了「内容里的宿主残留」。
 外发件里出现本机绝对路径或宿主配置根，等于把写作者的机器布局带出去——对读者无用，对作者是泄露。
 新增 `scan_host_leaks()`：扫解包后的文本文件，抓 `/Users/<名>/`、`/home/<名>/`、`C:\Users\<名>`、
 `~/.{orca,dsh,copilot,codex,claude,config/通用 CLI 宿主}/`。判据是「泄露了写作者的机器布局」而不是
 「出现了斜杠路径」，所以 `/Users/someone/`（测试反例占位符）、`<配置根>`（通用示例）不算；
 `scripts/hooks/install.py`（用法示例）与本闸自身（正则字面量，自指）进白名单。
-首跑抓出 4 处，其中 `CHANGELOG.md` 的 `~/<库>/...` 与 `triggers-and-hooks.md` 的五条宿主配置根是真泄露，已改。
+首跑抓出 4 处，其中 `CHANGELOG.md` 的绝对主路径与 `triggers-and-hooks.md` 的五条宿主配置根是真泄露，已改。
 
 **四、文档口径与代码对齐（六条，全部核过正本）。**
 - `SKILL.md` 规则 13 与自检清单还写「裸 `--resume` 会被 `acceptance_changed` 拒」，
@@ -2364,7 +2400,7 @@ SKILL.md 在「成本与不可逆动作」之后新增「立意边界」：天�
 
 **3. 新增交付面脚本（此处记录，实现属同批代码侧工作流）。**
 
-- `scripts/pack.py`：交付打包，剔除 `.perch/`、`__pycache__/`、`*.pyc`、`.DS_Store`；
+- `scripts/pack.py`：交付打包，剔除 `.快照型/`、`__pycache__/`、`*.pyc`、`.DS_Store`；
 - `scripts/check_delivery.py`：体量／交付面／引用／P7／禁用词五件闸。
 
 **4. 代码侧改动（同批，其他工作流完成）。**
