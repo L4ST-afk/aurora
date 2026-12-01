@@ -2139,12 +2139,15 @@ def main():
         ]}))
         imported = setup_run("--from", "cards.json", "--force", "--no-probe", target_repo=import_repo)
         expected_commands = [
-            shlex.join(["python3", "scripts/aurora.py", "--repo", str(import_repo), action, "--task", imported_id])
+            shlex.join([sys.executable, str(AURORA), "--repo", str(import_repo), action, "--task", imported_id])
             for action in ("run", "status")
         ]
+        guide_dry_run = guide.read_text().split("```bash\n", 1)[1].splitlines()[0]
+        from_project = subprocess.run(shlex.split(guide_dry_run), cwd=import_repo,
+                                      capture_output=True, text=True)
         total += 1; passed += test(
             "setup prints runnable commands for the first imported card in both guides",
-            imported.returncode == 0 and all(
+            imported.returncode == from_project.returncode == 0 and imported_id in from_project.stdout and all(
                 all(command in output for command in expected_commands) and "hello-aurora" not in output
                 for output in (imported.stdout, guide.read_text())
             ),
