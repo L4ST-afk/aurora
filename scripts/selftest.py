@@ -3038,6 +3038,40 @@ def main():
             installed_ok = False
         total += 1; passed += test("installed launcher resolves chained links", installed_ok)
 
+        with tempfile.TemporaryDirectory(prefix="aurora-install-") as install_home:
+            bin_dir = Path(install_home) / "custom tools"
+            rc_file = Path(install_home) / ".bashrc"
+            install_env = {"HOME": install_home, "PATH": os.defpath, "AURORA_BIN_DIR": str(bin_dir)}
+            installer = ["sh", str(launcher.with_name("install-cli.sh"))]
+            unrelated = ('# export PATH="$HOME/custom tools:$PATH"\n'
+                         'export PATH="$HOME/.local/bin:$HOME/custom tools-old:$PATH"\n')
+            rc_file.write_text(unrelated, encoding="utf-8")
+            hint = subprocess.check_output(installer, env=install_env, text=True)
+            export = next((line.strip() for line in hint.splitlines()
+                           if line.strip().startswith("export PATH=")), "")
+            found = subprocess.run(["sh", "-c", export + "\ncommand -v aurora"],
+                                   env=install_env, capture_output=True, text=True)
+            total += 1; passed += test(
+                "installer PATH hint locates the custom launcher and leaves the rc file alone",
+                found.returncode == 0 and found.stdout.strip() == str(bin_dir / "aurora")
+                and rc_file.read_text(encoding="utf-8") == unrelated,
+            )
+            rc_file.write_text('export PATH="$HOME/other:$HOME/custom tools:$PATH"\n', encoding="utf-8")
+            configured = subprocess.check_output(installer, env=install_env, text=True)
+            total += 1; passed += test(
+                "installer recognizes the custom directory among several PATH entries",
+                "PATH 已配好" in configured and str(bin_dir) in configured,
+            )
+            default_env = {"HOME": install_home, "PATH": os.defpath}
+            default_reports = []
+            for entry in ('~/.local/bin:$PATH', '"$HOME/.local/bin":$PATH'):
+                rc_file.write_text("export PATH=" + entry + "\n", encoding="utf-8")
+                default_reports.append(subprocess.check_output(installer, env=default_env, text=True))
+            total += 1; passed += test(
+                "installer still recognizes tilde and individually quoted default PATH entries",
+                all("PATH 已配好" in report for report in default_reports),
+            )
+
         # ── 借鉴批（2026-11-24）：按阶段续跑 / diff / 结构化日志 ──────────────
         # 这一批解决「续跑不重复付钱」和「改动看得见」，⛔ 不动裁决。
 
