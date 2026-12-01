@@ -29,6 +29,7 @@ import json
 import os
 import channels
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -4218,13 +4219,77 @@ def _run_alive(repo, task_id, process_lines=None):
     return False, "没有 run 进程"
 
 
+_VIEWER_PYTHON = re.compile(r"[Pp]ython(?:\d+(?:\.\d+)*(?:t?d?|-dbg))?")
+
+
+def _viewer_raw_path(command):
+    fields = command.split(maxsplit=1)
+    if fields and fields[0].startswith("/") and any(char in fields[0] for char in "'\"\\"):
+        return fields[0]
+    return ""
+
+
+def _viewer_command_tokens(command, count=2):
+    argv = shlex.shlex(command, posix=True)
+    argv.whitespace_split = True
+    argv.commenters = ""
+    tokens = []
+    try:
+        for _ in range(count):
+            if _viewer_raw_path(command[argv.instream.tell():]):
+                return ("",) * count
+            tokens.append(argv.get_token() or "")
+    except ValueError:
+        return ("",) * count
+    return tuple(tokens)
+
+
+def _view_script_matches(pid, command):
+    executable, script = _viewer_command_tokens(command)
+    if (_VIEWER_PYTHON.fullmatch(os.path.basename(executable))
+            and os.path.basename(script) == "aurora_view.py"):
+        return True
+
+    # ps 可能原样输出空格、引号或反斜杠。用同一 PID 的信息确定解释器边界。
+    if not command.startswith("/") or not re.search(rf"/{_VIEWER_PYTHON.pattern}\s", command):
+        return False
+    try:
+        if sys.platform == "darwin":
+            executable = subprocess.run(
+                ["ps", "-ww", "-p", str(pid), "-o", "comm="], capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=5, check=True,
+            ).stdout.strip()
+        elif sys.platform.startswith("linux"):
+            with Path("/proc", str(pid), "cmdline").open("rb") as handle:
+                fields = handle.read(8192).split(b"\0", 2)
+            if len(fields) != 3:
+                return False
+            executable, script = map(os.fsdecode, fields[:2])
+        else:
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    if (not executable.startswith("/")
+            or not _VIEWER_PYTHON.fullmatch(os.path.basename(executable))
+            or not command.startswith(executable)
+            or not command[len(executable):len(executable) + 1].isspace()):
+        return False
+    if sys.platform == "darwin":
+        script_args = command[len(executable):]
+        script = _viewer_raw_path(script_args)
+        if not script:
+            script, = _viewer_command_tokens(script_args, count=1)
+    return os.path.basename(script) == "aurora_view.py"
+
+
 def _view_pids():
     """本机所有 aurora_view.py 进程：(pid, repo, cmd)。只读 `ps`，不探端口、不猜。
 
     2026-11-28 修（`--stop` 实测踩到）：旧版只做 `"aurora_view.py" in line` 子串匹配，
     于是 `grep aurora_view.py`、`zsh -c "... aurora_view.py ..."` 这类**命令行里提到它**
     的进程也被当成查看器 ⇒ `--stop` 把自己的 shell 一起杀了（实测 SIGTERM 掉整条命令）。
-    判据：必须是**解释器直接跑这个脚本**——命令行里 `aurora_view.py` 前面得是 python。
+    只识别 Python 直接运行本脚本。macOS Framework Python 在进程表里的程序名是 `Python`。
     """
     try:
         out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
@@ -4239,11 +4304,11 @@ def _view_pids():
         head, _, cmd = line.partition(" ")
         if not head.isdigit():
             continue
-        # ⛔ 只认「python ... aurora_view.py」：前面必须是解释器，且脚本名后跟空格或行尾
-        if not re.search(r"\bpython[\d.]*\S*\s+\S*aurora_view\.py(\s|$)", cmd):
+        pid = int(head)
+        if not _view_script_matches(pid, cmd):
             continue
         m = re.search(r"--repo\s+(\"[^\"]+\"|'[^']+'|\S+)", cmd)
-        procs.append((int(head), m.group(1).strip("\"'") if m else None, cmd))
+        procs.append((pid, m.group(1).strip("\"'") if m else None, cmd))
     return procs
 
 

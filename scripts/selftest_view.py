@@ -612,6 +612,76 @@ class ViewLogicTest(unittest.TestCase):
 
 
 class ViewLifecycleTest(unittest.TestCase):
+    def test_view_process_matches_only_direct_python_script(self):
+        commands = [
+            (101, "/Library/Frameworks/Python.framework/Versions/3.10/Resources/Python.app/Contents/MacOS/Python "
+                  "/fixture/aurora_view.py --repo /fixture"),
+            (102, "/opt/python3.12 /fixture/aurora_view.py --repo /fixture"),
+            (103, '"/opt/Python Env/python3" "/fixture with spaces/aurora_view.py" --repo "/fixture with spaces"'),
+            (104, "/bin/grep aurora_view.py"),
+            (105, "/bin/zsh -c python3 /fixture/aurora_view.py"),
+            (106, "/opt/python3 /fixture/other.py /fixture/aurora_view.py"),
+            (107, "/opt/python3 /fixture/not_aurora_view.py"),
+            (108, "/opt/python-tool /fixture/aurora_view.py"),
+            (109, "/opt/python3 /fixture/aurora_view.py/"),
+            (110, '"/opt/Python /nested/O\'Brien/python3" "/fixture with spaces/aurora_view.py" --repo /fixture'),
+        ]
+        snapshot = subprocess.CompletedProcess(
+            ["ps"], 0, stdout="\n".join(f"{pid} {command}" for pid, command in commands),
+        )
+        with patch.object(aurora_view.subprocess, "run", return_value=snapshot):
+            self.assertEqual(aurora_view._view_pids(), [
+                (101, "/fixture", commands[0][1]),
+                (102, "/fixture", commands[1][1]),
+                (103, "/fixture with spaces", commands[2][1]),
+                (110, "/fixture", commands[9][1]),
+            ])
+
+    def test_darwin_view_process_uses_pid_for_ambiguous_absolute_paths(self):
+        executable = "/opt/python environment/bin/python3"
+        viewer = f"{executable} /fixture/aurora_view.py --repo /fixture"
+        cases = [
+            (viewer, executable, "/fixture"),
+            (f"/bin/zsh -c {viewer}", "/bin/zsh", None),
+            (f"{executable} /fixture/helper.py /fixture/aurora_view.py", executable, None),
+            (viewer, "/opt/Other Interpreter/python3", None),
+        ]
+        for directory in ("/tmp/O'Brien", '/tmp/double"quote', r"/tmp/literal\backslash"):
+            python_path = f"{directory}/python3"
+            script_path = f"{directory}/aurora_view.py"
+            cases.extend([
+                (f"{python_path} /fixture/aurora_view.py --repo /fixture", python_path, "/fixture"),
+                (f"/opt/python3 {script_path} --repo /fixture", "/opt/python3", "/fixture"),
+                (f"/opt/python3 {script_path} --repo {directory}", "/opt/python3", directory),
+                (f"/opt/python3 {directory}/helper.py {script_path}", "/opt/python3", None),
+            ])
+
+        def process_snapshot(args, **kwargs):
+            if "-p" in args:
+                output = cases[int(args[args.index("-p") + 1]) - 201][1]
+            else:
+                output = "\n".join(f"{pid} {command}" for pid, (command, _, _) in enumerate(cases, 201))
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+        with (patch.object(aurora_view.sys, "platform", "darwin"),
+              patch.object(aurora_view.subprocess, "run", side_effect=process_snapshot)):
+            self.assertEqual(aurora_view._view_pids(), [
+                (pid, repo, command) for pid, (command, _, repo) in enumerate(cases, 201)
+                if repo is not None
+            ])
+
+    def test_linux_view_process_reads_actual_script_after_spaced_interpreter(self):
+        executable = "/opt/Spaced Interpreter/python3"
+        command = f"{executable} /fixture/aurora_view.py --repo /fixture"
+        fields = f"{executable}\0/fixture/aurora_view.py\0--repo\0/fixture\0".encode()
+        with (patch.object(aurora_view.sys, "platform", "linux"),
+              patch.object(Path, "open", return_value=io.BytesIO(fields))):
+            self.assertTrue(aurora_view._view_script_matches(301, command))
+        other_script = fields.replace(b"/fixture/aurora_view.py", b"/fixture/helper.py")
+        with (patch.object(aurora_view.sys, "platform", "linux"),
+              patch.object(Path, "open", return_value=io.BytesIO(other_script))):
+            self.assertFalse(aurora_view._view_script_matches(301, command))
+
     def test_view_command_survives_launcher_exit(self):
         with tempfile.TemporaryDirectory(prefix="aurora-view-lifecycle-") as tmp:
             repo = Path(tmp)
