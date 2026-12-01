@@ -39,11 +39,11 @@ aurora crew models --json
 
 做三件事：认当前 harness（PATH + 环境变量）、现取该 harness 的模型清单、按角色给推荐。
 
-**为什么现取而不是硬编码**：清单会变（旧 id 漂移）。perch 对未知模型名会把整张可用表
+**为什么现取而不是硬编码**：清单会变（旧 id 漂移）。快照型执行器对未知模型名会把整张可用表
 吐在报错里——这是唯一不花钱、不需要登录态就能拿到清单的路子：
 
 ```sh
-perch run "x" --model __nope__ --json
+<exe> run "x" --model __nope__ --json
 # → 未知的模型：__nope__。请尝试等级（standard, ...）、auto，或指定名称的模型（a, b, c ...）
 ```
 
@@ -67,7 +67,7 @@ perch run "x" --model __nope__ --json
 | 深 | 真跑一次最小探活，读回执 `contextSnapshot` 比对声明 | `crew probe`、`run` 前的船员闸（几十秒） |
 
 ⛔ 判据不看退出码、不看 `ok:true`——只看落档的 provider/modelId。
-2026-11-25 实测：`perch run --model gemini-4-hydrogen` 回 `ok:true`、正文正常，
+2026-11-25 实测：`<exe> run --model <名>` 回 `ok:true`、正文正常，
 但回执 `contextSnapshot.provider` 是 `auto`——**模型名被静默回退，命令却成功了**。
 
 ## 五、评审席必须能读能跑

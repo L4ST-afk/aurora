@@ -32,7 +32,7 @@
 ## 两级探活（2026-11-25 第二版）
 
 第一版只查「命令第一个词在 PATH 里吗」。2026-11-25 实测证明这不够：
-`perch run --model gemini-4-hydrogen` 回 `ok:true`、正文正常，但
+`<exe> run --model <名>` 回 `ok:true`、正文正常，但
 `contextSnapshot.provider` 是 `auto`——**模型名被静默回退，命令却成功了**。
 只查可执行文件的探活会对这种情形报 `probe_ok: true`，等于假阳性。
 
@@ -335,14 +335,14 @@ def probe_review_capability(command: str) -> dict:
     """检查评审命令有没有读文件/跑命令的能力。
 
     判据分两类，⛔ 不能一刀切（2026-11-25 修）：
-    - **perch 类命令**（`perch run ...`）：能力由 `--mode` 决定。`--mode ask` 是纯问答，
+    - **声明了能力参数的命令**（本机配置 `capability`，如 `<exe> run ... --mode ask`）：
       没有文件与命令工具；`--mode agents`／`plan` 有。没写 `--mode` 一律拒——
       默认档未必带工具，而「凭上下文猜」投出来的票不是证据。
     - **本地脚本**（`python3 scripts/review.py` 之类）：它自己就是跑在本机的程序，
       读文件跑命令是它的本职，⛔ 不该要求它写 `--mode`。判过。
 
     ⚠️ 上一版对**所有**命令都要求 `--mode agents`，会把合法的本地脚本评审判死——
-    那是把「perch 的档位概念」硬套到别的执行器上。
+    那是把某一家的档位概念硬套到别的执行器上。
 
     ⛔ 本件不跑真活验证它「真的读了」——那要花钱且要构造场景。
     它只拦最确定的一种错：把评审席放进一个明确没有工具的档位。
@@ -350,32 +350,35 @@ def probe_review_capability(command: str) -> dict:
     cmd = (command or "").strip()
     if not cmd:
         return {"ok": False, "reason": "评审命令为空"}
-    # 只有 perch 类命令才有 --mode 这回事。判据：命令里出现 perch 可执行名。
-    # ⚠️ 2026-11-26 修：先剔掉「本库自己的评审桥」——`review_bridge.py --provider perch …`
-    # 里的 perch 是参数值，不是执行器。桥自己读 diff/证据、只向外发文本，能力由它保证。
     if "review_bridge.py" in cmd:
         return {"ok": True, "mode": "bridge",
                 "note": "review_bridge.py：本地读 diff/证据再外发，工具能力由桥保证，不适用 --mode"}
-    is_perch = bool(re.search(r"(^|[\s;&|/])perch(\.exe)?\s", cmd + " "))
-    if not is_perch:
+    exe, spec = _harness_and_spec(cmd)
+    cap = (spec or {}).get("capability")
+    if not isinstance(cap, dict):
+        # 本机配置没声明「这一席的能力由哪个参数决定」⇒ 当它是本地脚本：读文件跑命令是本职。
         return {"ok": True, "mode": "local-script",
                 "note": "本地脚本评审：读文件/跑命令是它自己的事，不适用 --mode 判据"}
-    if "--mode ask" in cmd:
+    flag = str(cap.get("flag") or "--mode")
+    allow = [str(x) for x in (cap.get("allow") or ["agents", "plan"])]
+    deny = [str(x) for x in (cap.get("deny") or ["ask"])]
+    hit_deny = next((x for x in deny if f"{flag} {x}" in cmd), None)
+    if hit_deny:
         return {
             "ok": False,
-            "reason": ("评审席跑在 --mode ask 里：没有读文件/跑命令的工具，只能凭上下文猜。"
-                       "改成 --mode agents。⛔ 否则它说「看不到不能判」时退出码仍是 0，"
+            "reason": (f"评审席跑在 {flag} {hit_deny} 里：没有读文件/跑命令的工具，只能凭上下文猜。"
+                       f"改成 {flag} {allow[0]}。⛔ 否则它说「看不到不能判」时退出码仍是 0，"
                        "legacy_all 会把「进程退出了」读成「评审通过了」。"),
         }
-    if "--mode agents" in cmd or "--mode plan" in cmd:
-        return {"ok": True, "mode": "agents" if "--mode agents" in cmd else "plan"}
-    # perch 但没写 --mode：默认档未必带工具，拒。
+    hit_allow = next((x for x in allow if f"{flag} {x}" in cmd), None)
+    if hit_allow:
+        return {"ok": True, "mode": hit_allow}
+    # 没写这个参数：默认档未必带工具，拒。
     return {
         "ok": False,
-        "reason": ("perch 评审命令没声明 --mode。默认档未必带读文件/跑命令的工具，"
-                   "评审会退化成「凭上下文猜」。显式写 --mode agents。"),
+        "reason": (f"评审命令没声明 {flag}。默认档未必带读文件/跑命令的工具，"
+                   f"评审会退化成「凭上下文猜」。显式写 {flag} {allow[0]}。"),
     }
-
 
 
 # 探活用的最小提示：只要两个字，够短，不烧钱
@@ -394,7 +397,7 @@ PROBE_FIX = {
     "landing_unverifiable": (
         "这一席跑通了、有正文，但该 harness 的回执不带模型身份，落档无法自证。"
         "这不是「不可用」，是「核不到」——天明渡会放行并记账。"
-        "要真核：换一个回执带 provider/modelId 的 harness（perch 类），或接受「放行记账」这个状态。"
+        "要真核：换一个回执带 provider/modelId 的快照型 harness，或接受「放行记账」这个状态。"
     ),
     "gui_probe": (
         "豆包 GUI 席只能靠接管：⓪ 先把 App 停在「工作」首页——CLI 起手要点「新工作任务」，"
@@ -519,6 +522,17 @@ def _run_streaming(cmd: str, timeout: int, label: str, quiet: bool = True) -> tu
 # 再并一组各家通用的档位词——仓里只放通用词，不点厂商。
 GENERIC_TIER_WORDS = ("auto", "default", "standard", "standard 1m", "pro", "pro 1m",
                       "max", "high", "medium", "low")
+
+
+def _harness_and_spec(command: str) -> tuple[str, dict]:
+    """命令里第一个出现在本机执行器表的可执行名 → (名字, 规格)。认不出返回 ("", {})。"""
+    table = channels.harness_table() or {}
+    for tok in re.split(r"[\s;&|]+", str(command or "") + " "):
+        name = os.path.basename(tok.strip("'\""))
+        spec = table.get(name) if name else None
+        if isinstance(spec, dict):
+            return name, spec
+    return "", {}
 
 
 def _tier_words() -> set[str]:
@@ -750,7 +764,7 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
 
     actual_provider, actual_model, ran_ok = _landing_from_output(harness, _out or "")
     if _kind_of(harness) == "json_snapshot" and not ran_ok:
-        # perch 特有：ok:false 要报原文（上游忙／额度／报错）
+        # 快照型执行器特有：ok:false 要报原文（上游忙／额度／报错）
         payload = _extract_json(_out or "")
         if payload is not None and not payload.get("ok"):
             err = str(payload.get("error") or payload.get("status") or "未知")
@@ -773,7 +787,7 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
         return {"ok": True, "provider": actual_provider, "model": actual_model,
                 "gateway": actual_provider if actual_provider != expect_provider else None}
 
-    # 档位声明（2026-12-01 加，用户令「水手改 perch-auto」）：`--model auto/standard/pro`
+    # 档位声明（2026-12-01 加，用户令「水手改自动档」）：`--model auto/standard/pro`
     # 本来就是「让 CLI 自己挑」，落档必然是某个具体模型名，⛔ 不能拿它当「没落档」判红——
     # 那不是通道错，是声明方式不同。判据：**认档位即认它挑的那一个**，同时把实际落档
     # 记进回执（`tier` + `model`），⛔ 不静默当成点名成功。
@@ -795,7 +809,7 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
 def _build_probe_command(command: str) -> str | None:
     """把角色命令里的任务串换成最小提示，并确保带 --json。
 
-    角色命令形如：perch run "<长任务>" --model X --mode ask --cwd "$PWD" --json < /dev/null
+    角色命令形如：<exe> run "<长任务>" --model X --mode ask --cwd "$PWD" --json < /dev/null
     探活时把 "<长任务>" 换成 PROBE_PROMPT，其余原样。
 
     **2026-11-25 修**：旧版只找第一个 `"` 再找配对引号。任务串里若含 JSON 示例

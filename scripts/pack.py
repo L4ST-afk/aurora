@@ -4,7 +4,7 @@
 
 把技能目录打成 tar.gz，打包时按 ignore 规则剔除宿主残留：
 
-    .perch/        宿主 MCP 配置残留（如 .perch/mcp.json），非本件产物
+    工具自建目录    宿主 MCP 配置残留（如 <工具目录>/mcp.json），非本件产物
     __pycache__/   Python 字节码缓存目录
     *.pyc          Python 字节码文件
     .DS_Store      macOS 目录元数据
@@ -13,7 +13,7 @@
     python3 scripts/pack.py [--out /tmp/xxx.tar.gz] [--skill-dir <目录>]
 
 - 默认输出 /tmp/aurora-pack-<时间戳>.tar.gz，不写仓库；--out 给目录则在其下自动命名。
-- 只做「打包面剔除」：宿主上的 .perch/mcp.json 等文件原样保留，⛔ 不删除。
+- 只做「打包面剔除」：宿主上的工具目录/mcp.json 等文件原样保留，⛔ 不删除。
 - --skill-dir 仅供测试/复跑（默认取本脚本所在的技能目录）。
 - 退出码：0 成功，1 失败。
 """
@@ -32,9 +32,19 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 
 # 规则表：(匹配模式, 类型, 剔除理由)。
 # 类型 dir＝目录名精确匹配（整棵跳过），file＝文件名 fnmatch 匹配。
-# .perch/ 与 __pycache__/、*.pyc、.DS_Store 同级显式列出。
+# 工具自建目录（本机配置 `tool_dirs`）与 __pycache__/、*.pyc、*.DS_Store 同级显式列出。
+def _configured_tool_dirs() -> list[str]:
+    """本机配置里的工具自建目录（`channels.tool_dirs()`）；读不到就当没有。"""
+    try:
+        import channels  # noqa: PLC0415
+        return [str(d) for d in channels.tool_dirs()]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 IGNORE_RULES: list[tuple[str, str, str]] = [
-    (".perch", "dir", "宿主 MCP 配置残留（如 .perch/mcp.json），非本件产物"),
+    *[(d.strip("/"), "dir", f"宿主 MCP 配置残留（如 {d.strip('/')}/mcp.json），非本件产物")
+      for d in _configured_tool_dirs()],
     ("__pycache__", "dir", "Python 字节码缓存目录"),
     ("*.pyc", "file", "Python 字节码文件"),
     (".DS_Store", "file", "macOS 目录元数据"),
@@ -137,7 +147,8 @@ def main(argv=None) -> int:
     included, excluded = collect(skill_dir)
 
     print(f"[pack] 技能目录：{skill_dir}")
-    print(f"[pack] ignore 规则：.perch/、__pycache__/、*.pyc、.DS_Store")
+    print("[pack] ignore 规则：" + "、".join(
+        [d for d, _, _ in IGNORE_RULES]) + "（含工具自建目录）")
     print(f"[pack] 按规则剔除 {len(excluded)} 项：")
     for rel, reason in excluded:
         print(f"  - {rel}（{reason}）")

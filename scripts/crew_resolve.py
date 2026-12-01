@@ -23,6 +23,8 @@
 
 from __future__ import annotations
 
+import channels
+
 import re
 import unicodedata
 
@@ -42,26 +44,26 @@ ROLE_ALIASES = {
 # ⚠️ 这张表是**候选**，不是真相：真值在回执 contextSnapshot 里。
 # ⛔ 加新模型请同时给 provider——只写 model 名会在探活时判不了「落档对不对」。
 MODEL_ALIASES = (
-    # perch 池（45 号档实测：Pro 落 GLM-5.1、standard 落 Qwen3.6-35B-A3B）
-    ("gemini-4-hydrogen", "gemini", "gemini-4-hydrogen", "perch 直连，45 号档实测可派"),
-    ("gemini", "gemini", "gemini-4-hydrogen", "perch 池里的 gemini 档"),
+    # 快照通道的自动档（45 号档实测：pro 落 GLM-5.1、standard 落 Qwen3.6-35B-A3B）
+    ("gemini-4-hydrogen", "gemini", "gemini-4-hydrogen", "快照通道直连，45 号档实测可派"),
+    ("gemini", "gemini", "gemini-4-hydrogen", "快照通道池里的 gemini 档"),
     ("氢", "gemini", "gemini-4-hydrogen", "gemini-4-hydrogen 的中文简称"),
     ("deepseek-v4.1-flash", "openrouter", "deepseek/deepseek-v4.1-flash", "45 号档实测落档"),
     ("deepseek flash", "openrouter", "deepseek/deepseek-v4.1-flash", ""),
     ("deepseek-flash", "openrouter", "deepseek/deepseek-v4.1-flash", ""),
     ("ds flash", "openrouter", "deepseek/deepseek-v4.1-flash", ""),
     ("deepseek", "openrouter", "deepseek/deepseek-v4.1-flash", "默认给 flash 档"),
-    ("qwen3.6", "wandb", "Qwen/Qwen3.6-35B-A3B", "perch auto/standard 落档"),
+    ("qwen3.6", "wandb", "Qwen/Qwen3.6-35B-A3B", "自动档落档"),
     ("qwen", "wandb", "Qwen/Qwen3.6-35B-A3B", ""),
     ("千问", "wandb", "Qwen/Qwen3.6-35B-A3B", ""),
-    ("glm-5.1", "zai-org", "GLM-5.1", "perch Pro 落档"),
+    ("glm-5.1", "zai-org", "GLM-5.1", "自动档 pro 落档"),
     ("glm", "zai-org", "GLM-5.1", ""),
     ("智谱", "zai-org", "GLM-5.1", ""),
-    # perch 的档位名本身就是别名（--model pro 落 GLM-5.1）
-    ("pro 1m", "zai-org", "GLM-5.1", "perch --model 'pro 1m'"),
-    ("pro", "zai-org", "GLM-5.1", "perch --model pro"),
-    ("standard", "wandb", "Qwen/Qwen3.6-35B-A3B", "perch --model standard"),
-    ("auto", "wandb", "Qwen/Qwen3.6-35B-A3B", "perch 默认 auto"),
+    # 自动档的档位名本身就是别名（--model pro 落 GLM-5.1）
+    ("pro 1m", "zai-org", "GLM-5.1", "自动档 --model 'pro 1m'"),
+    ("pro", "zai-org", "GLM-5.1", "自动档 --model pro"),
+    ("standard", "wandb", "Qwen/Qwen3.6-35B-A3B", "自动档 --model standard"),
+    ("auto", "wandb", "Qwen/Qwen3.6-35B-A3B", "自动档默认 auto"),
 )
 
 # 「随便」「都行」「你定」这类词＝让解析器自己挑，⛔ 不是错误。
@@ -175,14 +177,14 @@ def candidates_for_any(role: str) -> list[dict]:
     if role in ("captain", "mate", "second_mate"):
         # 评审席：优先跨供应商，避免同源自评
         return [
-            {"provider": "gemini", "model": "gemini-4-hydrogen", "why": "perch 直连，跨供应商"},
-            {"provider": "zai-org", "model": "GLM-5.1", "why": "perch Pro 池"},
-            {"provider": "wandb", "model": "Qwen/Qwen3.6-35B-A3B", "why": "perch standard 池"},
+            {"provider": "gemini", "model": "gemini-4-hydrogen", "why": "快照通道直连，跨供应商"},
+            {"provider": "zai-org", "model": "GLM-5.1", "why": "自动档 pro 池"},
+            {"provider": "wandb", "model": "Qwen/Qwen3.6-35B-A3B", "why": "自动档 standard 池"},
         ]
     return [
         {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash", "why": "快且便宜"},
-        {"provider": "gemini", "model": "gemini-4-hydrogen", "why": "perch 直连"},
-        {"provider": "wandb", "model": "Qwen/Qwen3.6-35B-A3B", "why": "perch standard 池"},
+        {"provider": "gemini", "model": "gemini-4-hydrogen", "why": "快照通道直连"},
+        {"provider": "wandb", "model": "Qwen/Qwen3.6-35B-A3B", "why": "自动档 standard 池"},
     ]
 
 
@@ -205,5 +207,8 @@ def build_command(role: str, provider: str, model: str, mode: str = "agents") ->
                 "verdict 取 pass 或 fail。")
     else:
         task = "按卡上的 acceptance 实现。改完自己跑 build 与 test，把结果说清楚。"
-    return (f'perch run "{task}" --model {model} --mode {mode} '
-            f'--permission take_the_wheel --cwd "$PWD" --json < /dev/null')
+    # 命令模板读本机配置（执行器名、参数、权限旗标都在本机），⛔ 仓里不写谁家 CLI。
+    exe = channels.exe_of_kind("json_snapshot")
+    tmpl = str(channels.cli_spec().get("command_template") or
+               '<exe> run "{task}" --model {model} --mode {mode} --json < /dev/null')
+    return tmpl.format(exe=exe or "<exe>", task=task, model=model, mode=mode)

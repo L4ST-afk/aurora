@@ -19,10 +19,11 @@ from pathlib import Path, PurePosixPath
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
-VERSION = "1.35.2"
+VERSION = "1.35.3"
 
 # 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import channels
 import crew
 import improvement
 import review_policy
@@ -1181,7 +1182,7 @@ def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clea
     record.update({k: v for k, v in task.items() if v is not None})
     # 换席／修命令是盘上卡的人工推进，不是索引声明的覆盖目标。
     # run_task 已把这三项从盘上并入 task；save_task 再把索引旧值盖回来，
-    # 就会出现「本轮读了新卡，planning 一保存又回旧 Perch」的自覆盖。
+    # 就会出现「本轮读了新卡，planning 一保存又回旧命令」的自覆盖。
     for _field in ("implement_command", "fix_command", "sailor_model", "voyage_code"):
         if _field in prior:
             record[_field] = prior[_field]
@@ -2595,7 +2596,7 @@ PAGODA_LINES_EN = (
 # ⛔ 不进回执、不参与裁决、不影响任何判据。纯显示层。
 SILENCE_TICK = 30          # 静默多少秒吐一条心跳（可用 AURORA_SILENCE_TICK 覆盖）
 # 静默多久判「这一席不干活了」（2026-11-27 晚加，用户令）：
-# 实测 perch 水手 30 分钟零输出、零改动，只能等到 timeout_seconds=1800 才收场——
+# 实测快照型水手 30 分钟零输出、零改动，只能等到 timeout_seconds=1800 才收场——
 # 半小时里日志只有心跳风景，人无法判断是慢还是死。现在超时前先因静默收工：
 # 只静默不再等满总超时，把「它是不是在干活」的判断提前到 10 分钟。
 # ⛔ 0 或负数＝关掉这层（老行为：只等总超时）。
@@ -2675,24 +2676,42 @@ def _silence_tick():
         return SILENCE_TICK
 
 
+
+def _command_kind(command) -> str:
+    """命令第一个可执行文件名 → 本机执行器形状（`channels` 表）。认不出返回空串。
+
+    ⛔ 仓里不写任何执行器名：形状表在本机 `~/.aurora/channels.json` 的 `harnesses` 段。
+    """
+    table = channels.harness_table() if "channels" in globals() else {}
+    for tok in re.split(r"[\s;&|]+", str(command or "")):
+        name = os.path.basename(tok.strip("'\""))
+        spec = table.get(name) if name else None
+        if isinstance(spec, dict):
+            return str(spec.get("kind") or "")
+    return ""
+
+
+def _is_snapshot(command) -> bool:
+    """是不是「回执是一整包 JSON、跑完才吐」的缓冲型执行器。"""
+    return _command_kind(command) == "json_snapshot"
+
 def _silence_kill(command=None):
     """静默多久判「这一席不干活了」并终止（秒）。0 或负数＝关掉这层。
 
-    `perch run --json` 默认在结束时一次性给完整 JSON，stdout 静默不等于没在干活。
+    快照型执行器（`run --json`）默认在结束时一次性给完整 JSON，stdout 静默不等于没在干活。
     这类缓冲回执默认不按静默判死，只受阶段总超时约束；其它流式命令仍 10 分钟。
-    可用 AURORA_SILENCE_KILL（全局）或 AURORA_PERCH_SILENCE_KILL（只调缓冲席）覆盖。
+    可用 AURORA_SILENCE_KILL（全局）或 AURORA_SNAPSHOT_SILENCE_KILL（只调缓冲席）覆盖。
     """
     try:
-        if command and re.search(r"(^|[\s;&|/])perch(\.exe)?\s", str(command) + " ") \
-                and "--json" in str(command):
-            return int(os.environ.get("AURORA_PERCH_SILENCE_KILL") or 0)
+        if command and _is_snapshot(command) and "--json" in str(command):
+            return int(os.environ.get("AURORA_SNAPSHOT_SILENCE_KILL") or 0)
         return int(os.environ.get("AURORA_SILENCE_KILL") or SILENCE_KILL)
     except (TypeError, ValueError):
         return SILENCE_KILL
 
 
 # 空转判死（2026-12-01，用户令「在航中途某个角色失效就自动降级，别等空航」）：
-# 缓冲型通道（perch --json 之类）既不看 stdout 静默、又只受阶段总超时（常见 1 小时）约束，
+# 缓冲型通道（`run --json` 之类）既不看 stdout 静默、又只受阶段总超时（常见 1 小时）约束，
 # 于是一条挂死的通道能把整趟船陪站一小时才判红——这才是「等空航」的真正成本。
 # 现在改看**物证**：stdout 有没有新字节、整组子进程 CPU 时间有没有涨、工作树有没有落盘。
 # 三样都静止超过阈值 ⇒ 判空转、收工、交给降级链。
@@ -2707,8 +2726,7 @@ def _stall_kill(command=None):
     卡或环境可用 AURORA_PROGRESS_KILL 覆盖；卡面 `stall_kill_seconds` 亦可。
     """
     try:
-        if command and re.search(r"(^|[\s;&|/])perch(\.exe)?\s", str(command) + " ") \
-                and "--json" in str(command):
+        if command and _is_snapshot(command) and "--json" in str(command):
             return int(os.environ.get("AURORA_PROGRESS_KILL") or PROGRESS_KILL)
         return int(os.environ.get("AURORA_PROGRESS_KILL_STREAM") or 0)
     except (TypeError, ValueError):
@@ -2794,11 +2812,11 @@ def _tree_sig(path):
 
 
 def _command_env(command, env=None):
-    # Perch hardcodes a 20-minute idle stop; buffered runs should use the stage timeout.
+    # 缓冲型执行器自带 20 分钟空闲自停；这一趟要的是阶段超时，所以注一个补丁把自停放宽。
     child_env = dict(os.environ if env is None else env)
-    if not re.search(r"(^|[\s;&|/])perch(\.exe|\.cmd)?\s+run\b", str(command)):
+    if not (_is_snapshot(command) and re.search(r"\srun\b", str(command))):
         return child_env
-    patch = Path(__file__).with_name("perch_idle_patch.mjs")
+    patch = Path(__file__).with_name("snapshot_idle_patch.mjs")
     if not patch.is_file():
         return child_env
     flag = f'--import="{patch}"' if any(c.isspace() for c in str(patch)) else f"--import={patch}"
@@ -4585,7 +4603,7 @@ def preflight_refusals(task, repo=None):
                                 '确实不需要评审就写 approval_policy: "none"'})
     # 评审席能力闸（2026-11-25 加，本次真实航班事故）：
     # 卡上自带 review_commands 时，以前**无条件放行**——不问那条命令有没有能力判。
-    # 事故形态：卡上硬编码 `perch run ... --mode ask`，ask 模式没有读文件/跑命令的工具，
+    # 事故形态：卡上硬编码 `<exe> run ... --mode ask`，ask 模式没有读文件/跑命令的工具，
     # 评审席诚实地说「我看不到，不能判」，进程退出码仍是 0，legacy_all 记成 pass。
     # 于是「它明确判了 fail」与「它判了 pass」在回执上完全一样。
     # ⛔ 这条闸只查**确定性**的错：命令被放进一个明确没有工具的档位。不预判它会不会判对。
@@ -4596,7 +4614,7 @@ def preflight_refusals(task, repo=None):
                 blocking.append({
                     "code": "reviewer_capability_missing",
                     "detail": f"第 {idx} 条评审命令没有判的能力：{cap.get('reason')}",
-                    "fix": ("perch 类评审命令加 `--mode agents`（⛔ 不是 ask）；"
+                    "fix": ("快照型评审命令加 `--mode agents`（⛔ 不是 ask）；"
                             "本地脚本评审不受此限。改完再发船——"
                             "否则它说「看不到不能判」时退出码 0 会被读成通过。"),
                 })
@@ -5234,13 +5252,13 @@ def ignored_paths(repo):
     `changed_paths` 走 `ls-files --others --exclude-standard`，看不见这些文件；
     于是命令在被忽略的路径外写文件，路径闸也不会报。这里只取名字供提交闸复核。
 
-    2026-11-28 修（l4st-account 卡实测）：`.perch/` 是 **Perch 运行时目录**
-    （`PERCH.md` / `mcp.json` / `rules`），工具一开就自动生成，且仓主早已把它写进
-    `.gitignore`。旧版把它当「命令在被忽略路径外写文件」⇒ commit 直接
-    `ignored_path_outside_allowlist: .perch/` 卡死。
+    2026-11-28 修（l4st-account 卡实测）：执行器自己的运行时目录（`<工具目录>/` 下的
+    `*.md` / `mcp.json` / `rules`）一开就自动生成，且仓主早已把它写进 `.gitignore`。
+    旧版把它当「命令在被忽略路径外写文件」⇒ commit 直接
+    `ignored_path_outside_allowlist: <工具目录>/` 卡死。
     判据：**工具自建的运行时目录不是实现器的改动**，⛔ 不该进提交闸的白名单复核。
     """
-    TOOL_DIRS = (".perch/", ".claude/", ".cursor/", ".idea/", ".vscode/")
+    TOOL_DIRS = channels.tool_dirs()
     # 2026-11-28 补：macOS / 编辑器 / 测试缓存的元数据，同样不是实现器的改动。
     # 现场：zojuta-lite 卡因 `.DS_Store` 卡在 commit 闸（仓主早写进 .gitignore 了）。
     result = run_git(repo, "status", "--porcelain", "--ignored")
@@ -5548,7 +5566,7 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
         "run_id": identity.get("run_id"),
         "attempt_id": identity.get("attempt_id"),
         "policy_version": identity.get("policy_version"),
-        # 通道事实与裁决分开：perch 的退出码 2 可能是工具失败，但进程确实在流式回话。
+        # 通道事实与裁决分开：快照型执行器退出码 2 可能是工具失败，但进程确实在流式回话。
         # 有 stdout 行数 ⇒ 不是「零输出死通道」，供上层分诊，⛔ 不改 ok 本身。
         "output_lines": int(result.get("output_lines") or 0),
         "exit": result.get("exit"),
@@ -6194,7 +6212,7 @@ def stage_env(task, stage, directory=None):
     return env
 
 
-# 回显单行上限（2026-11-25）：`perch run --json` 会把整个上下文吐成一行几千字，
+# 回显单行上限（2026-11-25）：`run --json` 会把整个上下文吐成一行几千字，
 # 原样回显会把屏幕刷成墙、航海日志反而看不见。缓冲区仍留全文，只截显示。
 ECHO_LINE_MAX = 400
 # JSON 结构行的判定（1.22.0）：`--json` 输出里绝大多数行是这种，回显它们没有信息量。
@@ -6256,9 +6274,9 @@ def _is_reviewer_unavailable(output: str) -> bool:
 
 
 def extract_assistant_text(output):
-    """从 `perch run --json` 的输出里抽出**模型正文**（`assistantText`）。
+    """从快照型执行器（`run --json`）的输出里抽出**模型正文**（`assistantText`）。
 
-    **2026-11-25 实测（第六层）**：`perch run --json` 的顶层字段是
+    **2026-11-25 实测（第六层）**：`run --json` 的顶层字段是
     `{ok, status, prompt, cwd, threadId, runId, durationMs, assistantText, events,
       segments, contextSnapshot, error}`——**模型说的话在 `assistantText`**，
     而 `contextSnapshot` 一个字段就占整个 JSON 的 96%（实测 147,897 / 200,714 字）。
@@ -6267,7 +6285,7 @@ def extract_assistant_text(output):
     lane 清单上，**评审正文一个字都进不了账本**。这不是截断策略的问题，
     是**根本没去打开装答案的那个字段**。
 
-    返回 (正文, 说明)。不是 perch JSON 就原样返回 (output, None)。
+    返回 (正文, 说明)。不是这种信封就原样返回 (output, None)。
     """
     if not output:
         return output or "", None
@@ -6294,7 +6312,7 @@ def extract_assistant_text(output):
 def smart_keep(text, limit=8000):
     """截长输出：**头尾都留**，⛔ 不只留尾。
 
-    2026-11-25 实测踩到：`perch run --json` 的输出顺序是「正文在前、contextSnapshot 在后」，
+    2026-11-25 实测踩到：`run --json` 的输出顺序是「正文在前、contextSnapshot 在后」，
     而旧版 `output[-8000:]` 只留尾部 ⇒ 评审席说了什么被 contextSnapshot 整段挤掉，
     账本里只剩 token 统计。**评审的理由比它的 token 数重要得多。**
 
@@ -6359,7 +6377,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
     # 于是 200 KB 的 JSON 信封进缓冲区时，开头 `{"ok": ...` 早被扔了，剩下的是从
     # `"contentPreview"` 起头的残片 ⇒ `json.loads` 必然失败 ⇒ 正文永远抽不出来。
     # **抽取再早也没用：信封的开头已经不在手里了。**
-    # 现在：上限放到 8 MB（`perch run --json` 实测 200 KB 量级，装得下），
+    # 现在：上限放到 8 MB（`run --json` 实测 200 KB 量级，装得下），
     # 只有真超了才丢头，并把丢了多少字记下来（⛔ 不静默丢）。
     FULL_KEEP_MAX = 8_000_000
     dropped_head = [0]
@@ -6388,7 +6406,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                 if echo:
                     # 前缀让人一眼看出这行是子进程说的，不是 aurora 自己说的
                     prefix = f"    │ " if label is None else f"    │{label} "
-                    # ⛔ 单行截断（2026-11-25 实测）：`perch run --json` 会把整个上下文
+                    # ⛔ 单行截断（2026-11-25 实测）：`run --json` 会把整个上下文
                     # （含 system prompt）吐成一行几千字。原样回显会把屏幕刷成墙，
                     # 航海日志反而看不见了。缓冲区仍留全文，只截显示。
                     shown = line.rstrip("\n")
@@ -6758,7 +6776,7 @@ def can_skip_implement(prior_receipt, worktree_path, host_mode=False):
         return False, "上一轮没有 attempt 记录"
     last = attempts[-1]
     if last.get("step") != 0:
-        # 2026-11-28 补：退出码非 0 ≠ 活没干完。实测浮龟卡：perch 的 Roost 周额度耗尽，
+        # 2026-11-28 补：退出码非 0 ≠ 活没干完。实测浮龟卡：上游周额度耗尽，
         # 实现器每轮都退 1，但 4 个文件已完整落盘、build/test/goal 全过、指纹稳定。
         # 判据：有 `implement.done.json` 交接单 ＋ 下游闸全绿 ＋ 指纹与回执一致 ⇒ 活已交付，
         # 可以跳实现器直接走闸门。⛔ 三样缺一就不跳（⛔ 不拿「看起来差不多」当交付）。
@@ -7127,9 +7145,9 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
     # 静默看门狗先说清判据（2026-11-27 晚加）：不然「10 分钟没动静就被掐」是暗规则。
     _kill = _silence_kill(task.get("implement_command"))
     if _kill > 0:
-        log(directory, "静默看门狗：实现器按通道类型给窗口（perch 缓冲 JSON 默认不按静默判死，"
+        log(directory, "静默看门狗：实现器按通道类型给窗口（快照型 JSON 默认不按静默判死，"
                        "只受阶段总超时约束；其它 %s）；当前 %s（心跳每 %ss，"
-                       "AURORA_PERCH_SILENCE_KILL／AURORA_SILENCE_KILL 可调）"
+                       "AURORA_SNAPSHOT_SILENCE_KILL／AURORA_SILENCE_KILL 可调）"
             % (_human_dur(SILENCE_KILL), _human_dur(_kill), _silence_tick()))
     # 来源与投递欠账（E 批）：只报，⛔ 不自动重试、⛔ 不改游标、⛔ 不进裁决。
     for name, entry in sorted(resolve_sources(task, directory).items()):
@@ -7856,7 +7874,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                     if _card_harness != _sailor_harness:
                         _implement_current_sailor = dict(_sailor)
                 # 卡内命令与当前水手同 harness 时，fallback 链同样要可用。
-                # 旧版要求「同 harness 才读 fallback」，于是 perch 卡失败后既没有当前水手接管、
+                # 旧版要求「同 harness 才读 fallback」，于是快照卡失败后既没有当前水手接管、
                 # 也没有 fallback，直接耗到看门狗——61127LA 实证。卡级 crew 显式覆盖时仍尊重卡。
                 if _fb and not _is_card:
                     _implement_fallbacks = list(_fb)
@@ -8645,7 +8663,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                 _handoff = directory / "evidence" / "implement.done.json"
                 # 2026-11-28 再补（61128SA 实测两轮）：**四闸全绿 + 交接单在 ⇒ 活确实交付**，
                 # 不该因为实现器退出码非 0 就判红。
-                # 现场：perch 的 Roost 周额度耗尽，实现器每轮都退 1，但
+                # 现场：上游周额度耗尽，实现器每轮都退 1，但
                 # `build=0 test=0 review=pass goal=pass`、selftest 436/436、指纹稳定。
                 # 旧版只标 `step_fail_but_delivered` 然后停卡，人得手动 resume 才走闸门——
                 # 而 resume 又会重跑一次必然失败的实现器。
@@ -11060,7 +11078,7 @@ def build_parser():
     crew_parser.add_argument("--captain-model", dest="captain_model", default=None,
                              help='船长模型二元组，JSON')
     # 2026-11-25 补：大副/二副也要能声明模型，否则深度探活对它们只能验到可执行文件，
-    # 又回到「perch 在就算活」的假阳性（本地AI通道 45 号档）。
+    # 又回到「进程在就算活」的假阳性（本地AI通道 45 号档）。
     crew_parser.add_argument("--mate-model", dest="mate_model", default=None,
                              help='大副模型二元组，JSON')
     crew_parser.add_argument("--second-mate-model", dest="second_mate_model", default=None,
@@ -11623,7 +11641,7 @@ def cmd_crew(repo: Path, args) -> int:
                     if crew_resolve_mod.wants_any(ans):
                         ans = crew_resolve_mod.candidates_for_any(role_key)[0]["model"]
                     # 只写了模型名（不是完整命令）→ 拼成命令
-                    if " " not in ans and "perch" not in ans:
+                    if " " not in ans:
                         ans = crew_resolve_mod.build_command(role_key, "", ans)
                     given[key] = ans
                     break

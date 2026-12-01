@@ -37,7 +37,7 @@ ln -sf "$SKILL_DIR/scripts/aurora" "$LINK"
 echo "已装：$LINK -> $SKILL_DIR/scripts/aurora"
 
 # 判「PATH 里有没有」要查**你的 shell 配置**，不能只查当前进程的 PATH。
-# 2026-11-24 修：之前只看 $PATH，而安装脚本常在不加载 .zshrc 的环境里跑（Perch、CI、cron），
+# 2026-11-24 修：之前只看 $PATH，而安装脚本常在不加载 .zshrc 的环境里跑（快照型执行器、CI、cron），
 # 于是明明配好了也报「不在 PATH 里」——把人吓得去改一份本来就对的配置。
 in_path_now=0
 case ":$PATH:" in
