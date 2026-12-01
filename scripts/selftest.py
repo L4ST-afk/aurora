@@ -3439,6 +3439,32 @@ def main():
             and "pending" in wait_timeout.stdout
             and wait_elapsed >= 1.5,
         )
+        fake_now = 100.0
+
+        def late_wakeup(seconds):
+            nonlocal fake_now
+            fake_now += seconds + 0.45
+
+        with unittest.mock.patch.object(aurora, "time") as clock, \
+                unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as wait_output:
+            clock.monotonic.side_effect = lambda: fake_now
+            clock.sleep.side_effect = late_wakeup
+            code = aurora.cmd_wait(wait_repo, "waiting", timeout=0.25, interval=30, as_json=True)
+        total += 1; passed += test(
+            "wait uses measured elapsed time after a short final poll and a late wakeup",
+            code == aurora.EXIT_WAIT_TIMEOUT and clock.sleep.call_args_list == [unittest.mock.call(0.25)]
+            and json.loads(wait_output.getvalue())["waited_s"] == 0.7,
+        )
+        with unittest.mock.patch.object(aurora, "time") as clock, \
+                unittest.mock.patch.object(aurora, "task_state_now", return_value=("pending", {})) as read_state, \
+                unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as wait_output:
+            clock.monotonic.side_effect = lambda: 100.5 if read_state.called else 100.0
+            code = aurora.cmd_wait(wait_repo, "waiting", timeout=0.25, interval=30, as_json=True)
+        total += 1; passed += test(
+            "wait counts a first pending state read that exhausts the deadline before sleep",
+            code == aurora.EXIT_WAIT_TIMEOUT and not clock.sleep.called
+            and json.loads(wait_output.getvalue())["waited_s"] == 0.5,
+        )
         total += 1; passed += test(
             "wait 只读：不写状态、不建 worktree、不发船",
             wait_task_path.read_bytes() == wait_before_bytes
