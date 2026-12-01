@@ -46,7 +46,7 @@ python3 scripts/aurora_parallel.py --repo <repository> --jobs 2
 python3 scripts/aurora.py selftest
 python3 scripts/aurora.py setup --repo <repository>   # 同上，透传给 setup.py
 python3 scripts/aurora.py meter --repo <repository> --task <id> --log <usage.jsonl>   # opt-in 计量
-python3 scripts/aurora.py --repo <repository> verify-lite   # 校验判据层快照（禅院塔·籁）：结构/编号/计数/总量/目录/脱敏/中英同步
+python3 scripts/aurora.py --repo <repository> verify-lite   # 校验判据层快照（配套判据库·籁）：结构/编号/计数/总量/目录/脱敏/中英同步
 ```
 
 **判据层验证闸（1.25.0）**：`verify-lite` 校验「判据层快照」这类仓库——它自己按规矩不放运行层代码，所以验证器住在本 skill，校验对象用 `--repo` 指过去。七道机判闸：五段结构、原编号与风险等级、卷首计数、README 声明总量、中英目录表逐卷条数、外发指纹扫描、中英同步。全绿 rc=0，任一漂移逐条点名。
@@ -89,7 +89,7 @@ aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + �
 
 ## 受控递归改进（1.34.0）
 
-运行时可以把阻塞、返工和评审通道故障沉淀为改进候选，但**不能借“自我改进”直接改写上游源码**。候选住 `.aurora/improvements/`，事件账本 append-only 且带 hash-chain 与独立 head 锚；`improve verify` 可重放校验并拒绝截断、缺锚、硬链接与符号链接。
+运行时可以把阻塞、返工和评审通道故障沉淀为改进候选，但**不能借“改进”之名直接改写上游源码**。候选住 `.aurora/improvements/`，事件账本 append-only 且带 hash-chain 与独立 head 锚；`improve verify` 可重放校验并拒绝截断、缺锚、硬链接与符号链接。
 
 ```text
 observed → reproduced → proposed → approved → implementing
@@ -390,7 +390,7 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 
 ## 立意边界
 
-天明渡Aurora 是**受控工程任务的可恢复长程执行工位**，不是自主编码代理。执行可无人值守，放行须有可审计的多方判据：签字提交默认接入本地正本、默认不推送、不远端合并，不自行扩大权限或预算；预算、尝试数、票数三项任一越线即停在原地等人，而不是自行降级绕过。**决策权在船内**（2026-11-26 教师令）：工程内部的事——体量下沉、判据归位、补闸、修死链、重跑闸、换通道——由当事角色当场判、当场做、当场记账，⛔ 不升给用户；只有「动既定口径／改交付范围／真缺能力」三类才上呈。判据与可逆性分界见 [crew.md](references/crew.md#决策权在船内2026-11-26-教师令)。
+天明渡Aurora 是**受控工程任务的可恢复长程执行工位**，不是自主编码代理。执行可无人值守，放行须有可审计的多方判据：签字提交默认接入本地正本、默认不推送、不远端合并，不自行扩大权限或预算；预算、尝试数、票数三项任一越线即停在原地等人，而不是自行降级绕过。**决策权在船内**（2026-11-26 用户令）：工程内部的事——体量下沉、判据归位、补闸、修死链、重跑闸、换通道——由当事角色当场判、当场做、当场记账，⛔ 不升给用户；只有「动既定口径／改交付范围／真缺能力」三类才上呈。判据与可逆性分界见 [crew.md](references/crew.md#决策权在船内2026-11-26-用户令)。
 
 ## 交接与换 agent（2026-11-24）
 
