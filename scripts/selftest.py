@@ -2075,9 +2075,9 @@ def main():
         git(setup_repo, "add", ".")
         git(setup_repo, "commit", "-q", "-m", "base")
 
-        def setup_run(*args):
+        def setup_run(*args, target_repo=setup_repo):
             return subprocess.run(
-                [sys.executable, str(setup), "--repo", str(setup_repo), "--yes", *args],
+                [sys.executable, str(setup), "--repo", str(target_repo), "--yes", *args],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
 
@@ -2094,7 +2094,8 @@ def main():
             "setup writes demo card and first-run doc",
             real_setup.returncode == 0
             and [c["id"] for c in cards_after] == ["hello-aurora"]
-            and (setup_repo / ".aurora" / "FIRST_RUN.md").exists()
+            and all("run --task hello-aurora" in output and "status --task hello-aurora" in output
+                    for output in (real_setup.stdout, first_run_text))
         )
         total += 1; passed += test(
             "setup first screen and generated doc explain YOLO without enabling it",
@@ -2118,6 +2119,35 @@ def main():
         total += 1; passed += test(
             "setup refuses rerun without --force and keeps user cards",
             rerun_setup.returncode == 3 and forced_setup.returncode == 0 and ids == ["hello-aurora", "mine"]
+        )
+
+        import_repo = Path(tmp).resolve() / "setup imported cards"
+        import_repo.mkdir()
+        git(import_repo, "init", "-q")
+        guide = import_repo / ".aurora" / "FIRST_RUN.md"
+        empty_setup = setup_run("--no-tasks", "--no-probe", target_repo=import_repo)
+        total += 1; passed += test(
+            "empty setup does not suggest running or inspecting a nonexistent task",
+            empty_setup.returncode == 0
+            and all("run --task" not in output and "status --task" not in output
+                    for output in (empty_setup.stdout, guide.read_text())),
+        )
+
+        imported_id = "invoice check"
+        write(import_repo / "cards.json", json.dumps({"tasks": [
+            dict(cards_after[0], id=imported_id), dict(cards_after[0], id="second-card"),
+        ]}))
+        imported = setup_run("--from", "cards.json", "--force", "--no-probe", target_repo=import_repo)
+        expected_commands = [
+            shlex.join(["python3", "scripts/aurora.py", "--repo", str(import_repo), action, "--task", imported_id])
+            for action in ("run", "status")
+        ]
+        total += 1; passed += test(
+            "setup prints runnable commands for the first imported card in both guides",
+            imported.returncode == 0 and all(
+                all(command in output for command in expected_commands) and "hello-aurora" not in output
+                for output in (imported.stdout, guide.read_text())
+            ),
         )
 
 

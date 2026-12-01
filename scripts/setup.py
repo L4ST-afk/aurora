@@ -12,6 +12,7 @@
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -159,6 +160,21 @@ def card_from_roles(allowed, protected, sailor, captain, sailor_fix=None, mate=N
     return card
 
 
+def first_run_commands(repo, cards):
+    cli = f"python3 scripts/aurora.py --repo {shlex.quote(str(repo))}"
+    commands = [("发车前先看", f"{cli} dry-run")]
+    if cards:
+        task_id = cards[0]["id"]
+        # 以连字符开头的 ID 要和 --task 连写，否则 argparse 会把它读成另一个选项。
+        option = "--task=" if task_id.startswith("-") else "--task "
+        task_arg = option + shlex.quote(task_id)
+        commands.extend([
+            ("运行任务卡", f"{cli} run {task_arg}"),
+            ("看状态真源", f"{cli} status {task_arg}"),
+        ])
+    return commands
+
+
 def first_run_doc(repo, cards, jobs):
     lines = [
         "# 天明渡 · 首次接入说明",
@@ -184,18 +200,16 @@ def first_run_doc(repo, cards, jobs):
         f"- {PERMISSION_BOUNDARY}",
         "- 请在你的宿主／agent 权限设置里自行选择；setup 不替你开启。若选择逐次批准，长航次要预留人在场处理批准提示的时间。",
         "",
-        "## 三条命令",
+        "## 接下来的命令",
         "",
         "```bash",
-        f"python3 scripts/aurora.py --repo {repo} dry-run",
-        f"python3 scripts/aurora.py --repo {repo} run --task {DEMO_ID}",
-        f"python3 scripts/aurora.py --repo {repo} status --task {DEMO_ID}",
+        *(command for _, command in first_run_commands(repo, cards)),
         "```",
         "",
         "多张互不干扰的卡可并行（只到 `ready_to_commit`，提交仍逐卡人工）：",
         "",
         "```bash",
-        f"python3 scripts/aurora_parallel.py --repo {repo} --jobs {jobs}",
+        f"python3 scripts/aurora_parallel.py --repo {shlex.quote(str(repo))} --jobs {jobs}",
         "```",
         "",
         "## 装不进来看这三样",
@@ -554,10 +568,9 @@ def main():
     # ── 5/5 下一步 ───────────────────────────────────────────
     hdr("5/5 下一步")
     if final_cards:
-        print(f"  发车前先看    python3 scripts/aurora.py --repo {repo} dry-run")
-        print(f"  跑演示卡      python3 scripts/aurora.py --repo {repo} run --task {DEMO_ID}")
-        print(f"  看状态真源    python3 scripts/aurora.py --repo {repo} status --task {DEMO_ID}")
-        print(f"  多卡并行      python3 scripts/aurora_parallel.py --repo {repo} --jobs {args.jobs}")
+        for label, command in first_run_commands(repo, final_cards):
+            print(f"  {label}    {command}")
+        print(f"  多卡并行      python3 scripts/aurora_parallel.py --repo {shlex.quote(str(repo))} --jobs {args.jobs}")
         if role_card is not None:
             print(f"  首航草卡      .aurora/first-sail.json（改掉 TODO 后 init --file）")
     else:
