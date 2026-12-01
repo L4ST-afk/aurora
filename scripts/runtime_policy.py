@@ -7,6 +7,8 @@ persistence and passes verified facts (fingerprints, receipts, and source
 hashes) into the projections below.
 """
 
+from __future__ import annotations
+
 import copy
 import os
 import posixpath
