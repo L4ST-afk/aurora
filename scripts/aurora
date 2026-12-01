@@ -2,14 +2,17 @@
 # aurora —— 天明渡Aurora 的全局入口（2026-11-24 加，Mac/Linux 体验批）。
 #
 # 为什么要有这个：以前每次都得敲
-#   python3 ~/dia-skills/skills/天明渡Aurora/scripts/aurora.py --repo . status --task x
+#   python3 <库根>/skills/天明渡Aurora/scripts/aurora.py --repo . status --task x
 # 一长串路径加 python3，手打一次就想放弃。装了这个之后：
 #   aurora status
 #
 # ⛔ 这层只是转发，不改任何行为：参数原样传给 aurora.py，退出码原样返回。
 # 真源永远是 scripts/aurora.py，这里不复制任何逻辑。
 
-SKILL_DIR="${AURORA_SKILL_DIR:-$HOME/dia-skills/skills/天明渡Aurora}"
+# 默认取本脚本自己所在的技能目录（scripts/ 的上一层）：⛔ 不写任何人的家目录路径，
+# 装到哪、软链到哪都跟着走；要指别处再用 AURORA_SKILL_DIR 覆盖。
+_here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SKILL_DIR="${AURORA_SKILL_DIR:-$(CDPATH= cd -- "$_here/.." && pwd)}"
 TARGET="$SKILL_DIR/scripts/aurora.py"
 
 if [ ! -f "$TARGET" ]; then

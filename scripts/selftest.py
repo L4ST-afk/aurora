@@ -15,6 +15,9 @@ import unittest.mock
 from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
+# 库根 = skills/ 的上一层。⛔ 只许这样现推，禁止把某台机器的绝对路径写进自检。
+LIB_ROOT = SKILL_ROOT.parents[1]
+SKILLS_ROOT = SKILL_ROOT.parent
 AURORA = SKILL_ROOT / "scripts" / "aurora.py"
 SELFTEST_LOCK = SKILL_ROOT / ".aurora-selftest.lock"
 
@@ -241,7 +244,7 @@ def _sparse_worktree_probe(root):
     try:
         _w, _b, mode_ext, _s = aurora.create_worktree(
             root, "sparse-ext", {"id": "sparse-ext",
-                                 "allowed_paths": ["/Users/nath/gitty/L4ST-afk/README.md"]})
+                                 "allowed_paths": [str(Path(tempfile.gettempdir()) / "outside-repo" / "README.md")]})
         _w2, _b2, mode_empty, _s2 = aurora.create_worktree(root, "sparse-empty", {"id": "sparse-empty"})
         checks.append(("B4 仓外路径与空卡都退回全量（不硬撑稀疏）",
                        mode_ext == "full" and mode_empty == "full"))
@@ -1544,9 +1547,9 @@ def main():
 
         total += 1; passed += test(
             "容量：改执行器本身的卡判为独航；别的 skill 的 scripts 目录不算",
-            capacity.is_self_edit({"id": "a", "allowed_paths": ["skills/天明渡Aurora/scripts/aurora.py"]})
-            and capacity.is_self_edit({"id": "b", "allowed_paths": ["skills/天明渡Aurora/scripts"]})
-            and not capacity.is_self_edit({"id": "c", "allowed_paths": ["skills/罗蛇Rassarpa/scripts/"]}),
+            capacity.is_self_edit({"id": "a", "allowed_paths": ["skills/%s/scripts/aurora.py" % capacity.SKILL_DIR_NAME]})
+            and capacity.is_self_edit({"id": "b", "allowed_paths": ["skills/%s/scripts" % capacity.SKILL_DIR_NAME]})
+            and not capacity.is_self_edit({"id": "c", "allowed_paths": ["skills/别的项目/scripts/"]}),
         )
 
         # 1.31.0：稀疏文件按真实块占用；Docker.raw 的逻辑上限不能挤掉航道。
@@ -1867,7 +1870,7 @@ def main():
             "id": "out", "implementer": "host", "build_command": "true",
             "test_command": "true", "approval_policy": "none", "cost_ceiling": 1.0,
             "allowed_paths": ["/tmp/another-repo/criteria/", "skills/"],
-        }, repo="/Users/nath/dia-skills")
+        }, repo=str(LIB_ROOT))
         total += 1; passed += test(
             "allowed_paths 出仓要警告「diff 与指纹不覆盖它」，且不拦（build/test 照样真验）",
             "allowed_paths_outside_repo" in [w.get("code") for w in _wo]
@@ -1877,7 +1880,7 @@ def main():
             "id": "in", "implementer": "host", "build_command": "true",
             "test_command": "true", "approval_policy": "none", "cost_ceiling": 1.0,
             "allowed_paths": ["skills/", "references/"],
-        }, repo="/Users/nath/dia-skills")
+        }, repo=str(LIB_ROOT))
         total += 1; passed += test(
             "仓内相对路径不算出仓（别把正常卡也报一遍）",
             "allowed_paths_outside_repo" not in [w.get("code") for w in _win],
@@ -4870,14 +4873,20 @@ def main():
     # (h22) 豆包 GUI 席（2026-11-26 加，「豆包模式」）：
     #   一席一会话、档位在界面里选 ⇒ 同机可并存 Kimi Pro 与「自动」两档。
     #   ⛔ 不许拿声明的 tier 冒充当场读到的档位。
+    # 探针要求可执行文件真实存在；自检里现造一个同名 shim，⛔ 不借用任何人本机的
+    # cli-anything-doubao 安装路径（那既是个人路径，也让 clone 出来的仓跑不动）。
+    _shim_dir = Path(tempfile.mkdtemp(prefix="aurora-cli-shim-"))
+    doubao_bin = str(_shim_dir / "cli-anything-doubao")
+    Path(doubao_bin).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(doubao_bin, 0o755)
     gui_cmd = ('AUR_GUI=1 AUR_SEAT=AUR-CAP AUR_TIER=kimi-pro '
-               '/Users/nath/.local/bin/cli-anything-doubao ask --mode work "评审"')
-    cli_cmd = '/Users/nath/.local/bin/cli-anything-doubao ask --mode work "做事"'
+               + doubao_bin + ' ask --mode work "评审"')
+    cli_cmd = doubao_bin + ' ask --mode work "做事"'
     total += 1; passed += test(
         "doubao GUI seats are told apart from plain CLI seats by the env marker",
         crewmod._harness_of(gui_cmd) == "doubao_gui"
         and crewmod._harness_of(cli_cmd) == "doubao"
-        and crewmod._first_token(gui_cmd) == "/Users/nath/.local/bin/cli-anything-doubao"
+        and crewmod._first_token(gui_cmd) == doubao_bin
     )
     gui_out = ('在的\n'
                '__AUR_LANDING__{"provider": "doubao", "model": "Kimi Pro"}')
@@ -5156,7 +5165,7 @@ def main():
         p.write_text(good, encoding="utf-8")
 
         # 脱敏闸：正文塞内部指纹
-        p.write_text(good.replace("**证据**：e", "**证据**：见 /Users/nath/dia-skills"), encoding="utf-8")
+        p.write_text(good.replace("**证据**：e", "**证据**：见 " + str(LIB_ROOT)), encoding="utf-8")
         ok_r, res_r = lite.run_all(base)
         red_red = any(n == "脱敏闸" and not o for n, (o, _) in res_r)
         total += 1; passed += test("check_lite: internal path turns redaction gate red", red_red)
@@ -5290,7 +5299,7 @@ def main():
             "稀疏 worktree 未检出太玉洞体检器，默认路径不可达")
         # 稀疏 worktree 里太玉洞没检出；真体检器在库根的同级 skills/ 下（若本机有）。
         # 指到那里才能真透传，⛔ 不拿一个不存在的路径冒充「已体检」。
-        host_sibling = Path("/Users/nath/dia-skills/skills/太玉洞Tagnodon/scripts/delivery_check.py")
+        host_sibling = SKILLS_ROOT / "太玉洞Tagnodon" / "scripts" / "delivery_check.py"
         if host_sibling.is_file():
             audit_env = str(host_sibling)
             os.environ["SKILL_AUDIT"] = audit_env
@@ -5457,8 +5466,8 @@ def main():
     # 评审桥不再被 --mode 判据误杀（`--provider perch` 里的 perch 是参数值，不是执行器）。
     sys.path.insert(0, str(SKILL_ROOT / "scripts"))
     import crew as _crew
-    bridge_cmd = ("python3 /Users/nath/dia-skills/skills/天明渡Aurora/scripts/review_bridge.py "
-                  "--provider perch --model deepseek-v4.1-flash --reviewer-id second --evidence auto")
+    bridge_cmd = ("python3 " + str(SKILL_ROOT / "scripts" / "review_bridge.py")
+                  + " --provider perch --model deepseek-v4.1-flash --reviewer-id second --evidence auto")
     total += 1; passed += test("capability: review_bridge.py is not mistaken for perch --mode ask",
                                _crew.probe_review_capability(bridge_cmd).get("ok") is True)
     raw_perch = 'perch run "读一下 diff" --model deepseek-v4.1-flash --json'
@@ -7311,14 +7320,16 @@ def main():
     #       白名单内的文件全被判越界。⛔ 拼 worktree 也不行（它在 .aurora/worktrees/ 下，
     #       与主仓路径永远不相等）——必须拼主仓。
     try:
+        _vroot = Path(tempfile.mkdtemp(prefix="aurora-scan-"))
+        (_vroot / "skills" / "animal-print").mkdir(parents=True)
         _vtask = {
-            "allowed_paths": ["/Users/nath/dia-skills/skills/animal-print/"],
+            "allowed_paths": [str(_vroot / "skills" / "animal-print") + "/"],
             "protected_paths": [],
         }
         _in = aurora.scan_violations(["skills/animal-print/.gitignore"], _vtask,
-                                     base="/Users/nath/dia-skills")
+                                     base=str(_vroot))
         _out = aurora.scan_violations(["skills/别的项目/x.py"], _vtask,
-                                      base="/Users/nath/dia-skills")
+                                      base=str(_vroot))
         total += 1; passed += test(
             "scan_violations 路径归一：白名单内的相对路径不判越界（⛔ 拼 worktree）",
             len(_in) == 0,
@@ -8316,10 +8327,10 @@ def main():
         )
 
         _ledger_rows = [
-            {"source_id": "a", "path": "/Users/nath/dia-skills/skills/a/SKILL.md", "name": "a",
+            {"source_id": "a", "path": "/Users/someone/lib-a/skills/a/SKILL.md", "name": "a",
              "read_status": "read_frontmatter_and_body", "name_status": "present", "description": "d",
              "mechanisms": ["m"], "lustratio": "已采纳：m", "aurora": "不采纳：x", "reject": "r"},
-            {"source_id": "b", "path": "/Users/nath/ycc-skills-fork/b/SKILL.md", "name": "",
+            {"source_id": "b", "path": "/Users/someone/lib-b/b/SKILL.md", "name": "",
              "read_status": "read_frontmatter_and_body", "name_status": "absent", "description": "d",
              "mechanisms": ["x"], "lustratio": "不采纳：x", "aurora": "不采纳：x", "reject": ""},
         ]
@@ -8335,7 +8346,7 @@ def main():
         _summary_obj = json.loads(_summary.split("```json\n", 1)[1].rsplit("\n```", 1)[0])
         total += 1; passed += test(
             "来源账摘要从全文计算分区、读取状态与缺项，不冒充逐行正文",
-            _summary_obj["rows"] == 2 and _summary_obj["partitions"] == {"dia": 1, "ycc": 1}
+            _summary_obj["rows"] == 2 and _summary_obj["partitions"] == {"lib-a": 1, "other": 1}
             and _summary_obj["adopted_source_ids"]["lustratio"] == ["a"]
             and _summary_obj["missing_required_rows"][0]["source_id"] == "b"
             and _summary_obj["missing_required_rows"][0]["missing"] == ["reject"]
@@ -8618,7 +8629,7 @@ def main():
         total += 3; FAILED_NAMES.append("产物判据单源不可用：%s" % exc)
 
     # (h27l3) build/test 命令里的主仓绝对路径改指向 worktree（2026-11-29）。
-    #        61128SA 的 test_command 写死 /Users/nath/dia-skills/.../selftest.py，
+    #        61128SA 的 test_command 写死 <库根>/.../selftest.py，
     #        测的是主仓、改的是 worktree ⇒ 主仓别的会话一动，卡就莫名其妙红。
     try:
         # 2026-12-01（61128VG）：判据从「无条件字符串改写」改成「worktree 里存在才改写」，

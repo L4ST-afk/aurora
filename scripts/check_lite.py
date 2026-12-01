@@ -22,7 +22,7 @@
 
 ## 用法
 
-    python3 scripts/check_lite.py --repo /Users/nath/gitty/zojuta-lite
+    python3 scripts/check_lite.py --repo <仓根>/zojuta-lite
 
 ⛔ 本件只读不写：它报出漂移，不替你改文档。
 """

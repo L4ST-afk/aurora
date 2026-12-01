@@ -44,7 +44,7 @@ from urllib.request import urlopen
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
 DEFAULT_FONT = SKILL_ROOT / "assets" / "fonts" / "ShanWeiZhouHei-16.ttf"
-# 底图内化进技能（1.30.13）：原先是坚果云里的外部文件，被回收成占位／锁住就整片背景没了。
+# 底图内化进技能（1.30.13）：原先是云盘里的外部文件，被回收成占位／锁住就整片背景没了。
 # 现在默认读仓内 assets/floor.jpg，⛔ 不再依赖任何云盘路径。
 DEFAULT_FLOOR = SKILL_ROOT / "assets" / "floor.jpg"
 # 网页应用图标：正本放仓内 assets/favicon.jpg，⛔ 不依赖附件缓存或云盘路径。
@@ -4331,7 +4331,7 @@ def stop_views(repo=None, port=None, quiet=False):
     请你写入机制，要求调用的 agent 在自行打开检阅完 gui 后，需要自己关闭。」
 
     现场：`reap_stale_views` 只清「仓已不在」或「在临时目录」的——它明确写着
-    「仓仍存在、且不在临时目录的，一律不碰」。于是 agent 打开的真实仓页面（如 ~/dia-skills）
+    「仓仍存在、且不在临时目录的，一律不碰」。于是 agent 打开的真实仓页面（如 ~/<库>）
     **永远不清**，一整天下来 8870–8878 全被占满。
 
     判据：**谁开的谁关**。`--stop` 是给人/agent 用的显式关法，

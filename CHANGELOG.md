@@ -1,5 +1,20 @@
 # 变更记录
 
+## 1.35.1-beta — 2026-12-01（公开镜像：beta 声明、封面与脱敏收口）
+
+> beta 续标：公开这一版是为了「先能用」，不是为了「已稳定」。已知缺陷照旧写在 README 顶部。
+
+- **beta 声明上台面**：README／README.en 标题下直书「beta｜1.35.0-beta｜有已知缺陷，勿当稳定版用」，
+  并点名三类未收敛处（稀疏检出、评审通道降级、同机多趟夜航的抢占判定）。
+- **封面**：`assets/cover.jpg`（铜版夜航图，客轮「民主」号），README／README.en 标题下按 720px 排版。
+- **脱敏收口（公开树）**：清掉全部 `/Users/<名>/…` 主路径、云盘品牌名与内部库名；自检与夹具改为
+  「从本仓现推库根／临时造夹具」，clone 下来不再因别人机器上的路径而红。
+- **评审通道端点不再写死**：`review_bridge.py` 的 `ENDPOINTS` 改三级取值（环境变量 `AURORA_<通道>_ENDPOINT`
+  ＞ `~/.aurora/channels.json` ＞ 缺省），⛔ 源码里不再出现厂商域名。
+- **判据卷随索引一起公开**：`judgments/` 30 卷与 `references/judgments.md` 同步（`gen_index.py --check` 通过），
+  `tests/` 夹具一并公开，克隆后 `python3 scripts/selftest.py` 可自证。
+- **自检夹具去个人化**：`is_self_edit`／越界扫描用例改按 `SKILL_DIR_NAME` 与临时小仓现推，改名成 `aurora` 的镜像仓也绿。
+
 ## 1.35.0-beta — 2026-12-01（停航簿、排队档位、航道临界不跳档）
 
 > beta：这一版是把「开航纪律」补进引擎的那一批，先在自用机器上打标验证，⛔ 不当稳定版用。
@@ -847,7 +862,7 @@ macOS 与编辑器缓存、`changed_paths` 返回的相对路径与 `allowed_pat
 
 11-27 白天写进 `create_worktree` 的稀疏检出，生产上是空转。原因两条，都很安静：`_sparse_scope`
 只取 `allowed_paths` 的**顶层目录**，而本库的卡几乎全写绝对路径
-（`/Users/nath/dia-skills/skills/天明渡Aurora/scripts/aurora.py`），原版遇到 `"/"` 开头直接
+（`<库根>/skills/天明渡Aurora/scripts/aurora.py`），原版遇到 `"/"` 开头直接
 `continue`，于是 scope 恒为空、每条都退回全量。实测当刻 7 个 worktree 全是 `not sparse`，
 每个 274–280 MB，`.aurora` 1.9 GB；而仓里顶层目录只有 `skills` 一个（258 MB），
 就算折成相对也只省 22 MB。光把绝对路径折成相对并不解决问题，得同时改「收到哪一层」。
@@ -1296,7 +1311,7 @@ worktree 实际 330 MB／卡，六张齐发是先把自己压沉。
 
 症状是用户打开网页说「动效背景直接消失了」。不是窄屏降级，是全平台一起黑。
 
-1. **病根一：底图是云盘外部文件。** `DEFAULT_FLOOR` 指向坚果云里那张 `蓝图地形图-handled2.jpg`，
+1. **病根一：底图是云盘外部文件。** `DEFAULT_FLOOR` 指向云盘里那张 `蓝图地形图-handled2.jpg`，
    同步端把它锁成占位／不可读，服务端 `read_bytes()` 抛 `OSError: [Errno 11] Resource deadlock avoided`，
    连接当场被打断（连 `HEAD` 都 501）。同一目录里别的文件读得动，就它读不动——`cp`／`head`／`sips` 三种读法全失败。
 2. **病根二：启帧挂在素材加载上。** shader 只在 `img.onload` 里 `resize();start()`，
@@ -2089,7 +2104,7 @@ about 4d 15h.`——**评审席根本没启动**，产物从头到尾没被审�
 `~/.{orca,dsh,copilot,codex,claude,config/opencode}/`。判据是「泄露了写作者的机器布局」而不是
 「出现了斜杠路径」，所以 `/Users/someone/`（测试反例占位符）、`<配置根>`（通用示例）不算；
 `scripts/hooks/install.py`（用法示例）与本闸自身（正则字面量，自指）进白名单。
-首跑抓出 4 处，其中 `CHANGELOG.md` 的 `~/dia-skills/...` 与 `triggers-and-hooks.md` 的五条宿主配置根是真泄露，已改。
+首跑抓出 4 处，其中 `CHANGELOG.md` 的 `~/<库>/...` 与 `triggers-and-hooks.md` 的五条宿主配置根是真泄露，已改。
 
 **四、文档口径与代码对齐（六条，全部核过正本）。**
 - `SKILL.md` 规则 13 与自检清单还写「裸 `--resume` 会被 `acceptance_changed` 拒」，

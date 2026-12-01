@@ -41,14 +41,28 @@ MAX_NEW_FILE = 100000
 MAX_REVIEW_DOC = 30000
 BRIDGE_SKILL = Path(__file__).resolve().parent.parent.name
 
-ENDPOINTS = {
-    "qoder": ("http://127.0.0.1:8993/v1/chat/completions", None),
-    # loomy 两个账号同端点不同身份：loomy 走 App 会话 token（登录的那个号），
-    # loomy186 走 opencode 里那条 provider 的 API key（另一个号）——⛔ 别把两者混用，
-    # 额度与限流是按账号算的。
-    "loomy": ("https://loomyad.xunfei.cn/api/v1/chat/completions", "loomy_session"),
-    "loomy186": ("https://loomyad.xunfei.cn/api/v1/chat/completions", "loomy_key"),
-}
+# 通道端点不从源码里写死：公开仓里出现厂商域名或内网地址，等于把「用什么通道、
+# 走哪家」一起贴出去。端点按「环境变量 > 本机配置 > 空」三级取，空就是没配、
+# 调用时报清楚，⛔ 不拿一个默认值冒充「已经可用」。
+#   环境变量：AURORA_<CHANNEL>_ENDPOINT（通道名大写）
+#   本机配置：~/.aurora/channels.json → {"<channel>": "https://…/v1/chat/completions"}
+def _channel_endpoints():
+    cfg = {}
+    try:
+        cfg = json.loads((Path.home() / ".aurora" / "channels.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    out = {}
+    for name, auth in (("qoder", None), ("loomy", "loomy_session"), ("loomy186", "loomy_key")):
+        env = os.environ.get("AURORA_%s_ENDPOINT" % name.upper())
+        out[name] = (env or str(cfg.get(name) or ""), auth)
+    # 本地回环端口是自建服务的通用写法，不指向任何外部主体，保留为唯一缺省。
+    if not out["qoder"][0]:
+        out["qoder"] = ("http://127.0.0.1:8993/v1/chat/completions", None)
+    return out
+
+
+ENDPOINTS = _channel_endpoints()
 
 
 class _ChannelFailureText(str):
@@ -162,7 +176,7 @@ def task_dir(repo: Path, work: Path, task_id: str) -> Path | None:
 
     2026-11-27 补第三路（github-l4st-account-refit-p1 八连 abstain 的根因）：
     当卡的 `allowed_paths` 全在 `--repo` **之外**（本卡就是：仓库在 ~/gitty/L4ST-afk，
-    主仓在 ~/dia-skills），评审命令按卡上要求 `cd` 到目标仓再跑 ⇒ `work` 与 `repo` 都指向
+    主仓在技能库根），评审命令按卡上要求 `cd` 到目标仓再跑 ⇒ `work` 与 `repo` 都指向
     目标仓，上溯五层也到不了主仓 ⇒ 本函数返回 None ⇒ evidence 段整个为空 ⇒
     评审席连判八次「闸门运行证据仍为空」，而 gates.txt 明明在 evidence/ 里。
     修法：加第三路——从 `work` 用 git 反查主工作树（common-dir），再试一次。
@@ -313,7 +327,10 @@ def source_ledger_summary(path: Path) -> str:
     partitions = {}
     for row in rows:
         source_path = str(row.get("path") or "")
-        partition = "dia" if "/dia-skills/" in source_path else "ycc" if "/ycc-skills-fork/" in source_path else "other"
+        # 分区名从**数据里的路径**现推（`…/<库>/skills/<skill>/…` 的第二段），
+        # ⛔ 不把本机库名写进源码：换一台机器、换一个库名，这里照样对。
+        _m = re.search(r"/([^/]+)/skills/[^/]+/", source_path)
+        partition = _m.group(1) if _m else "other"
         partitions[partition] = partitions.get(partition, 0) + 1
     adopted = {"lustratio": [], "aurora": []}
     for target in adopted:

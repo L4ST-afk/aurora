@@ -4062,7 +4062,7 @@ def _sparse_scope(task, root=None):
 
     ⚠️ 2026-11-27 晚修订（原版在生产上等于没生效）：
       原版只取**顶层目录**，且遇到绝对路径直接 `continue`。而本库的卡几乎全写绝对路径
-      （`~/dia-skills/skills/天明渡Aurora/scripts/aurora.py` 这种写法），于是 scope 恒为空、
+      （`~/<库>/skills/天明渡Aurora/scripts/aurora.py` 这种写法），于是 scope 恒为空、
       每条都退回全量。实测当刻：7 个 worktree 全是「not sparse」，每个 274–280 MB，
       `.aurora` 1.9 GB；而顶层目录只有 `skills` 一个（258 MB），就算折成相对也只省 22 MB。
     所以按两件事修行：
@@ -5934,7 +5934,7 @@ def _rebase_to_worktree(command, repo, worktree):
     """把命令里写死的主仓绝对路径改写成 worktree 路径——**仅当该路径在 worktree 里存在**。
 
     为什么（2026-11-28 实测三次）：卡的验证与评审命令常写成
-    `python3 ~/dia-skills/skills/天明渡Aurora/scripts/selftest.py`——
+    `python3 ~/<库>/skills/天明渡Aurora/scripts/selftest.py`——
     那是**主仓**路径。卡跑在 worktree 里，于是「验的是主仓、改的是 worktree」：
       · worktree 里的改动没被自己的 selftest 验过；
       · 主仓一有别的会话改动（SKILL 502 行、quarantine 术语），卡就莫名其妙红。
@@ -6021,7 +6021,7 @@ def stage_env(task, stage, directory=None):
     env["AURORA_ENGINE_PID"] = str(os.getpid())
     # 2026-11-27 加（github-l4st-account-refit-p1 十连 abstain 的根因）：
     # 当卡的 allowed_paths 全在 --repo **之外**（本卡：目标仓 ~/gitty/L4ST-afk，
-    # 主仓 ~/dia-skills），评审命令按卡上要求 cd 到目标仓再跑 ⇒ cwd 里没有 .aurora/，
+    # 主仓 ~/<库>），评审命令按卡上要求 cd 到目标仓再跑 ⇒ cwd 里没有 .aurora/，
     # 上溯五层也到不了主仓 ⇒ review_bridge.task_dir() 返回 None ⇒ evidence 段整个为空
     # ⇒ 评审席连判十次「闸门运行证据仍为空」，而 gates.txt 明明在 evidence/ 里。
     # 修法：把主仓路径显式递给命令侧（review_bridge 读 AURORA_REPO 定位 .aurora/tasks）。
@@ -6459,7 +6459,7 @@ def scan_violations(changes, task, base=None):
 
     2026-11-28 修（航次 61127MA 实测，17 条误判）：`changed_paths` 返回的是**相对路径**
     （`skills/animal-print/.gitignore`），而 `allowed_paths` 是**绝对路径**
-    （`~/dia-skills/skills/animal-print/`）⇒ `is_within` 前缀比不中 ⇒
+    （`~/<库>/skills/animal-print/`）⇒ `is_within` 前缀比不中 ⇒
     **白名单内的文件全被判越界**，整卡停在 `blocked=violations`。
 
     ⚠️ 拼路径要用**主仓**，⛔ 不是 worktree：worktree 在 `.aurora/worktrees/<id>/` 下，
@@ -9080,7 +9080,7 @@ def _external_commit_roots(record):
 
     返回去重后的 git 仓根列表，按 allowed_paths 出现顺序。
 
-    ⚠️ 2026-11-28 修：mirror 卡实测把**主仓**（`~/dia-skills`）也算了进来——
+    ⚠️ 2026-11-28 修：mirror 卡实测把**主仓**（`~/<库>`）也算了进来——
     因为它的 `allowed_paths` 里有 `skills/浮龟Vudgio/` 这类主仓内的路径。
     主仓的改动是宿主改引擎留下的，⛔ 不该被这张卡顺手提交。
     判据：主仓由调用方传入并排除（见 commit_task 里的 `_repo_root` 过滤）。
