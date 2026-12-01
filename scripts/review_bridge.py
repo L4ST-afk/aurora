@@ -31,6 +31,7 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -183,7 +184,7 @@ def task_dir(repo: Path, work: Path, task_id: str) -> Path | None:
     # 卡的 worktree 在 `<主仓>/.aurora/worktrees/<id>`，于是主仓在 work 的「上两三层」。
     # 逐级上溯（限 5 层，⛔ 不扫到根），别写死层数——换布局就失效。
     for start in (work, repo):
-        for base in [start, *start.parents[:5]]:
+        for base in [start, *islice(start.parents, 5)]:
             d = base / ".aurora" / "tasks" / task_id
             if d.is_dir():
                 return d
@@ -193,7 +194,7 @@ def task_dir(repo: Path, work: Path, task_id: str) -> Path | None:
     except Exception:  # noqa: BLE001
         root = None
     if root is not None:
-        for base in [root, *root.parents[:5]]:
+        for base in [root, *islice(root.parents, 5)]:
             d = base / ".aurora" / "tasks" / task_id
             if d.is_dir():
                 return d

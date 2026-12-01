@@ -854,7 +854,7 @@ def main():
             (line.split() for line in pending.stdout.splitlines()
              if line.startswith("任务  【航次】")), [])
         voyage_token = pending_parts[1] if len(pending_parts) >= 3 else ""
-        voyage_code = voyage_token.removeprefix("【航次】")
+        voyage_code = voyage_token.partition("【航次】")[2]
         listing = run(repo, "status")
         brief = run(repo, "brief", "--ref", "edge")
         plain = run(repo, "status", "--task", "edge", "--plain")
