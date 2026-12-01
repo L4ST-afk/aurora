@@ -2,13 +2,13 @@
 """评审桥：把 worktree 里的真实证据拼进提示，再点一个**无手的**外部模型判票。
 
 为什么要有它：`review_commands` 里若只写「读 $PWD 下被改的文件…」，纯 API 模型
-（qoder 桥、Loomy 直连）根本读不到文件——它只能凭这句话猜，票是空的。
+（HTTP 桥、桌面席直连）根本读不到文件——它只能凭这句话猜，票是空的。
 2026-11-26 实测发现 crew.json 里 mate 的命令正犯此病：提示词叫模型去读，
 而模型一侧没有文件系统。这个桥把 diff／验收条／回执自己读出来塞进去，
 模型只做「判」，不假装「读」。
 
 用法（在卡上）：
-    python3 <skill>/scripts/review_bridge.py --provider qoder --model qwen4-max \
+    python3 <skill>/scripts/review_bridge.py --provider ide --model qwen4-max \
         --reviewer-id mate-qwen4max
 
 约定：末行必须是 {"reviewer_id": ..., "verdict": "pass|fail|abstain|split", "reason": ...}；
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import channels
 import email.utils
 import hashlib
 import json
@@ -47,18 +48,16 @@ BRIDGE_SKILL = Path(__file__).resolve().parent.parent.name
 #   环境变量：AURORA_<CHANNEL>_ENDPOINT（通道名大写）
 #   本机配置：~/.aurora/channels.json → {"<channel>": "https://…/v1/chat/completions"}
 def _channel_endpoints():
-    cfg = {}
-    try:
-        cfg = json.loads((Path.home() / ".aurora" / "channels.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cfg = {}
+    """通道端点与身份模式：全部来自本机 `~/.aurora/channels.json`，仓里不写厂商与端口。
+
+    端点取值顺序在 `channels.endpoint()` 里：环境变量 `AURORA_<ID>_ENDPOINT` ＞ 本机配置 ＞
+    缺省（缺省只给本机回环）。没配就没有端点，调用时明说「没配」，
+    ⛔ 拿一个默认值冒充「已经可用」。
+    """
     out = {}
-    for name, auth in (("qoder", None), ("loomy", "loomy_session"), ("loomy186", "loomy_key")):
-        env = os.environ.get("AURORA_%s_ENDPOINT" % name.upper())
-        out[name] = (env or str(cfg.get(name) or ""), auth)
-    # 本地回环端口是自建服务的通用写法，不指向任何外部主体，保留为唯一缺省。
-    if not out["qoder"][0]:
-        out["qoder"] = ("http://127.0.0.1:8993/v1/chat/completions", None)
+    for name in channels.channel_ids():
+        mode = str((channels.auth_spec(name) or {}).get("mode") or "none")
+        out[name] = (channels.endpoint(name), mode)
     return out
 
 
@@ -1142,47 +1141,16 @@ def changed_paths(work: Path, ref: str = "") -> list[str]:
     return paths
 
 
-def loomy_token() -> str:
-    p = Path.home() / "Library" / "Application Support" / "loomy" / "auth-session.json"
-    return json.loads(p.read_text()).get("session", "")
-
-
-def loomy186_key() -> str:
-    """loomy186 那个号的 API key。
-
-    三路取，先给 env（方便临时换号试），再读密钥库，最后读 opencode 的 provider 配置。
-    ⛔ 不把 key 写进 crew.json 或卡里——命令会进日志。
-    """
-    env = os.environ.get("LOOMY186_API_KEY")
-    if env:
-        return env.strip()
-    secrets = Path.home() / ".secrets" / "api-keys.env"
-    if secrets.exists():
-        for line in secrets.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("#") or "=" not in line:
-                continue
-            name, _, value = line.partition("=")
-            if name.strip() in ("LOOMY186_API_KEY", "LOOMY186_KEY"):
-                return value.strip().strip('"').strip("'")
-    conf = Path.home() / ".config" / "opencode" / "opencode.json"
-    try:
-        data = json.loads(conf.read_text(encoding="utf-8"))
-        return str(data["providers"]["loomy186"]["settings"]["apiKey"])
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def auth_headers(auth: str) -> dict:
-    """按通道取身份头。⛔ 取不到就空手发出去＝拿 401 当「模型判不了」，那是骗自己。"""
-    if auth == "loomy_session":
-        return {"Authorization": "Bearer " + loomy_token()}
-    if auth == "loomy_key":
-        key = loomy186_key()
-        if not key:
-            raise SystemExit("loomy186：取不到 API key（env LOOMY186_API_KEY / ~/.secrets/api-keys.env / opencode 配置三处都没有）")
-        return {"Authorization": "Bearer " + key}
-    return {}
+    """按通道的身份模式取头。⛔ 取不到就空手发出去＝拿 401 当「模型判不了」，那是骗自己。
+
+    模式与取值全在本机配置：`bearer_file` 读文件（可带 `path` 逐层取字段）、
+    `key` 读环境变量或密钥库。文件路径、变量名都在 `~/.aurora/channels.json` 里。
+    """
+    if not auth or auth == "none":
+        return {}
+    value = channels.read_secret(channels.auth_spec(auth))
+    return {"Authorization": "Bearer " + value} if value else {}
 
 
 def parse_verdict(content, reviewer_id):
@@ -1279,7 +1247,7 @@ def ask_perch(model, prompt, timeout):
 
 
 def ask_http(provider, model, prompt, timeout, max_tokens=9000):
-    """HTTP 通道（qoder/loomy）：返回 (content, finish_reason, 说明)。
+    """HTTP 通道（ide/gui）：返回 (content, finish_reason, 说明)。
 
     max_tokens 从 6000 提到 9000：2026-11-27 实测 qwen3.8-flash 的正文被切在半句上，
     body 额度一半花在 reasoning_content——切了就被桥记成「末行不合规」。
@@ -1332,62 +1300,55 @@ def ask_http(provider, model, prompt, timeout, max_tokens=9000):
     return "", "", "通道不可用"
 
 
-MCODE = {
-    # node@26 是硬要求：node22/24 的 better-sqlite3 ABI 对不上，mcode 起不来（2026-11-27 实测）。
-    "node": "/opt/homebrew/opt/node@26/bin/node",
-    "cli": "/opt/homebrew/lib/node_modules/@minimax-ai/code/cli.js",
-    # 本机 OAuth 桥（:8994，吃 MiniMax Code App 的额度）。mcode 自己没登录 ⇒ 直连
-    # `minimax/*` 恒 401；配成 custom provider 走这条桥才派得动（1.30.41 实测可行）。
-    "prefix": "custom_provider:provider-255348",
-    "key": "oauth-relay",
-    # 桥自己的 Anthropic Messages 口子：长提示只有走这里才稳（1.30.41 实测 36k→4.6s）。
-    "relay": "http://127.0.0.1:8994/mavis/api/v1/llm/v1/messages",
-}
+def _cli_conf() -> dict:
+    """CLI 席的解释器／入口／模型前缀／relay：全部读本机配置，仓里不写绝对值。"""
+    return channels.cli_spec()
 
 
-def mcode_model_id(model: str) -> str:
-    """`MiniMax-M3` → `custom_provider:provider-255348/MiniMax-M3`。
+def cli_model_id(model: str) -> str:
+    """`<模型>` → `custom_provider:provider-255348/<模型>`。
 
     已经带 provider 前缀（含 `/`）的原样用：换桥／换 provider id 时不用改本文件。
     """
     m = (model or "").strip()
     if "/" in m:
         return m
-    return f"{MCODE['prefix']}/{m or 'MiniMax-M3'}"
+    prefix = str(_cli_conf().get("model_prefix") or "")
+    return f"{prefix}/{m}" if prefix else m
 
 
-def mcode_bare_model(model: str) -> str:
-    """`custom_provider:provider-255348/MiniMax-M3` → `MiniMax-M3`（直发 relay 只用裸名）。"""
-    return (mcode_model_id(model).split("/")[-1] or "MiniMax-M3")
+def cli_bare_model(model: str) -> str:
+    """`custom_provider:provider-255348/<模型>` → `<模型>`（直发 relay 只用裸名）。"""
+    return (cli_model_id(model).split("/")[-1] or "")
 
 
-def ask_mcode(model, prompt, timeout):
-    """mcode 席：**先直发 relay，CLI 只做长提示之外的兜底**。返回 (content, why, seen)。
+def ask_cli(model, prompt, timeout):
+    """cli 席：**先直发 relay，CLI 只做长提示之外的兜底**。返回 (content, why, seen)。
 
     1.30.41 现场账（2026-11-27，同一台机、同一条 :8994 桥）：
 
-      · `mcode exec` 短提示（<30 字）→ 15s 内回话，能用；
-      · `mcode exec` 长提示（8k/26k 字符）→ 60s 后必撞
-        `BYOK provider … upstream error: 502 中转连不上 agent.minimax.io` 或
+      · `cli exec` 短提示（<30 字）→ 15s 内回话，能用；
+      · `cli exec` 长提示（8k/26k 字符）→ 60s 后必撞
+        `BYOK provider … upstream error: 502 中转连不上 agent.vendor.io` 或
         `The run failed: BYOK provider custom_provider:provider-255348`，重试三次也回不来；
       · 同一段 36k 字符提示**直发 relay 的 /messages** → **4.6s** 回话、`model` 字段带
-        `MiniMax-M3`、usage 正常。
+        `<模型>`、usage 正常。
 
-    结论：坏的从来不是桥和额度，是 mcode 自己那层 BYOK 包装对长 payload 不成立。
+    结论：坏的从来不是桥和额度，是 cli 自己那层 BYOK 包装对长 payload 不成立。
     评审提示 12k 级是常态 ⇒ 默认走 relay（Anthropic Messages 形状），
     只有 relay 连不上、且提示够短（≤4000 字符）时才退回 CLI——
     ⛔ 长提示退回 CLI 等于明知会 502 还硬等，白白烧掉评审时间。
     """
-    bare = mcode_bare_model(model)
+    bare = cli_bare_model(model)
     # 完整证据会触发自适应思考：固定 16000 thinking budget，给最终票面留出输出空间；
     # 该模型拒绝 thinking.type=disabled（400），只能限制预算不能关闭。
     body = json.dumps({"model": bare, "max_tokens": 32000,
                        "thinking": {"type": "enabled", "budget_tokens": 16000},
                        "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request(
-        MCODE["relay"], data=body,
+        _cli_conf().get("relay") or "", data=body,
         headers={"Content-Type": "application/json",
-                 "x-api-key": MCODE["key"],
+                 "x-api-key": str(_cli_conf().get("app_key") or ""),
                  "anthropic-version": "2023-06-01"})
     why = ""
     last_error = None
@@ -1412,23 +1373,23 @@ def ask_mcode(model, prompt, timeout):
             last_error = review_policy.classify_channel_result(
                 {"ok": False, "status": "reviewer_unavailable",
                  "reason": f"relay empty: stop_reason={d.get('stop_reason')}"},
-                attempt=attempt, root_cause="mcode_empty_response",
+                attempt=attempt, root_cause="cli_empty_response",
             )
             why = f"relay 回空（stop_reason={d.get('stop_reason')}）"
         if attempt == 0 and last_error.retryable:
             delay = _retry_after_seconds(last_error.retry_after, 10)
-            print(f"评审桥等待：mcode 第 1 次没成（{last_error.code}），{delay:g}s 后重试")
+            print(f"评审桥等待：cli 第 1 次没成（{last_error.code}），{delay:g}s 后重试")
             time.sleep(delay)
             retry_used = True
             continue
         break
     if (len(prompt) <= 4000 and not retry_used and last_error is not None
             and last_error.code not in {"401", "403", "permission"}):
-        print("评审桥改用 mcode CLI 兜底（提示短，CLI 能吞）")
+        print("评审桥改用 cli CLI 兜底（提示短，CLI 能吞）")
         env = dict(os.environ)
-        env.setdefault("MCODE_APP_KEY", MCODE["key"])
-        cmd = [MCODE["node"], MCODE["cli"], "exec", "--cwd", os.getcwd(),
-               "--prompt-mode", "work", "--model", mcode_model_id(model), prompt]
+        env.setdefault(str(_cli_conf().get("app_key_env") or "APP_KEY"), str(_cli_conf().get("app_key") or ""))
+        cmd = [str(_cli_conf().get("node") or ""), str(_cli_conf().get("script") or ""), "exec", "--cwd", os.getcwd(),
+               "--prompt-mode", "work", "--model", cli_model_id(model), prompt]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
                                   timeout=max(60, int(timeout)), env=env,
@@ -1445,16 +1406,16 @@ def ask_mcode(model, prompt, timeout):
         tail = (proc.stderr or "").strip().splitlines()
         error = review_policy.classify_channel_result(
             {"ok": False, "exit": proc.returncode, "output": out or (tail[-1] if tail else "")},
-            attempt=1, root_cause="mcode_cli_failure",
+            attempt=1, root_cause="cli_cli_failure",
             handle=getattr(proc, "handle", None),
         )
         return "", _failure_text(f"{why}；CLI 失败（{error.code}）", error), ""
     if last_error is None:
         last_error = review_policy.ChannelError(
             "reviewer_unavailable", retryable=False, owner="channel",
-            root_cause="mcode_unavailable", attempt=1,
+            root_cause="cli_unavailable", attempt=1,
         )
-    return "", _failure_text(why or f"mcode 通道不可用（{last_error.code}）", last_error), ""
+    return "", _failure_text(why or f"cli 通道不可用（{last_error.code}）", last_error), ""
 
 
 REPAIR_PROMPT = ('你上一轮的回答没有给出可解析的票（多半是被截断了）。'
@@ -1483,8 +1444,9 @@ def main() -> int:
         _self_test()
         return 0
     ap = argparse.ArgumentParser()
-    ap.add_argument("--provider", choices=["qoder", "loomy", "loomy186", "perch", "mcode"],
-                    default="qoder")
+    ap.add_argument("--provider",
+                    choices=channels.channel_ids() + ["perch"],
+                    default=(channels.channel_ids() or ["ide"])[0])
     ap.add_argument("--model", default="qwen4-max")
     ap.add_argument("--reviewer-id", default="bridge")
     ap.add_argument("--timeout", type=int, default=300)
@@ -1497,10 +1459,10 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.probe:
-        if args.provider == "mcode":
-            content, why, seen = ask_mcode(args.model, "只回两个字：在听",
+        if args.provider == "cli":
+            content, why, seen = ask_cli(args.model, "只回两个字：在听",
                                            min(args.timeout, 180))
-            landing = {"provider": "mcode", "model": seen or "", "requested": args.model,
+            landing = {"provider": "cli", "model": seen or "", "requested": args.model,
                        "ok": bool(content), "why": why, "echo": (content or "")[:40]}
             if not content:
                 landing["channel_error"] = _channel_error_from_why(why).to_dict()
@@ -1561,11 +1523,11 @@ def main() -> int:
         base = f"{args.ref}^ {args.ref}" if args.ref else "HEAD"
         diff_result = subprocess.run(
             ["git", "-C", str(top), "diff", *base.split(),
-             "--unified=32" if args.provider == "mcode" else "--unified=3", "--", rel],
+             "--unified=32" if args.provider == "cli" else "--unified=3", "--", rel],
             cwd=str(work), capture_output=True, text=True, timeout=60)
         d = diff_result.stdout.strip() if diff_result.returncode == 0 else ""
         if d and not is_new_file_diff(d):
-            if args.provider == "mcode" and rel.endswith(".py"):
+            if args.provider == "cli" and rel.endswith(".py"):
                 source = top / rel
                 if not source.is_file():
                     source = work / rel
@@ -1594,7 +1556,7 @@ def main() -> int:
         # 直接把 perch 26k 预算吃到只剩 0 正文）。
         if not f.is_file() or rel.endswith((".pptx", ".png", ".jpg", ".jpeg", ".woff2", ".woff", ".jsonl")):
             continue
-        if args.provider == "mcode" and f.name in {"selftest.py", "selftest_view.py"}:
+        if args.provider == "cli" and f.name in {"selftest.py", "selftest_view.py"}:
             continue
         if rel not in new_paths and "/internal-reviews/" not in rel:
             if "/references/" in rel and rel.endswith(".md"):
@@ -1643,7 +1605,7 @@ def main() -> int:
     elif args.evidence and os.path.isfile(args.evidence):
         with open(args.evidence, encoding="utf-8") as fh:
             evidence = fh.read()[:MAX_DIFF]
-    if args.provider == "mcode":
+    if args.provider == "cli":
         final_line = (f'只输出一行 JSON（⛔ 不要添加任何其他文字）：'
                       f'{{"reviewer_id":"{args.reviewer_id}",'
                       '"verdict":"pass|fail|abstain|split","reason":"≤80字"}')
@@ -1661,7 +1623,7 @@ def main() -> int:
             "附属入口账给出逐源文件数、字节、行数与汇总哈希；它是机器续读账，不冒充附属文件正文或语义判断。",
             "新增脚本全文在「文件正文」；最终 result.md 是评审后产物，本轮以评审前机器事实、日志与 result.draft 为依据，⛔ 不得因缺最终 result.md 判 abstain。",
         ]
-        if args.provider == "mcode":
+        if args.provider == "cli":
             head.extend([
                 "本次只做验收否决检查，不做开放式代码审查：核对机器事实、日志、目标改动与互学账是否支持验收条款，是否存在明确的一票否决违规，关键证据是否缺失。",
                 "判定规则：证据支持全部条款且无明确违规＝pass；发现明确违规＝fail；关键证据缺失＝abstain。不要逐行复核来源，不要复述证据，不要写分析。",
@@ -1741,7 +1703,7 @@ def main() -> int:
         q_manifest = min(max(len(manifest_text) + 80, 0), 14000)
         q_ledger = min(max(len(ledger_text) + 80, 0), 14000)
         q_constraints = min(max(len(constraint_text) + 100, 0),
-                            14000 if args.provider == "mcode" else 8000)
+                            14000 if args.provider == "cli" else 8000)
         q_verification = min(max(len(verification_text) + 80, 0), 12000)
         fixed = (q_head + q_accept + q_paths + q_manifest + q_ledger
                  + q_constraints + q_verification + len(final_line) + 80)
@@ -1759,7 +1721,7 @@ def main() -> int:
                      + q_constraints + q_verification + len(final_line) + 80)
         rest = max(budget - fixed, 1200)
         q_ev = min(8000, max(2000, int(rest * 0.10)))
-        q_diff = min(40000, max(4000, int(rest * (0.62 if args.provider == "mcode" else 0.24))))
+        q_diff = min(40000, max(4000, int(rest * (0.62 if args.provider == "cli" else 0.24))))
         # 清单必须全列（它是覆盖自检的「文件 n/n」）：几行小字不值当省，
         # ⛔ 让清单跟着比例缩会把 11 行缩成 7 行，票面就判「漏了四份文件」。
         q_manifest = max(q_manifest, min(len(manifest_text) + 80, max(600, budget // 3)))
@@ -1820,7 +1782,7 @@ def main() -> int:
 
     tool_prefix = ("⛔ 不要执行任何命令、不要调用任何工具：你拿不到本机文件系统，"
                    "证据已随提示给全；凭空跑命令只会把评审卡死。\n")
-    if args.provider in ("perch", "mcode"):
+    if args.provider in ("perch", "cli"):
         prompt_budget = 48000 if args.provider == "perch" else 120000
         prompt = tool_prefix + compose(prompt_budget - len(tool_prefix) - 2)
     else:
@@ -1850,13 +1812,13 @@ def main() -> int:
                           "reason": reason, "coverage": coverage}, ensure_ascii=False))
         return 0
 
-    if args.provider in ("perch", "mcode"):
+    if args.provider in ("perch", "cli"):
         if args.provider == "perch":
             def ask(text):
                 return ask_perch(args.model, text, args.timeout)
         else:
             def ask(text):
-                out, why_, _seen = ask_mcode(args.model, text, args.timeout)
+                out, why_, _seen = ask_cli(args.model, text, args.timeout)
                 return out, why_
         content, why = ask(prompt)
         if not content:
@@ -1955,27 +1917,27 @@ def _self_test() -> None:
 
     with patch.object(urllib.request, "urlopen", side_effect=http_error(401)) as opened, \
             patch.object(time, "sleep") as slept, contextlib.redirect_stdout(io.StringIO()):
-        content, _finish, why = ask_http("qoder", "model", "prompt", 1)
+        content, _finish, why = ask_http("ide", "model", "prompt", 1)
     assert not content and opened.call_count == 1 and not slept.called
     assert why.channel_error.code == "401" and why.channel_error.owner == "host"
 
     with patch.object(urllib.request, "urlopen", side_effect=[
             http_error(429, "7"), Response({"choices": [{"message": {"content": "ok"}}]}),
     ]) as opened, patch.object(time, "sleep") as slept, contextlib.redirect_stdout(io.StringIO()):
-        content, _finish, why = ask_http("qoder", "model", "prompt", 1)
+        content, _finish, why = ask_http("ide", "model", "prompt", 1)
     assert content == "ok" and not why and opened.call_count == 2
     assert slept.call_args_list == [call(7.0)]
 
     with patch.object(urllib.request, "urlopen", side_effect=[http_error(429, "3")] * 3) as opened, \
             patch.object(time, "sleep") as slept, contextlib.redirect_stdout(io.StringIO()):
-        content, _finish, why = ask_http("qoder", "model", "prompt", 1)
+        content, _finish, why = ask_http("ide", "model", "prompt", 1)
     assert not content and opened.call_count == 3 and slept.call_count == 2
     assert why.channel_error.code == "429" and why.channel_error.retry_after == "3"
     assert why.channel_error.retryable and why.channel_error.attempt == 2
 
     with patch.object(urllib.request, "urlopen", side_effect=http_error(500)) as opened, \
             patch.object(time, "sleep") as slept, contextlib.redirect_stdout(io.StringIO()):
-        content, _finish, why = ask_http("qoder", "model", "prompt", 1)
+        content, _finish, why = ask_http("ide", "model", "prompt", 1)
     assert not content and opened.call_count == 2 and slept.call_count == 1
     assert why.channel_error.code == "500" and why.channel_error.attempt == 1
     assert not why.channel_error.retryable
@@ -1988,7 +1950,7 @@ def _self_test() -> None:
                               (network, "network", "network-handle")):
         with patch.object(urllib.request, "urlopen", side_effect=exc), \
                 contextlib.redirect_stdout(io.StringIO()):
-            content, _finish, why = ask_http("qoder", "model", "prompt", 1)
+            content, _finish, why = ask_http("ide", "model", "prompt", 1)
         assert not content and why.channel_error.code == code
         assert why.channel_error.handle == handle and why.channel_error.retryable
         payload = channel_failure_payload("r", why.channel_error)
@@ -2004,14 +1966,14 @@ def _self_test() -> None:
 
     with patch.object(urllib.request, "urlopen", side_effect=http_error(403)) as opened, \
             patch.object(subprocess, "run") as cli, contextlib.redirect_stdout(io.StringIO()):
-        content, why, _seen = ask_mcode("model", "short", 1)
+        content, why, _seen = ask_cli("model", "short", 1)
     assert not content and opened.call_count == 1 and not cli.called
     assert why.channel_error.code == "403" and why.channel_error.owner == "host"
 
     with patch.object(urllib.request, "urlopen", side_effect=[http_error(429, "4")] * 2) as opened, \
             patch.object(time, "sleep") as slept, patch.object(subprocess, "run") as cli, \
             contextlib.redirect_stdout(io.StringIO()):
-        content, why, _seen = ask_mcode("model", "short", 1)
+        content, why, _seen = ask_cli("model", "short", 1)
     assert not content and opened.call_count == 2 and not cli.called
     assert slept.call_args_list == [call(4.0)]
     assert why.channel_error.code == "429" and why.channel_error.retry_after == "4"
@@ -2026,7 +1988,7 @@ def _self_test() -> None:
     secret = "DO-NOT-PRINT-CREDENTIAL"
     with patch.dict(globals(), {"auth_headers": Mock(side_effect=SystemExit(secret))}), \
             patch.object(urllib.request, "urlopen") as opened, contextlib.redirect_stdout(io.StringIO()):
-        content, _finish, why = ask_http("loomy186", "model", "prompt", 1)
+        content, _finish, why = ask_http("gui2", "model", "prompt", 1)
     assert not content and not opened.called and why.channel_error.code == "permission"
     assert secret not in str(why) and secret not in str(channel_failure_payload("r", why.channel_error))
 
@@ -2044,7 +2006,7 @@ def _self_test() -> None:
         }
         output = io.StringIO()
         http = Mock()
-        with patch.object(sys, "argv", ["review_bridge.py", "--provider", "qoder"]), \
+        with patch.object(sys, "argv", ["review_bridge.py", "--provider", "ide"]), \
                 patch.dict(os.environ, {}, clear=True), \
                 patch.object(os, "getcwd", return_value=str(repo)), \
                 patch.dict(globals(), {

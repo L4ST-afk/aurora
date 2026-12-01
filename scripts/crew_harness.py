@@ -2,7 +2,7 @@
 
 为什么要有（2026-11-25 加，用户令）
 ------------------------------------
-用户通常**只装了一个 harness**（perch／opencode／qoder／claude 之一）。
+用户通常**只装了一个 harness**（各家 CLI 之一）。
 他指模型时说的多半是「这个 harness 里的那个」，不是全宇宙的模型名。
 以前 `crew assign` 要求用户自己拼 `provider/model` 全名——等于让他背一张
 他根本不需要知道的表。
@@ -17,7 +17,7 @@
 · **在册 ≠ 可调**：清单里有名字不代表现在能派。本件只给**候选**，
   真落档仍由 crew.probe_model 跑一次回执核。⛔ 本件不判「可用」。
 · **旧 id 漂移**：清单会变。所以候选每次现取，⛔ 不缓存成常量。
-· **harness 自己的报错就是清单**：perch 对未知模型名会把整张可用表吐在错误里
+· **harness 自己的报错就是清单**：不少 CLI 对未知模型名会把整张可用表吐在错误里
   （实测 2026-11-25）。这是最可靠的取法——不需要额外命令、不需要登录态解析。
 """
 
@@ -29,25 +29,31 @@ import re
 import shutil
 import subprocess
 
-# 已知 harness：可执行名 → 人读名。⛔ 顺序＝推荐优先级（越靠前越可能是用户手上的那个）。
-HARNESSES = (
-    ("perch", "Perch CLI"),
-    ("opencode", "opencode"),
-    ("qoder", "Qoder"),
-    ("claude", "Claude Code"),
-    ("codex", "Codex"),
-    ("dsh", "dsh"),
-    ("gemini", "Gemini CLI"),
-)
+import channels
 
-# perch 的档位名（不是具体模型，但用户会这么说）
-PERCH_TIERS = ("standard", "standard 1m", "pro", "pro 1m", "auto")
+# 已知 harness：可执行名 → 人读名，全部来自本机 `~/.aurora/channels.json` 的 `harnesses`。
+# ⛔ 顺序＝推荐优先级（配置里先写的越可能是用户手上的那个）；仓里不写厂商名。
+
+
+def _table() -> tuple:
+    out = []
+    for exe, spec in (channels.harness_table() or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        out.append((exe, str(spec.get("name") or exe)))
+    return tuple(out)
+
+
+def _tiers_of(exe: str) -> list[str]:
+    spec = (channels.harness_table() or {}).get(exe) or {}
+    tiers = spec.get("tiers") or []
+    return [str(x) for x in tiers] if isinstance(tiers, list) else []
 
 
 def detect_harnesses() -> list[dict]:
     """PATH 里有哪些 harness。返回 [{"exe","name","path"}]，按 HARNESSES 顺序。"""
     found = []
-    for exe, name in HARNESSES:
+    for exe, name in _table():
         path = shutil.which(exe)
         if path:
             found.append({"exe": exe, "name": name, "path": path})
@@ -60,10 +66,10 @@ def current_harness() -> dict | None:
     判据：环境变量优先（宿主会设），否则取 PATH 里第一个。
     ⛔ 不猜「装了就是当前」——装了三个的时候，第一个只是最可能。
     """
-    for var in ("PERCH_HARNESS", "AURORA_HARNESS", "HARNESS"):
+    for var in ("AURORA_HARNESS", "HARNESS"):
         val = (os.environ.get(var) or "").strip().lower()
         if val:
-            for exe, name in HARNESSES:
+            for exe, name in _table():
                 if val == exe or val == name.lower():
                     path = shutil.which(exe)
                     return {"exe": exe, "name": name, "path": path, "source": f"env:{var}"}
@@ -75,27 +81,32 @@ def current_harness() -> dict | None:
     return top
 
 
-def list_perch_models(timeout: int = 30) -> list[str]:
-    """从 perch 自己的报错里取可用模型清单。
+def list_harness_models(exe: str, timeout: int = 30) -> list[str]:
+    """从 harness 自己的报错里取可用模型清单。
 
-    做法：故意给一个不存在的模型名，perch 会把整张表吐在 stderr/stdout 里。
-    ⛔ 这不是 hack——它是 perch 唯一不花钱、不需要登录态就能拿到清单的路子。
-    实测（2026-11-25）：`perch run "x" --model __nope__ --json` 回
-    「未知的模型：__nope__。请尝试等级（...）、auto，或指定名称的模型（a, b, c ...）」。
+    做法（2026-11-25 实测最可靠的一条）：故意给一个不存在的模型名，harness 会把整张表
+    吐在 stderr／stdout 里，再用配置里的正则抓出来。⛔ 不花钱、不需要登录态。
+    配方在本机配置：`harnesses.<exe>.models = {"cmd": [...], "regex": "..."}`；
+    没配就返回空——⛔ 不用硬编码表冒充真相。
     """
-    exe = shutil.which("perch")
-    if not exe:
+    spec = (channels.harness_table() or {}).get(exe) or {}
+    probe = spec.get("models") or {}
+    if not isinstance(probe, dict) or not probe.get("cmd"):
         return []
+    path = shutil.which(exe)
+    if not path:
+        return []
+    argv = [path] + [str(x) for x in (probe.get("cmd") or [])]
     try:
-        proc = subprocess.run(
-            [exe, "run", "x", "--model", "__aurora_probe_nope__", "--json"],
-            capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-        )
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
     except (subprocess.TimeoutExpired, OSError):
         return []
     blob = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    # 抓「指定名称的模型（...）」括号里的那串
-    m = re.search(r"指定名称的模型[（(]([^）)]+)[）)]", blob)
+    pattern = str(probe.get("regex") or "")
+    if not pattern:
+        return []
+    m = re.search(pattern, blob)
     if not m:
         return []
     names = [n.strip() for n in m.group(1).split(",")]
@@ -110,11 +121,14 @@ def recommend(role: str, harness: dict | None = None) -> dict:
     h = harness or current_harness()
     out = {"harness": h, "tiers": [], "models": [], "note": ""}
 
-    if h and h["exe"] == "perch":
-        out["tiers"] = list(PERCH_TIERS)
-        out["models"] = list_perch_models()
-        out["note"] = ("perch 的档位（standard／pro 等）会自动落到具体模型；"
-                       "想点名就写具体模型名。清单外的名字也能填，探活会告诉你落没落档。")
+    if h:
+        tiers = _tiers_of(h["exe"])
+        if tiers:
+            out["tiers"] = tiers
+            out["models"] = list_harness_models(h["exe"])
+            out["note"] = ("档位（standard／pro 之类）会自动落到具体模型；"
+                           "想点名就写具体模型名。清单外的名字也能填，探活会告诉你落没落档。")
+            return out
         return out
 
     if h:

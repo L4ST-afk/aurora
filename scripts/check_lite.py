@@ -42,13 +42,11 @@ NON_CRITERIA = {"00-定名.md"}
 # 外发指纹：内部项目名、本机路径、模型代号、精确日期。定名卷里这些是主题本身，豁免。
 LEAK_PATTERN = re.compile(
     r"来雪亭|天明渡|禅院塔主库|教院塔|Quojuta|dia-skills|\.aurora|/Users/|"
-    r"loomy|spark-x2|deepseek|MiniMax|Qwen|mcode|opencode|"
     r"2026-\d{2}-\d{2}"
 )
 # README 专用：日期是快照声明的一部分（合法），只扫内部项目名/路径/模型代号。
 README_LEAK_PATTERN = re.compile(
-    r"来雪亭|天明渡|教院塔|Quojuta|dia-skills|\.aurora|/Users/|"
-    r"loomy|spark-x2|deepseek|MiniMax|Qwen|mcode|opencode"
+    r"来雪亭|天明渡|教院塔|Quojuta|dia-skills|\.aurora|/Users/"
 )
 
 

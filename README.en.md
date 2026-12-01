@@ -1,6 +1,6 @@
 # Tianmingdu Aurora
 
-> 🔴 **Beta | 1.35.0-beta | Known bugs — do not treat as stable.**
+> 🔴 **Beta | 1.35.2-beta | Known bugs — do not treat as stable.**
 > This release folds the "sailing discipline" into the engine and is being validated on the author's own machines first. The main chain (worktree → implement → build/test → dual review → stop at `ready_to_commit`) works,
 > but edge cases are still shaking out — notably sparse checkout, review-channel degradation, and preemption when several overnight runs share one host.
 > Before pointing it at your real repository: run one full chain in a scratch repo (`aurora status` → `aurora run --task`) and confirm the sign-off gate and receipts behave as you expect.

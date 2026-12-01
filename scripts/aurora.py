@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
-VERSION = "1.35.0"
+VERSION = "1.35.2"
 
 # 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -4604,7 +4604,7 @@ def preflight_refusals(task, repo=None):
         warnings.append({"code": "goal_without_check",
                          "detail": "声明了 goal 但没给 goal_check ⇒ 按 ignored_no_check 处理（goal 不进裁决，不阻断）",
                          "fix": '想让它真起作用就补 goal_check；否则删掉 goal 更诚实'})
-    # 慢脑配短超时（2026-11-26 加，本次真实事故）：loomy156/spark-x2.6 每回合约 2 分钟，
+    # 慢脑配短超时（2026-11-26 加，本次真实事故）：慢档每回合约 2 分钟，
     # 读几轮文件就把 timeout_seconds=1800 花完、零落盘（两次 run 实测）。
     # 这不是「实现失败」，是卡给的时间不够；不阻断（有些卡确实 30 分钟够），只警告。
     if task.get("implementer") != "host" and task.get("implement_command"):
@@ -4639,7 +4639,7 @@ def preflight_refusals(task, repo=None):
                          "detail": "实现器是豆包 CLI 席：得在命令里写「切到本地电脑，然后…」才会落到本地电脑；"
                                    "而且工作档 agent 一轮只回一句规划就收尾，实测不落盘 ⇒ 这一轮不会有改动",
                          "fix": "要豆包真改文件只能走宿主接管（实现器改 host，人在桌面 App 会话里派活、"
-                                "落 evidence/implement.done.json）；否则换有手的席（perch／qoder 桥／opencode）"})
+                                "落 evidence/implement.done.json）；否则换有手的席（带工具的宿主）"})
     # shell 变量是硬坑（2026-11-28 定位）：implement_command 经 /bin/sh -c 展开，多字节字符紧邻
     # `$VAR` 时 sh 会把它切坏，CLI 拿到孤立代理码位，落盘时抛
     # `'utf-8' codec can't encode ... surrogates not allowed`（位置恒在 996 附近），整条实现器秒挂。
@@ -4759,7 +4759,7 @@ STUCK_META = {
     # 2026-11-28 加：首选与全部 fallback 通道都不可用。与 step_fail 分开——
     # 两者修法完全不同：no_channel 修通道/补 fallback，step_fail 查实现器为什么退出非零。
     "no_channel": ("awaiting_agent", "通道全断：首选与全部 fallback 都探活失败。"
-                                     "① 修首选（豆包开 js_toggle／MiniMax 打开 App 刷新 token）；"
+                                     "① 修首选（豆包开 js_toggle／打开那个 App 刷新 token）；"
                                      "② 或给该席补 fallback 链；③ 或临时 crew assign 换一席。"
                                      "⛔ 别去改代码——代码没问题，是通道起不来"),
     # 2026-12-01 加（用户令「中途角色失效要自动降级」）：实现席既没报错也没落盘，
@@ -7279,7 +7279,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             "detail": "实现/评审席的首选与全部 fallback 通道都探活失败（"
                       + "；".join(r for r in _before_fail
                                  if (crew_state.get(r) or {}).get("_no_channel")) + "）",
-            "fix": "① 修首选通道（豆包开 js_toggle／MiniMax 打开 App 刷新 token）；"
+            "fix": "① 修首选通道（豆包开 js_toggle／打开那个 App 刷新 token）；"
                    "② 或给该席补 fallback 链（crew.json 里 `fallback: [{command, model}, …]`）；"
                    "③ 或临时 `aurora crew assign --sailor \"<可用命令>\"`",
         })
@@ -8001,7 +8001,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                 save_task(repo, task, "testing", worktree=worktree, branch=branch)
             elif task.get("implementer") == "host":
                 # 宿主代实现（2026-11-26 加）：水手席实测在 30 分钟内走不到写文件
-                # （loomy156/spark-x2.6 每回合约 2 分钟，两次 run 都零落盘）。
+                # （慢档每回合约 2 分钟，两次 run 都零落盘）。
                 # 于是允许卡声明 "implementer": "host"：循环不跑命令，等宿主把活干完，
                 # 在 evidence/implement.done.json 落一份交接单，再用 run --resume 接着跑
                 # build/test/评审。⛔ 不伪造实现成功：没交接单就停在 implementing，

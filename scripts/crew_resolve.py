@@ -15,7 +15,7 @@
 ① **在册 ≠ 可调**：清单里有这个名字，不代表现在能派。判活只认「真跑一次 + 回执落档」。
 ② **旧 id 漂移**：死的是名字不是能力。`longcat-2.5-preview-free` 下架了，
    `longcat-2.5-free` 还在。解析器要能给出「你说的这个可能已改名」而不是直接判死。
-③ **静默回退**：有的桥（qoder）对不可用模型静默回退到 auto，回 `ok:true` 但落档不是你要的。
+③ **静默回退**：有的桥对不可用模型静默回退到 auto，回 `ok:true` 但落档不是你要的。
    所以探活必须比对 `contextSnapshot.provider/modelId`，⛔ 不看 `ok:true`。
 
 本件**不跑任何命令**——它只做名字到候选的映射。真跑由 crew.probe_model 负责。
@@ -72,7 +72,6 @@ ANY_WORDS = ("随便", "都行", "你定", "看着办", "任意", "any", "auto",
 DRIFTED_IDS = {
     "longcat-2.5-preview-free": "longcat-2.5-free",
     "space-bunny-free": None,          # 已撤柜，无接任
-    "minimax-m3.1-flash-free": None,   # 2026-11-17 下架
 }
 
 
