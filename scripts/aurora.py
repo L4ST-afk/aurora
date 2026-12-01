@@ -4062,7 +4062,7 @@ def _sparse_scope(task, root=None):
 
     ⚠️ 2026-11-27 晚修订（原版在生产上等于没生效）：
       原版只取**顶层目录**，且遇到绝对路径直接 `continue`。而本库的卡几乎全写绝对路径
-      （`/Users/nath/dia-skills/skills/天明渡Aurora/scripts/aurora.py`），于是 scope 恒为空、
+      （`~/dia-skills/skills/天明渡Aurora/scripts/aurora.py` 这种写法），于是 scope 恒为空、
       每条都退回全量。实测当刻：7 个 worktree 全是「not sparse」，每个 274–280 MB，
       `.aurora` 1.9 GB；而顶层目录只有 `skills` 一个（258 MB），就算折成相对也只省 22 MB。
     所以按两件事修行：
@@ -5320,7 +5320,8 @@ def gateway_cost(key):
     """读网关（magpie）那把钥匙已花的钱：`(cost, why)`。读不到 cost 为 None，why 说清原因。"""
     if not key:
         return None, "成本口径是 gateway，但卡上没写 gateway_key"
-    exe = shutil.which("magpie") or "/Users/nath/.local/bin/magpie"
+    # ⛔ 不写死某个人的家目录：先看 PATH，再落到 `~/.local/bin`（公开仓里换机器也对）。
+    exe = shutil.which("magpie") or str(Path.home() / ".local" / "bin" / "magpie")
     if not os.path.exists(exe):
         return None, "本机没有 magpie ⇒ 网关账读不到"
     try:
@@ -5933,7 +5934,7 @@ def _rebase_to_worktree(command, repo, worktree):
     """把命令里写死的主仓绝对路径改写成 worktree 路径——**仅当该路径在 worktree 里存在**。
 
     为什么（2026-11-28 实测三次）：卡的验证与评审命令常写成
-    `python3 /Users/nath/dia-skills/skills/天明渡Aurora/scripts/selftest.py`——
+    `python3 ~/dia-skills/skills/天明渡Aurora/scripts/selftest.py`——
     那是**主仓**路径。卡跑在 worktree 里，于是「验的是主仓、改的是 worktree」：
       · worktree 里的改动没被自己的 selftest 验过；
       · 主仓一有别的会话改动（SKILL 502 行、quarantine 术语），卡就莫名其妙红。
@@ -6458,7 +6459,7 @@ def scan_violations(changes, task, base=None):
 
     2026-11-28 修（航次 61127MA 实测，17 条误判）：`changed_paths` 返回的是**相对路径**
     （`skills/animal-print/.gitignore`），而 `allowed_paths` 是**绝对路径**
-    （`/Users/nath/dia-skills/skills/animal-print/`）⇒ `is_within` 前缀比不中 ⇒
+    （`~/dia-skills/skills/animal-print/`）⇒ `is_within` 前缀比不中 ⇒
     **白名单内的文件全被判越界**，整卡停在 `blocked=violations`。
 
     ⚠️ 拼路径要用**主仓**，⛔ 不是 worktree：worktree 在 `.aurora/worktrees/<id>/` 下，
@@ -9173,7 +9174,7 @@ def commit_task(repo, task_id, message=None, land=None):
                    if r.resolve() != _repo_root]
         # 多仓卡（如 mirror 那张改 5 个镜像仓）：逐仓提交，⛔ 只提第一个。
         # ⚠️ 2026-11-28 修：`changed_paths` 返回的是**相对路径**（`AGENTS.md`），
-        # 而 `allowed_paths` 是**绝对路径**（`/Users/nath/gitty/L4ST-afk/AGENTS.md`），
+        # 而 `allowed_paths` 是**绝对路径**（`~/gitty/L4ST-afk/AGENTS.md`），
         # `is_within` 比不中 ⇒ 每张卡都 `outside allowlist: AGENTS.md` 卡死。
         # 这里统一拼成绝对路径再比（⛔ 不改 is_within 的语义，它按前缀比是对的）。
         def _abs(root, names):

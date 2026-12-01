@@ -18,7 +18,7 @@
 |---|---|
 | 机器 | macOS 15.6.1 · arm64（Apple Silicon） |
 | Python | 3.14.5 (main, May 10 2026) [Clang 17.0.0] |
-| 仓库根 | `/Users/nath/dia-skills` |
+| 仓库根 | `<库>` |
 | 技能版本 | `Aurora 1.34.0` |
 | 卡数 | 40（`.aurora/tasks/*/task.json`） |
 | `.aurora` 体量 | 379 MB（`du -sh`） |
@@ -30,7 +30,7 @@
 
 ## 2. 六条主路径（冷进程 · 各 7 次 · 取中位）
 
-命令原文（`$A` = `skills/天明渡Aurora/scripts/aurora.py`，`$R` = `/Users/nath/dia-skills`）：
+命令原文（`$A` = `skills/天明渡Aurora/scripts/aurora.py`，`$R` = `<库>`）：
 
 ```
 python3 $A --repo $R --version
@@ -145,7 +145,7 @@ python3 $A --repo $R selftest
 | 用例总数 | 484 |
 | PASS | 481 |
 | UNFIXED（既有） | 3 |
-| 墙钟总耗时 | 见 §4.3（改前／改后同批） |
+| 墙钟总耗时 | 见「按用例前缀分组」一节（改前／改后同批） |
 
 ### 4.2 耗时归因
 
@@ -164,7 +164,7 @@ def run(repo, *args, env=None):
 按 §2.2 的分解，单次冷启动 ≈ 337 ms（`--version` 下限）到 820 ms（`status`）。
 一次 `run(repo, "status")` 就是一次完整冷启动；`run(repo, "run", ...)` 更贵（它内部再起执行器）。
 
-**七成耗时落在哪几组**：见 §4.3 的分组读数（按用例名前缀归组，用 `time` 逐组计时）。
+**七成耗时落在哪几组**：见「按用例前缀分组」一节的分组读数（按用例名前缀归组，用 `time` 逐组计时）。
 
 ### 4.3 改前／改后同批对比（2026-12-01 实测）
 
@@ -277,7 +277,7 @@ FAIL resume plan preserves logical identity and reruns every gate
 163 × 0.2706 s ≈ 44 s        ← 只算「起停」，不含命令本身干活
 ```
 
-而每条命令自己还要再花时间（`status` 热态 ~0.34 s、`preflight` ~0.75 s，见 §4.3），
+而每条命令自己还要再花时间（`status` 热态 ~0.34 s、`preflight` ~0.75 s，见「按用例前缀分组」一节），
 所以 ① 这一块实际远不止 44 s。**这是 439 s 里最大的一块，且它不是「测试写得慢」，
 是「每条断言都开一次新进程」的架构成本。**
 
@@ -293,7 +293,7 @@ FAIL resume plan preserves logical identity and reruns every gate
 - **本卡不动 selftest.py 的架构**：把 163 次独立进程改成进程内复用，等于重写自检的隔离模型
   （每条断言现在跑在干净进程里，共享状态会互相污染），风险远大于收益，
   且直接踩「⛔ 改成假夹具冒充真操作」。判档：**不值得修**（收益大但风险更大，且触 forbidden）。
-- 真正能安全拿到的收益已经拿到：每条命令的 `status` 从 0.50 s 降到 0.34 s（§4.3），
+- 真正能安全拿到的收益已经拿到：每条命令的 `status` 从 0.50 s 降到 0.34 s（「按用例前缀分组」一节），
   **163 个调用点里凡是走 `status` 的，都跟着变快**，不需要动 selftest.py 一行。
 
 **复现命令**：

@@ -668,7 +668,8 @@ class ViewReaperTest(unittest.TestCase):
         repo = Path(tempfile.mkdtemp(prefix="aurora-view-test-keep-"))
         gone = "/tmp/aurora-selftest-gone/repo"
         temp_view = str(repo / "child")
-        real_view = "/Users/nath/dia-skills"
+        # 用本仓真实根当「别人的真仓」样本，⛔ 不写死某台机器的家目录
+        real_view = str(Path(__file__).resolve().parents[3])
         procs = [
             (101, "aurora_view.py --repo " + gone + " --port 8766", gone),
             (102, "aurora_view.py --repo /tmp/aurora-selftest-x/repo --port 8767", "/tmp/aurora-selftest-x/repo"),

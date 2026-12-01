@@ -103,7 +103,7 @@ def _from_env():
 
 
 def _from_magpie():
-    exe = shutil.which("magpie") or "/Users/nath/.local/bin/magpie"
+    exe = shutil.which("magpie") or str(Path.home() / ".local" / "bin" / "magpie")
     if not os.path.exists(exe):
         return None, "本机没有 magpie"
     try:
