@@ -4115,11 +4115,12 @@ def cmd_brief(repo: Path, args) -> int:
         return 2
     hit = hits[0]
     task_id = hit["task_id"]
+    if getattr(args, "json", False):
+        return status(repo, task_id, as_json=True)
     # 复用 status 的人读摘要（⛔ 不复制它的逻辑——状态语义只此一份）
-    brief_label = (task_id if getattr(args, "json", False)
-                   else task_label(task_dir(repo, task_id), task_id))
+    brief_label = task_label(task_dir(repo, task_id), task_id)
     print("── 执航简报 ── {}（{}）".format(brief_label, hit["matched_by"]))
-    return status(repo, task_id, as_json=bool(getattr(args, "json", False)),
+    return status(repo, task_id,
                   voice=None if getattr(args, "voice", "nautical") == "nautical" else "plain")
 
 

@@ -858,6 +858,13 @@ def main():
         listing = run(repo, "status")
         brief = run(repo, "brief", "--ref", "edge")
         plain = run(repo, "status", "--task", "edge", "--plain")
+        by_id = run(repo, "brief", "--ref", "edge", "--json")
+        by_code = run(repo, "--json", "brief", "--ref", voyage_code)
+        total += 1; passed += test(
+            "brief returns the raw status JSON by task ID and voyage code",
+            pending_json.returncode == by_id.returncode == by_code.returncode == 0
+            and by_id.stdout == by_code.stdout == pending_json.stdout,
+        )
         total += 1; passed += test(
             "human card output prefixes the id with its stable voyage code",
             len(voyage_code) == 7 and voyage_code.isalnum()
