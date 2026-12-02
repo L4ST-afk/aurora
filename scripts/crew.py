@@ -69,7 +69,7 @@ def default_captain() -> dict:
     host_seat 不替人判：没有 host-verdict.json 签字就投 abstain。
     """
     return {
-        "command": "python3 " + str(Path(__file__).resolve().with_name("host_seat.py"))
+        "command": "python3 " + shlex.quote(str(Path(__file__).resolve().with_name("host_seat.py")))
                    + " --role captain --reviewer-id captain-host",
         "model": {"provider": "host", "model": "宿主"},
         "scope": "默认评审席（唯一通过权）＝当前执行宿主；未签字则 abstain",

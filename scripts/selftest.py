@@ -2678,6 +2678,10 @@ def main():
 
         host_seat = str(Path(__file__).resolve().parent / "host_seat.py")
 
+        def host_review_command(cid, reviewer):
+            vote_file = repo / ".aurora" / "tasks" / cid / "evidence" / f"host-{reviewer}.json"
+            return shlex.join(["python3", host_seat, "--reviewer-id", reviewer, "--file", str(vote_file)])
+
         def host_review_card(cid, mutate=False):
             impl = ("python3 -c \"import os,json;from pathlib import Path;"
                      "d=Path(os.environ['AURORA_REPO'])/'.aurora'/'tasks'/os.environ['AURORA_TASK_ID']/'evidence';"
@@ -2689,8 +2693,7 @@ def main():
                      "for r in ('reviewer-a','reviewer-b')]\"")
             commands = []
             for reviewer in ("reviewer-a", "reviewer-b"):
-                command = (f"python3 {host_seat} --reviewer-id {reviewer} "
-                           f"--file {repo}/.aurora/tasks/{cid}/evidence/host-{reviewer}.json")
+                command = host_review_command(cid, reviewer)
                 if mutate and reviewer == "reviewer-a":
                     command += " && python3 -c \"from pathlib import Path;Path('src/review-mutated.txt').write_text('x')\""
                 commands.append(command)
@@ -2727,8 +2730,7 @@ def main():
         )
 
         resume_commands = [
-            f"python3 {host_seat} --reviewer-id {reviewer} "
-            f"--file {repo}/.aurora/tasks/host-resume/evidence/host-{reviewer}.json"
+            host_review_command("host-resume", reviewer)
             for reviewer in ("reviewer-a", "reviewer-b")
         ]
         resume_card = review_stage_card("host-resume", resume_commands, max_attempts=1)
@@ -2775,8 +2777,7 @@ def main():
             "host signature survives waiting-to-resume without changing run identity", _host_resume_ok)
 
         budget_commands = [
-            f"python3 {host_seat} --reviewer-id {reviewer} "
-            f"--file {repo}/.aurora/tasks/host-resume-budget/evidence/host-{reviewer}.json"
+            host_review_command("host-resume-budget", reviewer)
             for reviewer in ("reviewer-a", "reviewer-b")
         ]
         budget_card = review_stage_card("host-resume-budget", budget_commands, max_attempts=1)
@@ -7851,6 +7852,31 @@ def main():
     except Exception as exc:  # noqa: BLE001
         total += 2; FAILED_NAMES.append("默认船长宿主不可用：%s" % exc)
 
+    with tempfile.TemporaryDirectory(prefix="aurora host seat ") as install:
+        seat = Path(install).resolve() / "host_seat.py"
+        shutil.copyfile(SKILL_ROOT / "scripts" / seat.name, seat)
+        with unittest.mock.patch.object(_crew_default, "__file__", str(seat.with_name("crew.py"))):
+            probe_cmd = _crew_default.default_captain()["command"] + " --probe"
+        host_probe = subprocess.run(probe_cmd, shell=True, capture_output=True, text=True)
+        total += 1; passed += test(
+            "default captain reaches the host seat when the installation path contains spaces",
+            host_probe.returncode == 0 and "__AUR_LANDING__" in host_probe.stdout,
+        )
+        script = seat.with_name("aurora.py")
+        project = seat.parent / "work project"
+        task_dir = project / ".aurora" / "tasks" / "report"
+        with unittest.mock.patch.object(aurora, "__file__", str(script)), unittest.mock.patch("sys.stderr", io.StringIO()):
+            report = aurora.waiting_host_summary(task_dir, {"id": "report"}, {})
+        commands = [shlex.split(line.split("  ", 1)[1], comments=True) for line in report.splitlines()
+                    if line.startswith(("签字  ", "续跑  ", "提交  "))]
+        cli = ["python3", str(script), "--repo", str(project)]
+        total += 1; passed += test(
+            "host handoff commands preserve the installation and project path arguments",
+            len(commands) == 3 and commands[0][:4] == [f"AURORA_REPO={project}", "AURORA_TASK_ID=report",
+                                                       "python3", str(seat)]
+            and commands[1][:4] == cli and commands[2][1:5] == cli,
+        )
+
     # (h27c) 卡内旧实现器失败后由当前水手接管（61127LA）。
     #       只编译/检查主循环接线，不跑真模型；完整行为由后续真航次回执核验。
     try:
@@ -8904,7 +8930,8 @@ def main():
             _rb2.run = _orig_rb_run
 
         _known = {"reviewer_ids": ["a", "b"], "independence_policy": "cross_vendor",
-                  "review_commands": [f"python3 {SKILL_ROOT / 'scripts' / 'host_seat.py'} --reviewer-id a"]}
+                  "review_commands": [shlex.join(["python3", str(SKILL_ROOT / "scripts" / "host_seat.py"),
+                                                  "--reviewer-id", "a"])]}
         _custom = dict(_known, review_commands=["python3 judge.py --stage-aware"])
         _fake = dict(_known, review_commands=["python3 /tmp/host_seat.py --reviewer-id a"])
         _known_contract = aurora.review_contract_hash(_known, "acceptance_review")

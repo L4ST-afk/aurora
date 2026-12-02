@@ -5803,16 +5803,16 @@ def waiting_host_summary(directory, task, vote_set, cwd=None):
     if gaps:
         lines.append("缺口  %d 条：%s" % (len(gaps), "；".join(str(x)[:100] for x in gaps[:3])))
     lines.append("证据  evidence/result.draft.md · evidence/ledger.jsonl · evidence/waiting.md")
-    host_seat = Path(__file__).resolve().with_name("host_seat.py")
     script = Path(__file__).resolve()
-    lines.append("签字  AURORA_REPO=%s AURORA_TASK_ID=%s python3 %s --role captain "
-                 "--reviewer-id captain-host --sign pass --reason \"逐条核过验收与证据\""
-                 % (Path(directory).parents[2], task["id"], host_seat))
-    lines.append("续跑  python3 %s --repo %s run --task %s --resume"
-                 % (script, Path(directory).parents[2], task["id"]))
-    lines.append("提交  AURORA_MANUAL_COMMIT=1 python3 %s --repo %s commit --task %s --yes"
-                 "  # 默认接入正本；--no-land 可只留分支"
-                 % (script, Path(directory).parents[2], task["id"]))
+    repo_arg = shlex.quote(str(Path(directory).parents[2]))
+    task_arg = shlex.quote(task["id"])
+    host_seat = shlex.quote(str(script.with_name("host_seat.py")))
+    cli = f"python3 {shlex.quote(str(script))} --repo {repo_arg}"
+    lines.append(f"签字  AURORA_REPO={repo_arg} AURORA_TASK_ID={task_arg} python3 {host_seat} --role captain "
+                 "--reviewer-id captain-host --sign pass --reason \"逐条核过验收与证据\"")
+    lines.append(f"续跑  {cli} run --task {task_arg} --resume")
+    lines.append(f"提交  AURORA_MANUAL_COMMIT=1 {cli} commit --task {task_arg} --yes"
+                 "  # 默认接入正本；--no-land 可只留分支")
     report = "\n".join(lines)
     try:
         (Path(directory) / "evidence" / "waiting.md").write_text(report + "\n", encoding="utf-8")
