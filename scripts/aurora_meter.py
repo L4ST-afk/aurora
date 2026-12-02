@@ -110,10 +110,11 @@ def main():
         matched.append({"stage": dig(row, args.stage_key), "cost": cost})
 
     total = round(sum(item["cost"] for item in matched), 6)
-    by_stage = {}
+    costs_by_stage = {}
     for item in matched:
         key = item["stage"] or "unknown"
-        by_stage[key] = round(by_stage.get(key, 0.0) + item["cost"], 6)
+        costs_by_stage.setdefault(key, []).append(item["cost"])
+    by_stage = {stage: round(sum(costs), 6) for stage, costs in costs_by_stage.items()}
 
     ceiling = task.get("cost_ceiling")
     over = isinstance(ceiling, (int, float)) and total > ceiling
