@@ -474,6 +474,13 @@ def card_from_disk(repo, task_id):
     return record if isinstance(record, dict) and record.get("id") == task_id else None
 
 
+def indexed_cards(path):
+    if not path.exists():
+        return {}
+    return {str(item["id"]): item for item in read_json(path).get("tasks") or []
+            if isinstance(item, dict) and item.get("id")}
+
+
 def load_all_cards(repo, source=None):
     """索引 ∪ 盘上，按 id 去重（索引优先，盘上补缺）。
 
@@ -482,15 +489,10 @@ def load_all_cards(repo, source=None):
     两边并起来，⛔ 不会因为索引陈旧就静默漏卡，也⛔ 不会因为盘上多一个坏目录就多出一张卡。
     """
     index_path = Path(repo) / DEFAULT_STORE / ("tasks.json" if not source else source)
-    by_id = {}
-    if index_path.exists():
-        try:
-            body = read_json(index_path)
-            for item in body.get("tasks") or []:
-                if isinstance(item, dict) and item.get("id"):
-                    by_id[str(item["id"])] = item
-        except (OSError, ValueError):
-            pass
+    try:
+        by_id = indexed_cards(index_path)
+    except (OSError, ValueError):
+        by_id = {}
     for record in cards_on_disk(repo):
         by_id.setdefault(str(record["id"]), record)
     return [by_id[key] for key in sorted(by_id)]
@@ -1165,7 +1167,25 @@ def watch_task(repo, task_id, pid=None, follow=False, interval=5.0):
         time.sleep(interval)
 
 
-def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clear_worktree=False):
+def preserve_execution_overrides(record, task, prior, previous_declaration):
+    """声明可以更新；盘上单独改过的命令和模型由该卡保留。"""
+    declared = previous_declaration or {}
+    # 索引缺卡时会从叶卡补回整条运行记录。这种副本无法证明字段来自原声明。
+    if "state" in declared and "updated_at" in declared:
+        declared = {}
+    for field in ("implement_command", "fix_command", "sailor_model"):
+        if field not in prior:
+            continue
+        # 更新声明时只替换仍与旧索引声明一致的值；省略即恢复船员默认。
+        if field in declared and prior[field] == declared[field]:
+            if task.get(field) is None:
+                record.pop(field, None)
+        else:
+            record[field] = prior[field]
+
+
+def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clear_worktree=False,
+              *, previous_declaration=None):
     directory = task_dir(repo, task["id"])
     directory.mkdir(parents=True, exist_ok=True)
     # ⛔ **盘上 per-task 是真源，索引只补缺**（2026-11-28 实测）：
@@ -1184,12 +1204,9 @@ def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clea
             prior = {}
     record = dict(prior)
     record.update({k: v for k, v in task.items() if v is not None})
-    # 换席／修命令是盘上卡的人工推进，不是索引声明的覆盖目标。
-    # run_task 已把这三项从盘上并入 task；save_task 再把索引旧值盖回来，
-    # 就会出现「本轮读了新卡，planning 一保存又回旧命令」的自覆盖。
-    for _field in ("implement_command", "fix_command", "sailor_model", "voyage_code"):
-        if _field in prior:
-            record[_field] = prior[_field]
+    preserve_execution_overrides(record, task, prior, previous_declaration)
+    if "voyage_code" in prior:
+        record["voyage_code"] = prior["voyage_code"]
     record["id"] = task["id"]
     record["state"] = state
     record["updated_at"] = utc_now()
@@ -1287,10 +1304,11 @@ def init(repo, source, force=False):
     # 已在库的卡：以**盘上** `tasks/<id>/task.json` 为准（state／evidence 的真源就在那里），
     # 索引只用来补「盘上没但索引里有」的条目。⛔ 反过来用索引当 prior，会把 state／evidence
     # 当成「本来就没有」而静默抹掉——那正是 D1 要防的病，只是换了个入口。
-    existing = {}
-    for record in load_all_cards(repo):
-        if isinstance(record, dict) and record.get("id"):
-            existing[str(record["id"])] = record
+    try:
+        declarations = indexed_cards(store / "tasks.json")
+    except (OSError, ValueError):
+        declarations = {}
+    existing = dict(declarations)
     for record in cards_on_disk(repo):
         if isinstance(record, dict) and record.get("id"):
             existing[str(record["id"])] = record
@@ -1311,7 +1329,7 @@ def init(repo, source, force=False):
                 warned_new.append((task_id, "；".join(
                     "{}：{}".format(item["code"], item["detail"]) for item in blocking)))
             fresh.append(task_id)
-            merged.append(task)
+            merged.append(dict(task))
             continue
         # 已在库：先看它现在到底跑到哪了（以 per-task task.json 为准）。
         try:
@@ -1320,7 +1338,7 @@ def init(repo, source, force=False):
             prior_state = "unknown"
         if force and prior_state == "pending":
             retaken.append(task_id)
-            merged.append(task)
+            merged.append(dict(task))
             continue
         # 保留航行史，只把卡定义更新过去；⛔ 不碰 state／evidence／origin／worktree／branch。
         record = dict(task)
@@ -1328,29 +1346,22 @@ def init(repo, source, force=False):
                       "updated_at", "vessel", "voyage_code", "current_run"):
             if field in prior:
                 record[field] = prior[field]
+        preserve_execution_overrides(record, task, prior, declarations.get(task_id))
+        if "origin" in prior:
+            task["origin"] = prior["origin"]
         kept.append((task_id, prior_state))
         merged.append(record)
 
-    # 单卡更新保留未参与卡；多卡卡集仍按「这份卡集就是索引」替换。
-    # 两条语义分开：修一张卡不该删其它卡，整批铺卡也不该把旧卡偷偷带回来。
-    if len(tasks) == 1:
-        by_id = {}
-        for prior in existing.values():
-            if isinstance(prior, dict) and prior.get("id"):
-                by_id[str(prior["id"])] = prior
-        for task in merged:
-            by_id[str(task["id"])] = task
-        merged = [by_id[key] for key in sorted(by_id)]
-    write_json(store / "tasks.json", {"tasks": merged})
+    # 先更新参与卡的叶记录，最后发布声明。中途重试仍能读到原声明。
     for task in merged:
-        task_id = str(task.get("id"))
-        if task_id in fresh:
+        task_id = str(task["id"])
+        if task_id in retaken:
+            save_task(repo, task, "pending", previous_declaration=declarations.get(task_id))
+            declarations[task_id] = task
+        elif task_id in fresh:
             task["vessel"] = allocate_vessel(repo, task)
             save_task(repo, task, "pending")
-        elif task_id in retaken:
-            save_task(repo, task, "pending")
         else:
-            # 已航卡：原样写回（state 从 task.json 读回，evidence 等字段已在 record 里）。
             directory = task_dir(repo, task_id)
             if (directory / "task.json").exists():
                 if not task.get("voyage_code"):
@@ -1358,6 +1369,19 @@ def init(repo, source, force=False):
                 write_json(directory / "task.json", task)
             else:
                 save_task(repo, task, task.get("state") or "pending")
+
+    # 单卡保留其它声明，缺项才从叶卡补回；整批铺卡的索引仍按原文件替换。
+    index_tasks = tasks
+    if len(tasks) == 1:
+        by_id = dict(existing)
+        by_id.update(declarations)
+        by_id[str(tasks[0]["id"])] = tasks[0]
+        index_tasks = [by_id[key] for key in sorted(by_id)]
+        if not retaken:
+            for card in index_tasks:
+                if not (task_dir(repo, card["id"]) / "task.json").exists():
+                    save_task(repo, dict(card), card.get("state") or "pending")
+    write_json(store / "tasks.json", {"tasks": index_tasks})
 
     if kept:
         detail = "、".join("{}（{}）".format(tid, st) for tid, st in kept)
@@ -1464,16 +1488,12 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
       3. id 撞了不覆盖：已存在的卡只有在 pending 且给了 --force 时才替。
     """
     store_file = repo / DEFAULT_STORE / "tasks.json"
-    existing = {}
-    if store_file.exists():
-        try:
-            data = json.loads(store_file.read_text(encoding="utf-8"))
-            for item in data.get("tasks") or []:
-                if isinstance(item, dict) and item.get("id"):
-                    existing[str(item["id"])] = item
-        except (OSError, json.JSONDecodeError) as exc:
-            raise AuroraError("{} 读不出来：{}".format(store_file, exc),
-                              fix="先修好 .aurora/tasks.json（或从备份恢复），⛔ 不要在半坏的索引上收卡")
+    try:
+        declarations = indexed_cards(store_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AuroraError("{} 读不出来：{}".format(store_file, exc),
+                          fix="先修好 .aurora/tasks.json（或从备份恢复），⛔ 不要在半坏的索引上收卡")
+    existing = dict(declarations)
     # 索引 ∪ 盘上（2026-11-27）：收卡时写回的是 `existing`，如果只从索引起手，
     # 索引里已经掉了的卡会被这次重写**再丢一次**（病灶见 `cards_on_disk` 记的那三张）。
     orphaned = 0
@@ -1549,7 +1569,8 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
         return 0 if not refused else 1
 
     for task_id, card, warned in accepted:
-        save_task(repo, card, "pending")
+        save_task(repo, card, "pending", previous_declaration=declarations.get(task_id) if force else None)
+        declarations[task_id] = card
         print("收 {}  ← {}{}".format(task_id, card["origin"]["note"] or card["origin"]["file"],
                                      "" if not warned else "（{} 条预检警告）".format(warned)))
         for item in card.get("skills") or []:
