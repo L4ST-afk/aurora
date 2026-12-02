@@ -1788,20 +1788,24 @@ def dry_run(repo):
 ACTIVE_STATES = {"planning", "implementing", "testing", "fixing", "reviewing"}
 # 可移植性审计时豁免的键：这些字段是**机器本地状态**，天生是绝对路径（worktree 就在本机盘上）。
 PORTABLE_EXEMPT_KEYS = {"worktree", "worktree_path", "repo"}
-ABS_PATH_RE = re.compile(r"(^|[\s\"'=:(])/(?:[A-Za-z0-9._~-]+|[^\s\"']+)/")
-WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+# Markdown 的右括号可以结束链接，网址本身也可能带一对括号。
+WEB_URL_RE = re.compile(r"""https?://(?:[^\s<>"'`()]+|\([^\s<>"'`()]*\))+""", re.IGNORECASE)
+ABS_PATH_RE = re.compile(r"""(?:^|[\s"'`=:(])(?:~/|[A-Za-z]:[\\/]|/[^\s"']+/)""")
 
 
-def _walk_strings(obj, key=None):
-    """遍历 JSON 里的字符串，带上一层键名（审计要知道是哪个字段写的绝对路径）。"""
+def _walk_strings(obj, key=None, task_id=None, *, index=False):
+    """遍历审计字段，索引顶层的 tasks 列表按卡标记来源。"""
     if isinstance(obj, dict):
         for k, v in obj.items():
-            yield from _walk_strings(v, k)
+            yield from _walk_strings(v, k, task_id, index=index and k == "tasks" and isinstance(v, list))
     elif isinstance(obj, list):
         for item in obj:
-            yield from _walk_strings(item, key)
+            owner = task_id
+            if index and isinstance(item, dict) and isinstance(item.get("id"), str):
+                owner = item["id"] or None
+            yield from _walk_strings(item, key, owner)
     elif isinstance(obj, str):
-        yield key, obj
+        yield task_id, key, obj
 
 
 def portability_audit(repo, tasks=None):
@@ -1813,6 +1817,7 @@ def portability_audit(repo, tasks=None):
     ⚠️ 这是审计，不是门禁：`run` 不会因为它拒跑（老仓库里带绝对路径的旧卡照常能用）。
     """
     findings = []
+    seen = set()
     store = repo / DEFAULT_STORE
     card_files = []
     if (store / "tasks.json").exists():
@@ -1821,21 +1826,25 @@ def portability_audit(repo, tasks=None):
     if tasks_root.exists():
         card_files.extend(sorted(p for p in tasks_root.glob("*/task.json")))
     for path in card_files:
+        is_index = path == store / "tasks.json"
+        leaf_id = None if is_index else path.parent.name
         try:
             data = read_json(path)
         except (json.JSONDecodeError, OSError):
-            findings.append({"file": str(path.relative_to(repo)), "field": None,
+            findings.append({"file": str(path.relative_to(repo)), "field": None, "task_id": leaf_id,
                              "value": "<无法解析>", "why": "文件读不出来，搬走也带不动"})
             continue
-        for key, value in _walk_strings(data):
+        for task_id, key, value in _walk_strings(data, task_id=leaf_id, index=is_index):
             if key in PORTABLE_EXEMPT_KEYS:
                 continue
-            if value.startswith("~/") or ABS_PATH_RE.search(value) or WIN_ABS_RE.match(value):
-                # 同一条禁忌路径会同时出现在卡集与每张卡的副本里——报一次就够，
-                # ⛔ 别让「2 处」这种重复计数把真问题淹掉（改一条卡集是唯一修法）。
-                if any(item["field"] == key and item["value"] == value for item in findings):
+            # 相邻 Markdown 链接的 ]( 也会引入一个独立目标，即使它前面没有空格。
+            if any(ABS_PATH_RE.search(WEB_URL_RE.sub(" ", part)) for part in value.split("](")):
+                # 卡集与叶卡是同一卡的两份记录，不同卡要各自指出。
+                location = (task_id, key, value)
+                if location in seen:
                     continue
-                findings.append({"file": str(path.relative_to(repo)), "field": key,
+                seen.add(location)
+                findings.append({"file": str(path.relative_to(repo)), "field": key, "task_id": task_id,
                                  "value": value, "why": "绝对路径：换目录／换机器后失效"})
     return findings
 
@@ -3773,7 +3782,8 @@ def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None, qu
         else:
             print(f"可移植性  {len(findings)} 处绝对路径（搬走前先改相对路径）")
             for item in findings:
-                print(f"  {item['file']} · {item['field']}：{item['value'][:60]}")
+                owner = f"卡 {item['task_id']} · " if item["task_id"] else ""
+                print(f"  {owner}{item['file']} · {item['field']}：{item['value'][:60]}")
         if not records:
             return 0
         print()

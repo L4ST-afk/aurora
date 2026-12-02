@@ -3999,7 +3999,8 @@ def main():
         git(hand_repo, "add", "-A")
         git(hand_repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "seed")
         hand_card = {
-            "id": "hand", "description": "交接自检", "acceptance": ["跑通"],
+            "id": "hand", "description": "核对[周报](https://example.org/reports/weekly.csv) 和 reports/weekly.csv",
+            "acceptance": ["跑通"],
             "allowed_paths": ["src/"], "protected_paths": [".env"],
             "implement_command": "python3 -c \"from pathlib import Path; Path('src/seed.txt').write_text('h')\"",
             "build_command": "python3 -m compileall -q src",
@@ -4020,13 +4021,23 @@ def main():
             portable.returncode == 0 and "0 处绝对路径" in portable.stdout
         )
         # 反例：塞一条绝对路径进去并 init 进卡集，审计必须点名（⛔ 不是永远绿的摆设）
-        abs_card = dict(hand_card, id="hand-abs", protected_paths=["/Users/someone/secrets/"])
-        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card]}))
+        mixed = "核对 https://example.org/reports/weekly.csv，另存[本机副本](~/reports/weekly.csv)"
+        abs_card = dict(hand_card, id="hand-abs", description=mixed, protected_paths=["/Users/someone/secrets/"])
+        copy_card = dict(hand_card, id="hand-copy", description=mixed)
+        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card, copy_card]}))
         run(hand_repo, "init", "--file", "tasks.json")
         portable_bad = run(hand_repo, "status", "--portable")
         total += 1; passed += test(
             "status --portable names the absolute path it found",
-            "1 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
+            "3 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
+            and all(f"卡 {t['id']} · .aurora/tasks.json · description" in portable_bad.stdout
+                    for t in (abs_card, copy_card))
+        )
+        findings = json.loads(run(hand_repo, "--json", "status", "--portable").stdout)["portability"]
+        total += 1; passed += test(
+            "status --portable names each card sharing a mixed field once across index and leaf copies",
+            [(f["task_id"], f["value"]) for f in findings if f["field"] == "description"]
+            == [("hand-abs", mixed), ("hand-copy", mixed)],
         )
         write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card]}))
 
