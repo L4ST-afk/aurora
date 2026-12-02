@@ -1167,13 +1167,13 @@ def watch_task(repo, task_id, pid=None, follow=False, interval=5.0):
         time.sleep(interval)
 
 
-def preserve_execution_overrides(record, task, prior, previous_declaration):
-    """声明可以更新；盘上单独改过的命令和模型由该卡保留。"""
+def preserve_execution_overrides(record, task, prior, previous_declaration, *, extra_fields=()):
+    """声明可更新，叶卡上单独调整过的执行配置继续使用。"""
     declared = previous_declaration or {}
     # 索引缺卡时会从叶卡补回整条运行记录。这种副本无法证明字段来自原声明。
     if "state" in declared and "updated_at" in declared:
         declared = {}
-    for field in ("implement_command", "fix_command", "sailor_model"):
+    for field in ("implement_command", "fix_command", "sailor_model") + extra_fields:
         if field not in prior:
             continue
         # 更新声明时只替换仍与旧索引声明一致的值；省略即恢复船员默认。
@@ -1346,7 +1346,18 @@ def init(repo, source, force=False):
                       "updated_at", "vessel", "voyage_code", "current_run"):
             if field in prior:
                 record[field] = prior[field]
-        preserve_execution_overrides(record, task, prior, declarations.get(task_id))
+        # 已开航的工作树由 Git 实际创建，刷新声明不能改写它的模式和范围。
+        extra_overrides = ()
+        if prior_state != "pending":
+            for field in ("worktree_mode", "worktree_sparse_scope"):
+                task.pop(field, None)  # 索引只记声明，续跑从叶卡读取实际选择。
+                if field in prior:
+                    record[field] = prior[field]
+                else:
+                    record.pop(field, None)
+            extra_overrides = ("max_attempts",)
+        preserve_execution_overrides(record, task, prior, declarations.get(task_id),
+                                     extra_fields=extra_overrides)
         if "origin" in prior:
             task["origin"] = prior["origin"]
         kept.append((task_id, prior_state))

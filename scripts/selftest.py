@@ -6929,6 +6929,33 @@ def main():
         after_force.get("state") == "ready_to_commit" and "保留" in forced_init.stdout,
     )
 
+    total += 1; passed += test(
+        "D1 已航卡两次刷新后仍报告原工作树模式与稀疏范围",
+        rerun_init.returncode == 0 and forced_init.returncode == 0
+        and before.get("worktree_mode") in ("full", "sparse")
+        and all(record.get("worktree_mode") == before["worktree_mode"]
+                and record.get("worktree_sparse_scope") == before.get("worktree_sparse_scope")
+                for record in (after, after_force)),
+    )
+
+    task_path = d_repo / ".aurora" / "tasks" / "dguard" / "task.json"
+    spec_path = d_repo / "tasks.json"
+    raised = dict(d_card, max_attempts=d_card["max_attempts"] + 1)
+    write(spec_path, json.dumps({"tasks": [raised]}))
+    declared_init = run(d_repo, "init", "--file", "tasks.json")
+    refreshed = json.loads(task_path.read_text())
+    total += 1; passed += test(
+        "D1 未单独调整尝试上限时，已航卡接收新声明",
+        declared_init.returncode == 0 and refreshed["max_attempts"] == raised["max_attempts"],
+    )
+    manual_limit = raised["max_attempts"] + 1
+    write(task_path, json.dumps(dict(refreshed, max_attempts=manual_limit)))
+    edited_init = run(d_repo, "init", "--file", "tasks.json", "--force")
+    total += 1; passed += test(
+        "D1 已航卡上单独调高的尝试上限在强制刷新后保留",
+        edited_init.returncode == 0 and json.loads(task_path.read_text())["max_attempts"] == manual_limit,
+    )
+
     d2_repo = repo / "d2marks"
     d2_repo.mkdir(parents=True, exist_ok=True)
     _git_init(d2_repo)
