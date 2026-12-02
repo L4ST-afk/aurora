@@ -144,6 +144,10 @@ def test(name, condition):
 def skip_test(name, reason):
     TEST_VARIANTS[name] = CURRENT_VARIANT
     SKIPPED_NAMES.append(name)
+    # 变体归属另记一条不可覆盖的记录：同名用例若在 full／sparse 两段都出现，
+    # TEST_VARIANTS 只留最后一次，归集时会把 skip 记到错的变体去（2026-12-02 实况：
+    # 引擎在 worktree 内跑出 full=705/704 → skipped 超过未通过数 → 判 INCONCLUSIVE）。
+    SKIPPED_RECORDS.append((name, CURRENT_VARIANT))
     print("SKIPPED {} :: {}".format(name, reason))
     return False
 
@@ -151,6 +155,7 @@ def skip_test(name, reason):
 def inconclusive_test(name, reason):
     TEST_VARIANTS[name] = CURRENT_VARIANT
     INCONCLUSIVE_NAMES.append(name)
+    INCONCLUSIVE_RECORDS.append((name, CURRENT_VARIANT))
     print("INCONCLUSIVE {} :: {}".format(name, reason))
     return False
 
@@ -165,6 +170,9 @@ BASELINE = SKILL_ROOT / "scripts" / "selftest-baseline.txt"
 FAILED_NAMES = []
 SKIPPED_NAMES = []
 INCONCLUSIVE_NAMES = []
+# (用例名, 变体) 的不可覆盖记录，供按变体归集时使用；⛔ 不要拿 TEST_VARIANTS 归集 skip
+SKIPPED_RECORDS = []
+INCONCLUSIVE_RECORDS = []
 TEST_VARIANTS = {}
 CURRENT_VARIANT = "full"
 
@@ -191,6 +199,38 @@ def apply_baseline(failed, baseline):
     known = [(name, baseline[name]) for name in failed if name in baseline]
     unknown = [name for name in failed if name not in baseline]
     return known, unknown
+
+
+def variant_ledgers(total, passed, sparse_total, sparse_passed,
+                    known_full, known_sparse, skipped_records, inconclusive_records,
+                    source_hash=None):
+    """归集 full／sparse 两段账本（2026-12-02 合并外部 PR#18 口径后抽出，供机判）。
+
+    两条口径，各钉一类真实事故：
+    ① ``total``/``passed`` 是 **full 段**计数器——sparse 循环只加 ``sparse_*``，从不进
+       这两个数。⛔ 归集时再减一次 sparse 就把 sparse 段整段少计（实况：SUMMARY 725/725，
+       真值 736/736，差的 11 正是 sparse 段）。
+    ② skip／inconclusive 的变体归属按**不可覆盖的记录**走；⛔ 不拿 TEST_VARIANTS 字典
+       归集——同名用例只留最后一次写入，full 段的 skip 会被记到 sparse 去（实况：
+       full=705/704，跳过数 > 未通过数 ⇒ INCONCLUSIVE）。
+    known 的归属暂仍按字典（已知红极少同名跨段）；若将来出现，再给 failed 也加记录。
+    """
+    import runtime_policy
+    full = runtime_policy.normalize_selftest_counts(
+        total, passed,
+        known=known_full,
+        skipped=[name for name, variant in skipped_records if variant == "full"],
+        inconclusive=[name for name, variant in inconclusive_records if variant == "full"],
+        variant="full", source_hash=source_hash,
+    )
+    sparse = runtime_policy.normalize_selftest_counts(
+        sparse_total, sparse_passed,
+        known=known_sparse,
+        skipped=[name for name, variant in skipped_records if variant == "sparse"],
+        inconclusive=[name for name, variant in inconclusive_records if variant == "sparse"],
+        variant="sparse", source_hash=source_hash,
+    )
+    return full, sparse
 
 
 def _git_init(repo):
@@ -9559,6 +9599,76 @@ def main():
     finally:
         CURRENT_VARIANT = "full"
 
+    # ── 变体归集（2026-12-02 加）：skip 的变体归属必须按不可覆盖的记录走 ────────────
+    # 事故一：TEST_VARIANTS 只留同名用例最后一次写入的变体，于是 full 段的 skip 被记到 sparse，
+    # 引擎实测 full=705/704（跳过数 > 未通过数）⇒ normalize 判 INCONCLUSIVE ⇒ 卡记 tests_fail。
+    # 事故二（同日合并外部 PR#18 口径）：total/passed 本就不含 sparse 段（sparse 循环只加
+    # sparse_*），旧汇总再减一次 sparse ⇒ SUMMARY 整段少计 sparse（725/725，真值 736/736）。
+    _skip_full = [name for name, variant in SKIPPED_RECORDS if variant == "full"]
+    _skip_sparse = [name for name, variant in SKIPPED_RECORDS if variant == "sparse"]
+    _full_total_now = total
+    _full_passed_now = passed
+    total += 1; passed += test(
+        "变体归集 ① skip 记录不可覆盖：每条跳过都有归属且按记录归集不丢不重",
+        len(SKIPPED_RECORDS) == len(SKIPPED_NAMES)
+        and len(_skip_full) + len(_skip_sparse) == len(SKIPPED_NAMES)
+        and len(INCONCLUSIVE_RECORDS) == len(INCONCLUSIVE_NAMES),
+    )
+    total += 1; passed += test(
+        "变体归集 ② full 段跳过数不超过 full 段未通过数（否则判 INCONCLUSIVE 而非绿）",
+        len(_skip_full) <= (_full_total_now - _full_passed_now),
+    )
+    _va_full, _va_sparse = variant_ledgers(
+        728, 725, 11, 11, [], [],
+        [("s1", "full"), ("s2", "full"), ("s3", "full")], [])
+    total += 1; passed += test(
+        "变体归集 ③ 汇总不少计 sparse 段：两段 effective 之和 == 真值（736/736 而非 725/725）",
+        _va_full["effective_passed"] + _va_sparse["effective_passed"] == 736
+        and _va_full["effective_total"] + _va_sparse["effective_total"] == 736,
+    )
+    total += 1; passed += test(
+        "变体归集 ④ full 账本原始计数就是 full 段计数（⛔ 不再减 sparse）",
+        _va_full["core_total"] == 728 and _va_full["core_passed"] == 725
+        and _va_full["status"] == "PASS",
+    )
+    _va_dup_full, _va_dup_sparse = variant_ledgers(
+        10, 9, 2, 1, [], [], [("dup", "full"), ("dup", "sparse")], [])
+    total += 1; passed += test(
+        "变体归集 ⑤ 同名 skip 按记录各归各段：full／sparse 各扣 1，不互相串档",
+        _va_dup_full["skipped"] == 1 and _va_dup_sparse["skipped"] == 1
+        and _va_dup_full["status"] == "PASS" and _va_dup_sparse["status"] == "PASS",
+    )
+    # ⑥ 反向臂（2026-12-02 外部复审指出 ①⑤ 只数条数：记录张冠李戴也照样绿）——
+    #    真跳两次同名跨段，标签必须各记各的，⛔ 不许都挂到最后一次写入的变体上。
+    import contextlib as _ctx
+    import io as _io
+    _probe_name = "__variant_probe_dup__"
+    _snap_records, _snap_skips = len(SKIPPED_RECORDS), len(SKIPPED_NAMES)
+    _snap_inc, _snap_inc_names = len(INCONCLUSIVE_RECORDS), len(INCONCLUSIVE_NAMES)
+    _snap_variant = CURRENT_VARIANT
+    try:
+        with _ctx.redirect_stdout(_io.StringIO()):
+            CURRENT_VARIANT = "sparse"
+            skip_test(_probe_name, "probe")
+            inconclusive_test(_probe_name + "-inc", "probe")
+            CURRENT_VARIANT = "full"
+            skip_test(_probe_name, "probe")
+            inconclusive_test(_probe_name + "-inc", "probe")
+        _probe_labels = [v for n, v in SKIPPED_RECORDS if n == _probe_name]
+        _probe_inc_labels = [v for n, v in INCONCLUSIVE_RECORDS if n == _probe_name + "-inc"]
+    finally:
+        del SKIPPED_RECORDS[_snap_records:]
+        del SKIPPED_NAMES[_snap_skips:]
+        del INCONCLUSIVE_RECORDS[_snap_inc:]
+        del INCONCLUSIVE_NAMES[_snap_inc_names:]
+        TEST_VARIANTS.pop(_probe_name, None)
+        TEST_VARIANTS.pop(_probe_name + "-inc", None)
+        CURRENT_VARIANT = _snap_variant
+    total += 1; passed += test(
+        "变体归集 ⑥ 同名跨段跳过的变体标签各记各的（标签写错即红，⛔ 只数条数）",
+        _probe_labels == ["sparse", "full"] and _probe_inc_labels == ["sparse", "full"],
+    )
+
     known, unknown = [], []
     if "--no-baseline" not in sys.argv:
         try:
@@ -9586,19 +9696,14 @@ def main():
         return 3
     import runtime_policy
     known_names = [name for name, _meta in known]
-    full_ledger = runtime_policy.normalize_selftest_counts(
-        total, passed,
-        known=[name for name in known_names if TEST_VARIANTS.get(name, "full") == "full"],
-        skipped=[name for name in SKIPPED_NAMES if TEST_VARIANTS.get(name, "full") == "full"],
-        inconclusive=[name for name in INCONCLUSIVE_NAMES if TEST_VARIANTS.get(name, "full") == "full"],
-        variant="full", source_hash=started_fingerprint,
-    )
-    sparse_ledger = runtime_policy.normalize_selftest_counts(
-        sparse_total, sparse_passed,
-        known=[name for name in known_names if TEST_VARIANTS.get(name) == "sparse"],
-        skipped=[name for name in SKIPPED_NAMES if TEST_VARIANTS.get(name) == "sparse"],
-        inconclusive=[name for name in INCONCLUSIVE_NAMES if TEST_VARIANTS.get(name) == "sparse"],
-        variant="sparse", source_hash=started_fingerprint,
+    # full 段计数器本就不含 sparse（见 variant_ledgers 口径①）；⛔ 不再减 sparse。
+    full_ledger, sparse_ledger = variant_ledgers(
+        total, passed, sparse_total, sparse_passed,
+        known_full=[name for name in known_names if TEST_VARIANTS.get(name, "full") == "full"],
+        known_sparse=[name for name in known_names if TEST_VARIANTS.get(name) == "sparse"],
+        skipped_records=SKIPPED_RECORDS,
+        inconclusive_records=INCONCLUSIVE_RECORDS,
+        source_hash=started_fingerprint,
     )
     effective = full_ledger["effective_passed"] + sparse_ledger["effective_passed"]
     effective_total = full_ledger["effective_total"] + sparse_ledger["effective_total"]

@@ -1,5 +1,20 @@
 # 变更记录
 
+## 未发版（2026-12-02）· 自检汇总口径合并：归因按记录、计数不再二次扣减
+
+> 同日两条外部修复（#18）与上游的记录制归因各修了一半，这一版把两半合成一套口径。
+> 独立复审（外部模型只读评审）指出 ①② 只数条数、标签写错也会绿，补了 ⑥ 反向臂。
+
+- **`scripts/selftest.py`**：
+  - `SKIPPED_RECORDS`／`INCONCLUSIVE_RECORDS` 记 `(用例名, 变体)`，不可覆盖；skip／inconclusive
+    归集不再读 `TEST_VARIANTS` 字典——同名用例只留最后一次写入，full 段的 skip 会被记到 sparse
+    （实况：full=705/704，跳过数 > 未通过数 ⇒ 判 INCONCLUSIVE）。
+  - 抽出 `variant_ledgers()`：`total`／`passed` 是 full 段计数器，sparse 循环只加 `sparse_*`，
+    **⛔ 归集时不再减一次 sparse**；旧写法把 sparse 段整段少计（SUMMARY 725/725，真值 736/736）。
+  - 补计 `capacity ps tolerates non-UTF-8 command lines`（原先只断言、不进 total／passed）。
+  - 自检新增变体归集 ①②③④⑤⑥：记录不丢不重、跳过数不超未通过数、两段之和等于真值、
+    full 原始计数不减 sparse、同名各归各段、真跳两次同名跨段时标签各记各的。
+
 ## 未发版（2026-12-02）· 命名细节下架
 
 - **`references/naming.md` 撤下**：外部读者不需要读音钉死、落选名与诚实缺口的全本；README 增一段「命名」简述（中文槽／拉丁槽／合写与机器名），`SKILL.md` 的指向改到该段。
