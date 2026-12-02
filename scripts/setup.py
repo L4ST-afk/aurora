@@ -12,6 +12,7 @@
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -159,6 +160,25 @@ def card_from_roles(allowed, protected, sailor, captain, sailor_fix=None, mate=N
     return card
 
 
+def script_command(script, *args):
+    return shlex.join([sys.executable, str(HERE / script), *map(str, args)])
+
+
+def first_run_commands(repo, cards):
+    cli = script_command("aurora.py", "--repo", repo)
+    commands = [("发车前先看", f"{cli} dry-run")]
+    if cards:
+        task_id = cards[0]["id"]
+        # 以连字符开头的 ID 要和 --task 连写，否则 argparse 会把它读成另一个选项。
+        option = "--task=" if task_id.startswith("-") else "--task "
+        task_arg = option + shlex.quote(task_id)
+        commands.extend([
+            ("运行任务卡", f"{cli} run {task_arg}"),
+            ("看状态真源", f"{cli} status {task_arg}"),
+        ])
+    return commands
+
+
 def first_run_doc(repo, cards, jobs):
     lines = [
         "# 天明渡 · 首次接入说明",
@@ -184,24 +204,22 @@ def first_run_doc(repo, cards, jobs):
         f"- {PERMISSION_BOUNDARY}",
         "- 请在你的宿主／agent 权限设置里自行选择；setup 不替你开启。若选择逐次批准，长航次要预留人在场处理批准提示的时间。",
         "",
-        "## 三条命令",
+        "## 接下来的命令",
         "",
         "```bash",
-        f"python3 scripts/aurora.py --repo {repo} dry-run",
-        f"python3 scripts/aurora.py --repo {repo} run --task {DEMO_ID}",
-        f"python3 scripts/aurora.py --repo {repo} status --task {DEMO_ID}",
+        *(command for _, command in first_run_commands(repo, cards)),
         "```",
         "",
         "多张互不干扰的卡可并行（只到 `ready_to_commit`，提交仍逐卡人工）：",
         "",
         "```bash",
-        f"python3 scripts/aurora_parallel.py --repo {repo} --jobs {jobs}",
+        script_command("aurora_parallel.py", "--repo", repo, "--jobs", jobs),
         "```",
         "",
         "## 装不进来看这三样",
         "",
-        "1. `python3 scripts/selftest.py` —— 离线自检（几十例），不联网、不改你的仓库。",
-        "2. `python3 scripts/aurora.py --repo <repo> dry-run` —— 只读，列出卡与状态。",
+        f"1. `{script_command('selftest.py')}` —— 离线自检（几十例），不联网、不改你的仓库。",
+        f"2. `{script_command('aurora.py', '--repo', repo, 'dry-run')}` —— 只读，列出卡与状态。",
         "3. `.aurora/tasks/<id>/loop.log` —— 每次执行一行，卡住时从这里看最后一句。",
         "",
         "⛔ 本向导不写凭据、不跑你的实现命令；`implement_command` 由你自己填。",
@@ -270,6 +288,7 @@ def main():
         assume_yes = True
 
     repo = Path(args.repo).resolve()
+    cli = script_command("aurora.py", "--repo", repo)
     print("\n天明渡 · 首次接入向导  （Aurora）")
     dim("本向导只做三件事：体检依赖、采集卡与路径、写配置并验证。")
     dim("⛔ 不收集凭据，不跑你的实现命令。")
@@ -314,7 +333,7 @@ def main():
         if _need:
             no(f"但船员没配好：{'；'.join(_why)}")
             dim("run 会被 preflight 拦下（crew_unassigned）。先选角：")
-            dim(f"  python3 scripts/aurora.py --repo {repo} crew assign")
+            dim(f"  {cli} crew assign")
         else:
             ok(f"船员就绪：{crewmod.describe(_crew)}")
         if not args.force:
@@ -373,7 +392,7 @@ def main():
                 ok(f"离线自检通过：{tail[-1]}")
             else:
                 warn("自检没过——多半是环境问题，先把 selftest 修好再上真卡")
-                dim("python3 scripts/selftest.py")
+                dim(script_command("selftest.py"))
 
     # ── 3.5 首航问话（可选）── 把角色翻成卡字段，产出草卡，⛔ 不直接塞进 tasks.json
     hdr("3.5 首次接入问答")
@@ -390,7 +409,7 @@ def main():
             # 用户既不知道缺哪项也不知道怎么补。现在直接说清，且不产半张卡。（1.8.1）
             no(f"非交互环境（--yes 或非 TTY）答不了必填题，缺：{', '.join(missing)}")
             dim("要生成草卡，用命名参数一次给全：")
-            dim(f"  python3 scripts/setup.py --repo {repo} --interview --sailor \"<实现命令>\" "
+            dim(f"  {script_command('setup.py', '--repo', repo)} --interview --sailor \"<实现命令>\" "
                 "--reviewer-a \"<评审 A>\" --reviewer-b \"<评审 B>\" [--reviewer-c ...] [--fix ...]")
             role_card = None
         else:
@@ -441,9 +460,9 @@ def main():
             no(f"还没选角：缺 {', '.join(miss)}")
             dim("这不是可选项——没有船长，卡永远到不了 ready，run 会被 preflight 拦下。")
             dim("选角（交互，只问两个必填）：")
-            dim(f"  python3 scripts/aurora.py --repo {repo} crew assign")
+            dim(f"  {cli} crew assign")
             dim("或一次给全（船长缺省＝当前宿主，可不传 --captain）：")
-            dim(f"  python3 scripts/aurora.py --repo {repo} crew assign "
+            dim(f"  {cli} crew assign "
                 "--sailor \"<实现命令>\"")
             dim("⛔ 别用 approval_policy=none 绕过——那等于没有评审，回执会记 review_waived。")
         else:
@@ -524,7 +543,7 @@ def main():
                 warn(f"这张草卡现在还缺 {len(gaps)} 格，直接 init 会被前置预检拒：")
                 for gap in gaps:
                     dim(f"  - {gap}")
-            print(f"     python3 scripts/aurora.py --repo {repo} init --file .aurora/first-sail.json")
+            print(f"     {cli} init --file .aurora/first-sail.json")
 
     if args.dry_run:
         dim(f"将写入 {target}：{len(old_cards)} → {len(final_cards)} 张卡")
@@ -554,16 +573,15 @@ def main():
     # ── 5/5 下一步 ───────────────────────────────────────────
     hdr("5/5 下一步")
     if final_cards:
-        print(f"  发车前先看    python3 scripts/aurora.py --repo {repo} dry-run")
-        print(f"  跑演示卡      python3 scripts/aurora.py --repo {repo} run --task {DEMO_ID}")
-        print(f"  看状态真源    python3 scripts/aurora.py --repo {repo} status --task {DEMO_ID}")
-        print(f"  多卡并行      python3 scripts/aurora_parallel.py --repo {repo} --jobs {args.jobs}")
+        for label, command in first_run_commands(repo, final_cards):
+            print(f"  {label}    {command}")
+        print(f"  多卡并行      {script_command('aurora_parallel.py', '--repo', repo, '--jobs', args.jobs)}")
         if role_card is not None:
             print(f"  首航草卡      .aurora/first-sail.json（改掉 TODO 后 init --file）")
     else:
         print("  已建目录与说明，没写卡；把自己写的 tasks.json 放进 .aurora/ 后跑 dry-run")
     print("\n  装不进来看这三样：")
-    print("    1) python3 scripts/selftest.py            离线自检（几十例）")
+    print(f"    1) {script_command('selftest.py')}            离线自检（几十例）")
     print("    2) .aurora/FIRST_RUN.md                   卡字段与命令清单")
     print("    3) .aurora/tasks/<id>/loop.log             卡住时看最后一行")
     print()

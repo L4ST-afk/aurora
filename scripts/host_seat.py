@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import time
+from itertools import islice
 from pathlib import Path
 
 VERDICT_NAME = "host-verdict.json"
@@ -42,7 +43,7 @@ def find_task_dir() -> Path | None:
     if repo:
         starts.append(Path(repo))
     for start in starts:
-        for base in [start, *start.parents[:6]]:
+        for base in [start, *islice(start.parents, 6)]:
             if task_id:
                 d = base / ".aurora" / "tasks" / task_id
                 if d.is_dir():

@@ -30,44 +30,58 @@ if [ "$1" = "--uninstall" ]; then
 fi
 
 mkdir -p "$BIN_DIR"
+BIN_DIR=$(CDPATH= cd -- "$BIN_DIR" && pwd)
 chmod +x "$SKILL_DIR/scripts/aurora"
 
 # 用符号链接而不是复制：这样改了 scripts/aurora.py 立刻生效，⛔ 不会出现两份不同步的副本。
 ln -sf "$SKILL_DIR/scripts/aurora" "$LINK"
 echo "已装：$LINK -> $SKILL_DIR/scripts/aurora"
 
-# 判「PATH 里有没有」要查**你的 shell 配置**，不能只查当前进程的 PATH。
-# 2026-11-24 修：之前只看 $PATH，而安装脚本常在不加载 .zshrc 的环境里跑（快照型执行器、CI、cron），
-# 于是明明配好了也报「不在 PATH 里」——把人吓得去改一份本来就对的配置。
-in_path_now=0
-case ":$PATH:" in
-    *":$BIN_DIR:"*) in_path_now=1 ;;
+# 生成双引号内可直接使用的目录；家目录下的提示保留 $HOME 写法。
+quote_path_entry() {
+    printf '%s' "$1" | sed 's/[$`"\\]/\\&/g'
+}
+absolute_entry=$(quote_path_entry "$BIN_DIR")
+config_entry=$absolute_entry
+case "$BIN_DIR" in
+    "$HOME"/*) config_entry="\$HOME/$(quote_path_entry "${BIN_DIR#"$HOME"/}")" ;;
 esac
 
-in_rc=0
+# 快照型执行器、CI 和 cron 可能不加载 shell 配置，因此也检查配置中已有的路径。
+# 只认字面 PATH 列表：整串双引号、逐项双引号或裸路径。其他写法留作未知。
+rc_path_entries() {
+    awk '/^[[:space:]]*export[[:space:]]+PATH=/ {
+        sub(/^[^=]*=/, "")
+        sub(/[[:space:]]+#.*/, "")
+        sub(/[[:space:]]+$/, "")
+        if (index($0, "$(") || index($0, "`")) next
+        quoted_list = /^"([^"\\]|\\.)*"$/
+        if (quoted_list) $0 = substr($0, 2, length($0) - 2)
+        n = split($0, entries, ":")
+        for (i = 1; i <= n; i++) {
+            entry = entries[i]
+            if (!quoted_list) {
+                if (entry ~ /^"([^"\\]|\\.)*"$/) entry = substr(entry, 2, length(entry) - 2)
+                else if (entry ~ /^[[:alnum:]_.\/~${}+-]*$/) sub(/^~\//, "$HOME/", entry)
+                else next
+            }
+            sub(/^\$\{HOME\}\//, "$HOME/", entry)
+            entries[i] = entry
+        }
+        for (i = 1; i <= n; i++) print entries[i]
+    }' "$1"
+}
 for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile"; do
-    [ -f "$rc" ] || continue
-    # 只认「把 $BIN_DIR 加进 PATH」的行，⛔ 不把别处提到同名的注释当成已配置
-    if grep -Eq "^[[:space:]]*export[[:space:]]+PATH=.*\\.local/bin" "$rc" 2>/dev/null; then
-        in_rc=1
-        echo "PATH 已配好（$rc 里已有 .local/bin）。新开终端直接敲： aurora --version"
-        break
+    [ -f "$rc" ] && [ -r "$rc" ] || continue
+    if rc_path_entries "$rc" | grep -Fxq -e "$absolute_entry" -e "$config_entry"; then
+        printf 'PATH 已配好（%s 里已列入 %s）。\n' "$rc" "$BIN_DIR"
+        exit 0
     fi
 done
 
-if [ "$in_rc" -eq 0 ]; then
-    if [ "$in_path_now" -eq 1 ]; then
-        echo "当前 PATH 里已有 $BIN_DIR，直接敲： aurora --version"
-        echo "（若新开终端找不到，再把这行加进 shell 配置）"
-    fi
-    echo ""
-    echo "还没把 $BIN_DIR 加进 shell 配置。挑一个加："
-    echo ""
-    echo "  # zsh（macOS 默认）"
-    echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
-    echo ""
-    echo "  # bash"
-    echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
-    echo ""
-    echo "加完敲： aurora --version"
-fi
+case ":$PATH:" in
+    *":$BIN_DIR:"*) printf '当前 PATH 里已有 %s，可直接运行 aurora --version。\n' "$BIN_DIR" ;;
+esac
+printf '若新终端找不到 aurora，可将下行加入 ~/.zshrc 或 ~/.bashrc；也可在当前终端直接运行：\n'
+printf '  export PATH="%s:$PATH"\n' "$config_entry"
+printf '然后运行 aurora --version。\n'

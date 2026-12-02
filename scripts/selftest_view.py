@@ -752,7 +752,7 @@ class ViewReaperTest(unittest.TestCase):
         """底图必须内化在技能里（1.30.13）：默认素材路径⛔ 指向云盘或家目录，且文件确实在仓内。"""
         floor = Path(aurora_view.DEFAULT_FLOOR)
         self.assertTrue(floor.is_file(), f"内置底图缺失：{floor}")
-        self.assertTrue(floor.resolve().is_relative_to(aurora_view.SKILL_ROOT.resolve()))
+        self.assertIn(aurora_view.SKILL_ROOT.resolve(), floor.resolve().parents)
         self.assertNotIn("CloudStorage", str(floor))
         self.assertGreater(floor.stat().st_size, 20_000)  # 太小说明存成了占位／缩略图
 

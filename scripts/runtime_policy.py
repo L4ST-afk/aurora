@@ -14,6 +14,7 @@ import sys
 import time
 import uuid
 from collections.abc import Mapping
+from typing import List
 
 
 POLICY_VERSION = "2026-11-30.1"
@@ -33,7 +34,7 @@ _ENGINE_ARTIFACTS = ENGINE_ARTIFACTS
 # Tool/runtime directories are matched against every path segment, so a tool dir
 # is recognized below skills/<name>/ too, not only at repo root.
 # 具体有哪些「工具自建目录」由本机配置给（`tool_dirs`），仓里不点具体产品名。
-def _configured_tool_dirs() -> list[str]:
+def _configured_tool_dirs() -> List[str]:
     """本机配置里的工具自建目录（`channels.tool_dirs()`）；读不到就当没有。"""
     try:
         import channels  # noqa: PLC0415  （同目录模块，按需导入以免循环）

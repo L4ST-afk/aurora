@@ -22,7 +22,7 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, replace
-from typing import Any, Mapping, Optional
+from typing import Any, List, Mapping, Optional, Tuple
 from urllib.error import HTTPError, URLError
 
 
@@ -458,7 +458,7 @@ def classify_channel_result(result: Any, **kwargs: Any) -> ChannelError:
 classify_result = classify_channel_result
 
 
-def _model_pair(value: Any) -> Optional[tuple[str, str]]:
+def _model_pair(value: Any) -> Optional[Tuple[str, str]]:
     if isinstance(value, Mapping):
         provider = str(value.get("provider") or "").strip()
         model = str(value.get("model") or "").strip()
@@ -471,14 +471,14 @@ def _model_pair(value: Any) -> Optional[tuple[str, str]]:
     return (provider, model) if provider and model else None
 
 
-def _vote_model_pair(vote: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+def _vote_model_pair(vote: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
     return _model_pair({
         "provider": vote.get("provider"),
         "model": vote.get("model"),
     })
 
 
-def _parse_output(output: Any, reviewer_id: Any, legacy_exit: Any) -> tuple[str, str, Optional[dict]]:
+def _parse_output(output: Any, reviewer_id: Any, legacy_exit: Any) -> Tuple[str, str, Optional[dict]]:
     """兼容 aurora 的末行 JSON/旧文本与 review_bridge 的全文 JSON 片段。"""
     text = str(output or "")
     objects: list[dict] = []
@@ -855,7 +855,7 @@ def normalize_vote(
     return out
 
 
-def _registered(value: Any, reviewer_count: Any) -> tuple[int, list[Any]]:
+def _registered(value: Any, reviewer_count: Any) -> Tuple[int, List[Any]]:
     ids: list[Any] = []
     count: Optional[int] = None
     if isinstance(value, bool):

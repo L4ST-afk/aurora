@@ -856,7 +856,7 @@ def main():
             (line.split() for line in pending.stdout.splitlines()
              if line.startswith("任务  【航次】")), [])
         voyage_token = pending_parts[1] if len(pending_parts) >= 3 else ""
-        voyage_code = voyage_token.removeprefix("【航次】")
+        voyage_code = voyage_token.partition("【航次】")[2]
         listing = run(repo, "status")
         brief = run(repo, "brief", "--ref", "edge")
         plain = run(repo, "status", "--task", "edge", "--plain")
@@ -2077,9 +2077,9 @@ def main():
         git(setup_repo, "add", ".")
         git(setup_repo, "commit", "-q", "-m", "base")
 
-        def setup_run(*args):
+        def setup_run(*args, target_repo=setup_repo):
             return subprocess.run(
-                [sys.executable, str(setup), "--repo", str(setup_repo), "--yes", *args],
+                [sys.executable, str(setup), "--repo", str(target_repo), "--yes", *args],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
 
@@ -2096,7 +2096,8 @@ def main():
             "setup writes demo card and first-run doc",
             real_setup.returncode == 0
             and [c["id"] for c in cards_after] == ["hello-aurora"]
-            and (setup_repo / ".aurora" / "FIRST_RUN.md").exists()
+            and all("run --task hello-aurora" in output and "status --task hello-aurora" in output
+                    for output in (real_setup.stdout, first_run_text))
         )
         total += 1; passed += test(
             "setup first screen and generated doc explain YOLO without enabling it",
@@ -2120,6 +2121,38 @@ def main():
         total += 1; passed += test(
             "setup refuses rerun without --force and keeps user cards",
             rerun_setup.returncode == 3 and forced_setup.returncode == 0 and ids == ["hello-aurora", "mine"]
+        )
+
+        import_repo = Path(tmp).resolve() / "setup imported cards"
+        import_repo.mkdir()
+        git(import_repo, "init", "-q")
+        guide = import_repo / ".aurora" / "FIRST_RUN.md"
+        empty_setup = setup_run("--no-tasks", "--no-probe", target_repo=import_repo)
+        total += 1; passed += test(
+            "empty setup does not suggest running or inspecting a nonexistent task",
+            empty_setup.returncode == 0
+            and all("run --task" not in output and "status --task" not in output
+                    for output in (empty_setup.stdout, guide.read_text())),
+        )
+
+        imported_id = "invoice check"
+        write(import_repo / "cards.json", json.dumps({"tasks": [
+            dict(cards_after[0], id=imported_id), dict(cards_after[0], id="second-card"),
+        ]}))
+        imported = setup_run("--from", "cards.json", "--force", "--no-probe", target_repo=import_repo)
+        expected_commands = [
+            shlex.join([sys.executable, str(AURORA), "--repo", str(import_repo), action, "--task", imported_id])
+            for action in ("run", "status")
+        ]
+        guide_dry_run = guide.read_text().split("```bash\n", 1)[1].splitlines()[0]
+        from_project = subprocess.run(shlex.split(guide_dry_run), cwd=import_repo,
+                                      capture_output=True, text=True)
+        total += 1; passed += test(
+            "setup prints runnable commands for the first imported card in both guides",
+            imported.returncode == from_project.returncode == 0 and imported_id in from_project.stdout and all(
+                all(command in output for command in expected_commands) and "hello-aurora" not in output
+                for output in (imported.stdout, guide.read_text())
+            ),
         )
 
 
@@ -2985,6 +3018,61 @@ def main():
             "launcher forwards args and exit code",
             direct.returncode == 0 and "Aurora" in direct.stdout
         )
+
+        # 从另一个工作目录经安装链接运行，避免从链接所在位置去找引擎。
+        bin_dir = repo / "cli prefix" / "bin"
+        install_env = dict(os.environ, AURORA_BIN_DIR=str(bin_dir))
+        install_env.pop("AURORA_SKILL_DIR", None)
+        installed = subprocess.run(
+            ["sh", str(launcher.with_name("install-cli.sh"))], cwd=repo, env=install_env,
+            capture_output=True, text=True,
+        )
+        installed_cli = bin_dir / "aurora"
+        if installed.returncode == 0 and installed_cli.is_symlink():
+            # 模拟用户在自己的 bin 目录里再挂一层相对链接。
+            alias = bin_dir.parent / "aurora"
+            alias.symlink_to(Path("bin") / "aurora")
+            through_link = subprocess.run(
+                [str(alias), "--version"], cwd=repo, env=install_env, capture_output=True, text=True,
+            )
+            installed_ok = through_link.returncode == 0 and through_link.stdout == ver.stdout
+        else:
+            installed_ok = False
+        total += 1; passed += test("installed launcher resolves chained links", installed_ok)
+
+        with tempfile.TemporaryDirectory(prefix="aurora-install-") as install_home:
+            bin_dir = Path(install_home) / "custom tools"
+            rc_file = Path(install_home) / ".bashrc"
+            install_env = {"HOME": install_home, "PATH": os.defpath, "AURORA_BIN_DIR": str(bin_dir)}
+            installer = ["sh", str(launcher.with_name("install-cli.sh"))]
+            unrelated = ('# export PATH="$HOME/custom tools:$PATH"\n'
+                         'export PATH="$HOME/.local/bin:$HOME/custom tools-old:$PATH"\n')
+            rc_file.write_text(unrelated, encoding="utf-8")
+            hint = subprocess.check_output(installer, env=install_env, text=True)
+            export = next((line.strip() for line in hint.splitlines()
+                           if line.strip().startswith("export PATH=")), "")
+            found = subprocess.run(["sh", "-c", export + "\ncommand -v aurora"],
+                                   env=install_env, capture_output=True, text=True)
+            total += 1; passed += test(
+                "installer PATH hint locates the custom launcher and leaves the rc file alone",
+                found.returncode == 0 and found.stdout.strip() == str(bin_dir / "aurora")
+                and rc_file.read_text(encoding="utf-8") == unrelated,
+            )
+            rc_file.write_text('export PATH="$HOME/other:$HOME/custom tools:$PATH"\n', encoding="utf-8")
+            configured = subprocess.check_output(installer, env=install_env, text=True)
+            total += 1; passed += test(
+                "installer recognizes the custom directory among several PATH entries",
+                "PATH 已配好" in configured and str(bin_dir) in configured,
+            )
+            default_env = {"HOME": install_home, "PATH": os.defpath}
+            default_reports = []
+            for entry in ('~/.local/bin:$PATH', '"$HOME/.local/bin":$PATH'):
+                rc_file.write_text("export PATH=" + entry + "\n", encoding="utf-8")
+                default_reports.append(subprocess.check_output(installer, env=default_env, text=True))
+            total += 1; passed += test(
+                "installer still recognizes tilde and individually quoted default PATH entries",
+                all("PATH 已配好" in report for report in default_reports),
+            )
 
         # ── 借鉴批（2026-11-24）：按阶段续跑 / diff / 结构化日志 ──────────────
         # 这一批解决「续跑不重复付钱」和「改动看得见」，⛔ 不动裁决。

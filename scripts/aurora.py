@@ -15,7 +15,9 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path, PurePosixPath
+from typing import Optional
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
@@ -4314,7 +4316,7 @@ def create_worktree(repo, task_id, task=None, whole_repo=False):
     return worktree, branch, mode, scope
 
 
-def backup_dirty_worktree(worktree: Path, task_dir: Path) -> Path | None:
+def backup_dirty_worktree(worktree: Path, task_dir: Path) -> Optional[Path]:
     """rework 前把 worktree 的未提交改动整体拷走，返回备份目录（无改动则 None）。
 
     2026-11-26 事故：`--rework` 用 `git worktree remove --force` 丢掉旧 worktree，而宿主实现模式
@@ -6159,7 +6161,7 @@ def stage_env(task, stage, directory=None):
     if directory is not None:
         try:
             _d = Path(directory).resolve()
-            for _base in [_d, *_d.parents[:4]]:
+            for _base in [_d, *islice(_d.parents, 4)]:
                 if (_base / ".aurora").is_dir():
                     env["AURORA_REPO"] = str(_base)
                     break
@@ -9341,7 +9343,7 @@ def _external_commit_roots(record):
     for p in record.get("allowed_paths") or []:
         path = Path(str(p))
         # 逐级上溯找 .git（限 6 层，⛔ 不扫到根）
-        for base in [path, *path.parents[:6]]:
+        for base in [path, *islice(path.parents, 6)]:
             if (base / ".git").exists():
                 if base not in roots:
                     roots.append(base)
