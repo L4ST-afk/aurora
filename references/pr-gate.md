@@ -60,6 +60,9 @@ python3 scripts/pr_gate.py merge --repo <owner/name> --pr 18 --yes
 python3 scripts/pr_gate.py check --root . --base origin/main
 ```
 
+批量快检逐条试合到各自的目标分支。`--stack` 和 `--full` 需要同一目标分支。
+如果所选 PR 同时面向 `main` 和维护分支，命令在写入裁决前退出 2，并按目标分支列出可直接执行的 `--prs` 命令。
+
 **full 档的语义**：`--full` 在试合后的树上跑一次全量自检。单条验证该 PR，多条验证按序合入后的组合。
 全量自检失败时 `review` 以非零码退出。绿了才把**按序合入且 PASS** 的裁决升为
 `full` 档（证据是组合末态，每条 PR 都是它的前缀，且全部可回滚）。HUMAN、BLOCK、被挤冲突的
