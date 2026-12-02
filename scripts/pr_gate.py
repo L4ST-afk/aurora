@@ -358,10 +358,9 @@ def cli_contract(root: Path) -> list:
     rc, _, err = run([sys.executable, str(entry), "--help"], cwd=root, timeout=120)
     if rc != 0:
         out.append(_findings("block", "cli_help", f"--help 退出 {rc}: {err.strip()[:120]}"))
-    rc, _, _ = run([sys.executable, str(entry), "status"], cwd=root, timeout=120)
+    rc, _, _ = run([sys.executable, str(entry), "status", "--task"], cwd=root, timeout=120)
     if rc == 0:
-        out.append(_findings("block", "cli_usage",
-                             "status 缺 --task 却退出 0（半写卡片的旧毛病）"))
+        out.append(_findings("block", "cli_usage", "status --task 缺少任务 ID 却退出 0"))
     return out
 
 
@@ -937,6 +936,25 @@ def selftest() -> int:
         git(repo, "commit", "-qam", "doc")
         clean = check_tree(repo, None, policy)
         cases.append(("干净树判 PASS", clean["verdict"] == "PASS"))
+        # 有卡时 status 是有效总览，显式给 --task 就需要任务 ID。
+        record = repo / ".aurora" / "tasks" / "sample" / "task.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"id": "sample", "state": "pending"}\n', encoding="utf-8")
+        entry = repo / "scripts" / "aurora.py"
+        for label, nargs, codes in (
+            ("已开卡的 status 总览通过 CLI 检查", None, []),
+            ("status --task 漏检任务 ID 时报 cli_usage", "?", ["cli_usage"]),
+        ):
+            entry.write_text(
+                "import argparse\nfrom pathlib import Path\n"
+                "parser = argparse.ArgumentParser()\n"
+                "commands = parser.add_subparsers(dest='command', required=True)\n"
+                f"commands.add_parser('status').add_argument('--task', nargs={nargs!r})\n"
+                "if parser.parse_args().command == 'status':\n"
+                "    print(Path('.aurora/tasks/sample/task.json').read_text())\n", encoding="utf-8")
+            rc, overview, _ = run([sys.executable, str(entry), "status"], cwd=repo)
+            cases.append((label, rc == 0 and "sample" in overview and
+                          [f["code"] for f in cli_contract(repo)] == codes))
         # 12 编译坏掉的树必拦（反向臂：判据真会红）
         bad = tmp / "bad"
         _init_repo(bad)

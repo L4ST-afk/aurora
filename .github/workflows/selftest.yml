@@ -36,6 +36,6 @@ jobs:
         run: |
           python3 scripts/aurora.py --help
           python3 scripts/aurora.py setup --help >/dev/null
-          if python3 scripts/aurora.py status >/dev/null 2>&1; then
-            echo "⛔ status 缺 --task 却退出 0"; exit 1
+          if python3 scripts/aurora.py status --task >/dev/null 2>&1; then
+            echo "⛔ status --task 缺少任务 ID 却退出 0"; exit 1
           fi
