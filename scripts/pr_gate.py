@@ -441,14 +441,14 @@ def mirror_for(repo: str, root: Path) -> Path:
     cache.mkdir(parents=True, exist_ok=True)
     mirror = cache / f"{repo_slug(repo)}.git"
     url = f"https://github.com/{repo}.git"
-    if mirror.is_dir():
-        git(mirror, "fetch", "--quiet", "origin",
-            "+refs/heads/*:refs/heads/*", "+refs/pull/*/head:refs/pull/*/head", timeout=300)
-    else:
+    if not mirror.is_dir():
         rc, _, err = run(["git", "clone", "--quiet", "--bare", url, str(mirror)], timeout=600)
         if rc != 0:
             raise RuntimeError(f"克隆镜像失败: {err.strip()[:200]}")
-        git(mirror, "fetch", "--quiet", "origin", "+refs/pull/*/head:refs/pull/*/head", timeout=300)
+    rc, _, err = git(mirror, "fetch", "--quiet", "origin",
+                     "+refs/heads/*:refs/heads/*", "+refs/pull/*/head:refs/pull/*/head", timeout=300)
+    if rc != 0:
+        raise RuntimeError(f"刷新镜像失败，请检查 origin 后重跑 review：{err.strip()[:200]}")
     return mirror
 
 
@@ -473,13 +473,13 @@ def review_pr(repo: str, pr: dict, mirror: Path, policy: dict, tmp_root: Path,
     wt = tmp_root / f"pr-{number}"
     findings = []
     base_ref = f"refs/heads/{base_branch}"
-    pr_ref = f"refs/pull/{number}/head"
+    head = pr["headRefOid"]
     if not worktree_add(mirror, wt, base_ref):
         return {"pr": number, "verdict": "BLOCK", "tier": "fast",
                 "findings": [_findings("block", "worktree", "无法建立临时工作树")],
                 "stats": {}, "changed_files": []}
     try:
-        rc, out, err = git(wt, "merge", "--no-commit", "--no-ff", pr_ref)
+        rc, out, err = git(wt, "merge", "--no-commit", "--no-ff", head)
         if rc != 0:
             conflicted = [l for l in err.splitlines() if "CONFLICT" in l or "冲突" in l]
             git(wt, "merge", "--abort")
@@ -494,7 +494,7 @@ def review_pr(repo: str, pr: dict, mirror: Path, policy: dict, tmp_root: Path,
             "pr": number,
             "verdict": verdict_of(findings),
             "tier": "fast",
-            "head_sha": pr.get("headRefOid"),
+            "head_sha": head,
             "base_branch": base_branch,
             "changed_files": result["changed_files"],
             "stats": result["stats"],
@@ -510,22 +510,29 @@ def review_stack(repo: str, prs: list, mirror: Path, policy: dict, tmp_root: Pat
     """堆叠试合：按序累积合入，看后面的会不会被前面的挤冲突；末态跑一次全量自检。"""
     wt = tmp_root / "stack"
     order = []
+    head_shas = {}
     skipped = []
     if not worktree_add(mirror, wt, f"refs/heads/{base_branch}"):
         return {"ok": False, "detail": "无法建立堆叠工作树", "order": [], "skipped": []}
     try:
         for pr in prs:
             number = pr["number"]
-            rc, _, err = git(wt, "merge", "--no-commit", "--no-ff", f"refs/pull/{number}/head")
+            head = pr["headRefOid"]
+            rc, _, err = git(wt, "merge", "--no-commit", "--no-ff", head)
             if rc != 0:
                 git(wt, "merge", "--abort")
                 reason = [l for l in err.splitlines() if "CONFLICT" in l][:2]
                 skipped.append({"pr": number, "reason": "；".join(reason) or "与已合入的 PR 冲突"})
                 continue
-            git(wt, "-c", "user.name=pr-gate", "-c", "user.email=pr-gate@local",
-                "commit", "--no-verify", "-m", f"stack: #{number}")
+            if git(wt, "merge-base", "--is-ancestor", head, "HEAD")[0] != 0:
+                rc, out, err = git(wt, "-c", "user.name=pr-gate", "-c", "user.email=pr-gate@local",
+                                   "commit", "--no-verify", "-m", f"stack: #{number}")
+                if rc != 0:
+                    detail = (err or out).strip()[:200]
+                    raise RuntimeError(f"无法记录 PR #{number} 的堆叠合并提交，修复 Git 错误后重跑 review：{detail}")
             order.append(number)
-        result = {"ok": False, "order": order, "skipped": skipped, "selftest": None}
+            head_shas[str(number)] = head
+        result = {"ok": False, "order": order, "head_shas": head_shas, "skipped": skipped, "selftest": None}
         tree = check_tree(wt, f"refs/heads/{base_branch}", policy)
         result["tree"] = tree
         if full:
@@ -676,6 +683,11 @@ def cmd_review(args, root: Path) -> int:
 
     base_branch = prs[0].get("baseRefName") or "main"
     mirror = mirror_for(args.repo, root)
+    for pr in prs:
+        head = pr.get("headRefOid")
+        rc, oid, _ = git(mirror, "rev-parse", "--verify", f"{head}^{{commit}}")
+        if rc != 0 or oid.strip() != head:
+            raise RuntimeError(f"镜像中找不到 PR #{pr['number']} 的选定提交 {head}，请重跑 review 获取最新列表。")
     if args.tmp_root:
         Path(args.tmp_root).mkdir(parents=True, exist_ok=True)
         tmp_root = Path(tempfile.mkdtemp(prefix="pr-gate-", dir=args.tmp_root))
@@ -879,7 +891,7 @@ def _single_pr_review_cases(repo: Path) -> list:
         cases.append(("空队列返回空报告", rc == 0 and result == {"reports": [], "stack": None}))
         for label, contents, options, expected_rc, tier, count in (
             ("单 PR 默认只跑快检", "unchecked", [], 0, "fast", 0),
-            ("单 PR 全量通过升档", "ready", ["--full"], 0, "full", 1),
+            ("PR 更新后仍按所选提交全量验证并升档", "ready", ["--full"], 0, "full", 1),
             ("单 PR 全量断言失败返回非零", "unfinished", ["--full"], 1, "fast", 2),
         ):
             (repo / "README.md").write_text(contents + "\n", encoding="utf-8")
@@ -887,6 +899,10 @@ def _single_pr_review_cases(repo: Path) -> list:
             head = git(repo, "rev-parse", "HEAD")[1].strip()
             git(repo, "update-ref", "refs/pull/1/head", head)
             prs[:] = [{"number": 1, "headRefOid": head, "baseRefName": "review-base"}]
+            if contents == "ready":
+                (repo / "README.md").write_text("next edition\n", encoding="utf-8")
+                git(repo, "commit", "-qam", "Start the next edition")
+                git(repo, "update-ref", "refs/pull/1/head", "HEAD")
             rc, result = review("--pr", "1", *options)
             report = result["reports"][0]
             cases.append((label,
@@ -1084,7 +1100,11 @@ def main(argv=None) -> int:
     if args.cmd == "list":
         return cmd_list(args, root)
     if args.cmd == "review":
-        return cmd_review(args, root)
+        try:
+            return cmd_review(args, root)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if args.cmd == "merge":
         return cmd_merge(args, root)
     if args.cmd == "trust":
