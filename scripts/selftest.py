@@ -3569,6 +3569,47 @@ def main():
             and "pending" in wait_timeout.stdout
             and wait_elapsed >= 1.5,
         )
+
+        def short_wait(as_json, timeout=0.25, read_delay=0.0):
+            elapsed = 0.0
+            read_task = aurora.task_state_now
+
+            def read_state(repo, task_id):
+                nonlocal elapsed, read_delay
+                elapsed += read_delay
+                read_delay = 0.0
+                return read_task(repo, task_id)
+
+            def sleep(seconds):
+                nonlocal elapsed
+                elapsed += seconds + 0.05  # 模拟 sleep 晚唤醒，区分实测时间与请求时长
+
+            output = io.StringIO()
+            with (unittest.mock.patch.object(aurora, "time") as clock,
+                  unittest.mock.patch.object(aurora, "task_state_now", side_effect=read_state),
+                  unittest.mock.patch("sys.stdout", output)):
+                clock.monotonic.side_effect = lambda: elapsed
+                clock.sleep.side_effect = sleep
+                rc = aurora.cmd_wait(wait_repo, "waiting", timeout=timeout, interval=5, as_json=as_json)
+            return rc, output.getvalue()
+
+        short_text_rc, short_text = short_wait(False)
+        short_json_rc, short_json = short_wait(True)
+        short_report = json.loads(short_json)
+        total += 1; passed += test(
+            "wait 短末段退 4，文本与 JSON 都报告实际经过时间",
+            short_text_rc == short_json_rc == aurora.EXIT_WAIT_TIMEOUT
+            and short_report["waited_s"] == 0.3 and short_report["timeout_s"] == 0.25
+            and "等了 0.3s，上限 0.25s" in short_text,
+        )
+        slow_read_rc, slow_read = short_wait(True, read_delay=0.3)
+        no_wait_rc, no_wait = short_wait(True, timeout=0, read_delay=0.3)
+        total += 1; passed += test(
+            "wait 首次读取用完时限仍计时，零时限仍立即返回",
+            slow_read_rc == no_wait_rc == aurora.EXIT_WAIT_TIMEOUT
+            and json.loads(slow_read)["waited_s"] == 0.3
+            and json.loads(no_wait)["waited_s"] == 0.0,
+        )
         total += 1; passed += test(
             "wait 只读：不写状态、不建 worktree、不发船",
             wait_task_path.read_bytes() == wait_before_bytes
