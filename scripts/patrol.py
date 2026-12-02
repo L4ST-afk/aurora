@@ -364,7 +364,8 @@ def widen(repo, findings):
             if isinstance(item, dict) and item.get("id"):
                 records.append(item)
         report = coordination.waiting_report(repo, records)
-        ready_dependents = {x["dependent"] for x in report["wake"]}
+        blocked_dependents = {x["dependent"] for x in report["waiting"] + report["unresolved"]}
+        ready_dependents = {x["dependent"] for x in report["wake"]} - blocked_dependents
         for record in records:
             if record["id"] not in ready_dependents or record.get("state") != "waiting":
                 continue

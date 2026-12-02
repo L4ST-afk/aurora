@@ -9326,6 +9326,44 @@ def main():
     except Exception as exc:  # noqa: BLE001
         total += 5; FAILED_NAMES.extend(["协调层／执行巡狩不可用：%s" % exc] * 5)
 
+    with tempfile.TemporaryDirectory(prefix="aurora-patrol-dependencies-") as patrol_tmp:
+        patrol_repo = Path(patrol_tmp)
+        _git_init(patrol_repo)
+        tasks_dir = patrol_repo / ".aurora" / "tasks"
+        worker = tasks_dir / "worker" / "task.json"
+        upstream = tasks_dir / "database" / "task.json"
+        write(worker, json.dumps({"id": "worker", "state": "waiting", "depends_on": ["api", "database"]}))
+        write(tasks_dir / "api" / "task.json", json.dumps({"id": "api", "state": "ready_to_commit"}))
+        waiting_bytes = worker.read_bytes()
+
+        def patrol_worker():
+            result = run(patrol_repo, "patrol", "--execute", "--json")
+            actions = json.loads(result.stdout)["executed"] if result.returncode == 0 else []
+            wakes = [item for item in actions if item.get("action") == "wake_dependency"]
+            board = [item for item in _coord.read_board(patrol_repo) if item["kind"] == "wake"]
+            return result.returncode, wakes, [item.get("task_id") for item in board]
+
+        missing_dependency = patrol_worker()
+        same_after_missing = worker.read_bytes() == waiting_bytes
+        write(upstream, json.dumps({"id": "database", "state": "pending"}))
+        pending_dependency = patrol_worker()
+        same_after_pending = worker.read_bytes() == waiting_bytes
+        total += 1; passed += test(
+            "patrol 缺失或未就绪的依赖保留 waiting 且不写唤醒记录",
+            missing_dependency == pending_dependency == (0, [], [])
+            and same_after_missing and same_after_pending,
+        )
+
+        write(upstream, json.dumps({"id": "database", "state": "ready_to_commit"}))
+        ready_dependencies = patrol_worker()
+        repeated_patrol = patrol_worker()
+        total += 1; passed += test(
+            "patrol 全部依赖就绪后只唤醒一次",
+            ready_dependencies == (0, [{"action": "wake_dependency", "task_id": "worker"}], ["worker"])
+            and repeated_patrol == (0, [], ["worker"])
+            and json.loads(worker.read_bytes())["state"] == "pending",
+        )
+
     # (h28) 事件协议词表统一（2026-11-28 加，用户令「全批」）。
     #       此前 EVENT_KIND_BY_STAGE 的键是 `impl`，主循环却传 `implement`/`fix` ⇒
     #       实现/修复两阶段的事件静默丢失（映射 miss 返回 None）；`feedback` 塌成 `review`。
