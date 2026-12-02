@@ -1640,9 +1640,11 @@ def preflight_batch(repo, ids=None, chain_mode=None):
     撞坞聚簇），本件不新造一条裁决。
     """
     tasks = load_all_cards(repo)
+    unknown_ids = []
     if ids:
         wanted = set(ids)
         tasks = [item for item in tasks if item.get("id") in wanted]
+        unknown_ids = sorted(wanted.difference(item["id"] for item in tasks))
     # 索引少卡要说出来（2026-11-27）：静默少张卡＝静默少发一趟船。
     index_ids = set()
     index_path = Path(repo) / DEFAULT_STORE / "tasks.json"
@@ -1661,7 +1663,9 @@ def preflight_batch(repo, ids=None, chain_mode=None):
     _root = skills_root_now()
     _mode = chain_mode or chain_mode_now()
     lines = ["── 航卡预检 · 发船前（只读：不改状态、不发船）──"]
-    blocked_total = 0
+    for task_id in unknown_ids:
+        lines.append("卡 {}  拒  task_not_found：任务索引和磁盘记录里都没有这张卡".format(task_id))
+    blocked_total = len(unknown_ids)
     crew_base = crew.load(repo)
     for task in pending:
         blocking, warnings = preflight_refusals(task, repo=repo)
@@ -1746,7 +1750,7 @@ def preflight_batch(repo, ids=None, chain_mode=None):
                                    disk_free_mb=facts.get("disk_free_mb"))
                 lines.append("")
                 lines.extend(_cap.render(facts, scheme, lanes, reasons))
-    else:
+    elif tasks or not unknown_ids:
         lines.append("没有 pending 的卡：没什么可发的")
     lines.append("结论 " + ("PASS" if blocked_total == 0 else "REFUSED（{} 条硬伤）".format(blocked_total)))
     print("\n".join(lines))
@@ -4019,8 +4023,8 @@ def status(repo, task_id, as_json=False, voice=None):
 # ⛔ 判据只认唯一命中：解析出多张卡时不猜，列候选让人挑（「轻微重复」的航次号
 #    在不同仓库同时存在是预期内的，跨仓解析不是本件的活）。
 
-# 航次号形状：5-7 位，年份末位+月日+小时字母+序号字母，如 61128VF／61126XA。
-_VOYAGE_REF_RE = re.compile(r"\b(\d{5,6}[A-Z]{1,2})\b")
+# 同小时第 27 张起序号为两位，如 61128VAA。保留原有六位数字引用的匹配范围。
+_VOYAGE_REF_RE = re.compile(r"\b(\d{5}[A-Z]{1,3}|\d{6}[A-Z]{1,2})\b")
 # 船号形状：以「号」结尾的短名（荣新号／dia-shadow 号／北辰 号），容忍中间空格。
 _VESSEL_REF_RE = re.compile(r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z\-]{0,11}?)\s*号")
 
@@ -4131,11 +4135,12 @@ def cmd_brief(repo: Path, args) -> int:
         return 2
     hit = hits[0]
     task_id = hit["task_id"]
+    if getattr(args, "json", False):
+        return status(repo, task_id, as_json=True)
     # 复用 status 的人读摘要（⛔ 不复制它的逻辑——状态语义只此一份）
-    brief_label = (task_id if getattr(args, "json", False)
-                   else task_label(task_dir(repo, task_id), task_id))
+    brief_label = task_label(task_dir(repo, task_id), task_id)
     print("── 执航简报 ── {}（{}）".format(brief_label, hit["matched_by"]))
-    return status(repo, task_id, as_json=bool(getattr(args, "json", False)),
+    return status(repo, task_id,
                   voice=None if getattr(args, "voice", "nautical") == "nautical" else "plain")
 
 
@@ -11152,31 +11157,14 @@ def build_parser():
     approve_parser.add_argument("--paths", default="", help="涉及的路径，逗号分隔")
     approve_parser.add_argument("--ttl", type=int, default=900, help="凭证有效秒数（默认 900）")
     sub.add_parser("selftest")
+    for verb in PASSTHROUGH:
+        sub.add_parser(verb, add_help=False)  # 选项与 --help 都留给子脚本。
     return parser
 
 
-# 透传入口（2026-11-23 加）：setup / meter 的参数空间原样交给子脚本。
-# ⛔ 不塞进上面的解析器——argparse 的 REMAINDER 在子命令后遇选项会吞参数，
-#    而且自己的 flag 一旦重名，就会把子脚本的语义搅乱（「取值走命名参数」那课）。
+# 主解析器只识别这些命令的位置，具体参数由各脚本解析。
 PASSTHROUGH = {"setup": "setup.py", "meter": "aurora_meter.py",
                "verify-lite": "check_lite.py", "verify-skill": "check_skill.py"}
-
-
-def maybe_passthrough(repo):
-    argv = sys.argv[1:]
-    for verb, script in PASSTHROUGH.items():
-        if verb in argv:
-            idx = argv.index(verb)
-            head, rest = argv[:idx], argv[idx + 1:]
-            if "--repo" in head:
-                repo = Path(head[head.index("--repo") + 1]).resolve()
-            elif "--repo" in rest:
-                repo = Path(rest[rest.index("--repo") + 1]).resolve()
-            else:
-                # 与主入口同一条规矩（D3）：没给 --repo 就向上找已有库，⛔ 不在子目录开平行库。
-                repo = find_store_root(Path.cwd()) or Path.cwd().resolve()
-            return passthrough(script, repo, rest)
-    return None
 
 
 def passthrough(script_name, repo, rest):
@@ -11185,7 +11173,7 @@ def passthrough(script_name, repo, rest):
         print(f"{script_name} missing", file=sys.stderr)
         return 2
     argv = list(rest)
-    if "--repo" not in argv:
+    if not any(arg == "--repo" or arg.startswith("--repo=") for arg in argv):
         argv = ["--repo", str(repo)] + argv
     return subprocess.run([sys.executable, str(script), *argv], check=False).returncode
 
@@ -11716,11 +11704,15 @@ def cmd_crew(repo: Path, args) -> int:
 
 
 def main():
-    # 透传要在解析器之前：否则形如 `aurora.py setup --yes` 会先被主讲机解析器判成未知参数。
-    early = maybe_passthrough(Path("."))
-    if early is not None:
-        return early
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args, rest = parser.parse_known_args()
+    if args.command in PASSTHROUGH:
+        # 子命令之后的参数才属于子脚本；命令之前的未知全局选项仍按原 CLI 报错。
+        if not rest or rest == sys.argv[-len(rest):]:
+            repo = Path(args.repo).resolve() if args.repo else find_store_root(Path.cwd()) or Path.cwd()
+            return passthrough(PASSTHROUGH[args.command], repo, rest)
+    if rest:
+        parser.error("unrecognized arguments: " + " ".join(rest))
     # 全局 --json 与子命令 --json 用不同 dest，避免 argparse 同名覆盖；这里合并成一个事实。
     args.json = bool(getattr(args, "json", False) or getattr(args, "json_sub", False))
     # 实时航海日志：默认开（打到 stderr）。--json 时关掉——stdout 要留给机器读的 JSON，

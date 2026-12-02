@@ -860,6 +860,13 @@ def main():
         listing = run(repo, "status")
         brief = run(repo, "brief", "--ref", "edge")
         plain = run(repo, "status", "--task", "edge", "--plain")
+        by_id = run(repo, "brief", "--ref", "edge", "--json")
+        by_code = run(repo, "--json", "brief", "--ref", voyage_code)
+        total += 1; passed += test(
+            "brief returns the raw status JSON by task ID and voyage code",
+            pending_json.returncode == by_id.returncode == by_code.returncode == 0
+            and by_id.stdout == by_code.stdout == pending_json.stdout,
+        )
         total += 1; passed += test(
             "human card output prefixes the id with its stable voyage code",
             len(voyage_code) == 7 and voyage_code.isalnum()
@@ -2165,6 +2172,28 @@ def main():
             "aurora.py setup passthrough parses nothing itself",
             argc.returncode == 0 and "4/5" in argc.stdout
         )
+
+        dispatch_repo = Path(tmp).resolve() / "meter"
+        dispatch_repo.mkdir()
+        git(dispatch_repo, "init", "-q")
+        write(dispatch_repo / "cards.json", json.dumps({"tasks": [dict(base, id="meter")]}))
+        run(dispatch_repo, "init", "--file", "cards.json")
+        selected = run(dispatch_repo, "status", "--task", "meter", "--json")
+        total += 1; passed += test(
+            "a task named meter is a status argument, not a subcommand",
+            selected.returncode == 0 and json.loads(selected.stdout)["id"] == "meter",
+        )
+        for args in (["--quiet", "--repo=meter", "setup"], ["--repo", "meter", "setup"],
+                     ["setup", "--repo=meter"]):
+            setup_dry_run = subprocess.run(
+                [sys.executable, str(AURORA), *args, "--dry-run", "--yes", "--no-probe", "--force"],
+                cwd=dispatch_repo.parent, capture_output=True, text=True,
+            )
+            total += 1; passed += test(
+                f"setup uses the selected repository with {' '.join(args)}",
+                setup_dry_run.returncode == 0
+                and str(dispatch_repo / ".aurora" / "tasks.json") in setup_dry_run.stdout,
+            )
 
         # opt-in 计量（2026-11-23 加）：只回填 cost_observed，⛔ 不改 state/ready/cost
         meter_repo = Path(tmp) / "meterrepo"
@@ -6486,6 +6515,20 @@ def main():
         pre.returncode == 0 and "成本上限之和" in pre.stdout
         and "src/page.py 被 2 张卡声明" in pre.stdout and "berth-" in pre.stdout,
     )
+    unknown = run(batchrepo, "preflight", "--tasks", "absent-a,absent-b,absent-a",
+                  env={"AURORA_CREW_HOME": str(crew_home)})
+    total += 1; passed += test(
+        "preflight refuses each distinct unknown task ID",
+        unknown.returncode == aurora.EXIT_PREFLIGHT and "结论 REFUSED" in unknown.stdout
+        and unknown.stdout.count("卡 absent-a  拒") == 1 and unknown.stdout.count("卡 absent-b  拒") == 1,
+    )
+    mixed = run(batchrepo, "preflight", "--tasks", "甲,absent-b",
+                env={"AURORA_CREW_HOME": str(crew_home)})
+    total += 1; passed += test(
+        "preflight checks known selected tasks even when another ID is missing",
+        mixed.returncode == aurora.EXIT_PREFLIGHT and "卡 absent-b  拒" in mixed.stdout
+        and "卡 甲  可发" in mixed.stdout and "卡 乙 " not in mixed.stdout,
+    )
     # 只读：跑完不许把任何卡推走
     total += 1; passed += test(
         "preflight 只读：跑完两张卡仍在 pending（⛔ 预检不是发船）",
@@ -8041,6 +8084,11 @@ def main():
             "执航号解析：西文船名带空格（dia-shadow 号）也收",
             _refs2.get("vessels") == ["dia-shadow"] and _refs2.get("voyages") == [],
         )
+        _refs3 = _aur_mod.parse_sailing_refs("（61128VAA） 61128VZ 261128VF 61128VAAA x61128VAA")
+        total += 1; passed += test(
+            "brief accepts two-letter voyage sequences without matching partial identifiers",
+            _refs3["voyages"] == ["61128VAA", "61128VZ", "261128VF"],
+        )
         # 对卡：自造最小账本，⛔ 不依赖开发机真仓里的某张历史卡（发布副本也能跑）。
         _real_repo = Path(tempfile.mkdtemp(prefix="aurora-sailing-refs-"))
         _ref_dir = _real_repo / ".aurora" / "tasks" / "mutual-learning-operations-p1"
@@ -8062,6 +8110,18 @@ def main():
             "执航号对卡：船号去空格模糊命中（荣新号→荣新 号）",
             len(_hits2) == 1 and _hits2[0]["task_id"] == "mutual-learning-operations-p1",
         )
+        # 固定第 27 张的航次号，避免测试建卡过程跨整点。
+        _long_dir = _real_repo / ".aurora" / "tasks" / "batch-27"
+        write(_long_dir / "task.json", json.dumps({
+            "id": "batch-27", "state": "pending", "voyage_code": "61128VAA",
+        }))
+        _long_status = run(_real_repo, "status", "--task", "batch-27", "--json")
+        _long_code = json.loads(_long_status.stdout)["voyage_code"]
+        _long_brief = run(_real_repo, "brief", "--ref", f"查询航次（{_long_code}）")
+        total += 1; passed += test(
+            "brief resolves the extended voyage code shown by status to the same task",
+            _long_brief.returncode == 0 and "batch-27" in _long_brief.stdout,
+        )
         # 钩子：简报注入不拦流程、无线索时不注入
         import importlib.util as _ilu
         _spec = _ilu.spec_from_file_location(
@@ -8074,7 +8134,7 @@ def main():
             and _guard.sailing_brief("帮我看看代码", repo=_real_repo) is None,
         )
     except Exception as exc:  # noqa: BLE001
-        total += 5; FAILED_NAMES.append("执航号入口不可用：%s" % exc)
+        total += 7; FAILED_NAMES.append("执航号入口不可用：%s" % exc)
 
     # (h27j) 评审不得拿自己上一轮的 verdict 当证据（2026-11-28，浮龟卡六轮循环）。
     #        result.md 里有 `- Reviews: FAIL`，那是引擎把**上一轮评审结论**写进报告；
