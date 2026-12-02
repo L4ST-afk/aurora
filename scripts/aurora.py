@@ -4190,8 +4190,9 @@ def _untracked_paths(repo):
 
 
 def changed_paths(repo):
-    names = set(_git_path_list(repo, "diff", "--name-only", "HEAD"))
-    names.update(_git_path_list(repo, "diff", "--cached", "--name-only"))
+    # 清单列出改名的源和目标；人读 diff 仍按 Git 设置显示重命名。
+    names = set(_git_path_list(repo, "diff", "--no-renames", "--name-only", "HEAD"))
+    names.update(_git_path_list(repo, "diff", "--cached", "--no-renames", "--name-only"))
     names.update(_untracked_paths(repo))
     return sorted(names)
 

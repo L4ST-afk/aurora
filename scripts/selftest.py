@@ -3755,6 +3755,14 @@ def main():
         record = {"id": "reports", "state": "ready_to_commit", "worktree": str(tree),
                   "allowed_paths": allowed, "protected_paths": []}
         write(diff_repo / ".aurora" / "tasks" / "reports" / "task.json", json.dumps(record))
+        git(tree, "mv", "--", tracked, staged).check_returncode()
+        rename_preview = run(diff_repo, "--json", "diff", "--task", "reports")
+        total += 1; passed += test(
+            "diff JSON lists both original and destination paths of a staged report rename",
+            rename_preview.returncode == 0
+            and json.loads(rename_preview.stdout)["changed_paths"] == sorted((tracked, staged)),
+        )
+        git(tree, "mv", "--", staged, tracked).check_returncode()
         write(tree / tracked, "edited line\nsecond line\n")
         write(tree / staged, "staged line\n")
         git(tree, "add", "--", staged).check_returncode()
