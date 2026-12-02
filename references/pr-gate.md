@@ -48,7 +48,7 @@ bug 顺带补一条回归用例是正常写法；删行、放宽断言、改基�
 python3 scripts/pr_gate.py list --repo <owner/name>
 
 # 审一条 / 审子集 / 审全部；--stack 按序累积试合；--full 末态跑全量自检（慢，多条自动含 stack）
-python3 scripts/pr_gate.py review --repo <owner/name> --pr 18
+python3 scripts/pr_gate.py review --repo <owner/name> --pr 18 --full
 python3 scripts/pr_gate.py review --repo <owner/name> --prs 3,5,8 --stack --full \
     --tmp-root ~/some/nested/dir
 python3 scripts/pr_gate.py review --repo <owner/name> --all --stack --full
@@ -60,7 +60,8 @@ python3 scripts/pr_gate.py merge --repo <owner/name> --pr 18 --yes
 python3 scripts/pr_gate.py check --root . --base origin/main
 ```
 
-**full 档的语义**：`--full` 在堆叠末态跑一次全量自检；绿了才把**按序合入且 PASS** 的裁决升为
+**full 档的语义**：`--full` 在试合后的树上跑一次全量自检。单条验证该 PR，多条验证按序合入后的组合。
+全量自检失败时 `review` 以非零码退出。绿了才把**按序合入且 PASS** 的裁决升为
 `full` 档（证据是组合末态，每条 PR 都是它的前缀，且全部可回滚）。HUMAN、BLOCK、被挤冲突的
 不升档。⛔ 逐条单跑全量自检不是默认——9 条 × 15 分钟不现实，组合末态才是真正要上线的树。
 

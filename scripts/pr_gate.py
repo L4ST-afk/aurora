@@ -668,6 +668,13 @@ def cmd_review(args, root: Path) -> int:
         print("要么给 --pr N / --prs a,b,c，要么给 --all。", file=sys.stderr)
         return 2
 
+    if not prs:
+        if args.json:
+            print(json.dumps({"reports": [], "stack": None}))
+        else:
+            print("没有开放的 PR。")
+        return 0
+
     base_branch = prs[0].get("baseRefName") or "main"
     mirror = mirror_for(args.repo, root)
     if args.tmp_root:
@@ -675,14 +682,13 @@ def cmd_review(args, root: Path) -> int:
         tmp_root = Path(tempfile.mkdtemp(prefix="pr-gate-", dir=args.tmp_root))
     else:
         tmp_root = Path(tempfile.mkdtemp(prefix="pr-gate-"))
-    do_stack = args.stack or (args.full and len(prs) > 1)
     reports = []
     try:
         for pr in prs:
             report = review_pr(args.repo, pr, mirror, policy, tmp_root, base_branch)
             reports.append(_annotate(report, pr))
         stack = None
-        if do_stack and len(prs) > 1:
+        if args.full or (args.stack and len(prs) > 1):
             stack = review_stack(args.repo, prs, mirror, policy, tmp_root, base_branch, args.full)
             reports = annotate_full(reports, stack)
     finally:
@@ -710,7 +716,10 @@ def cmd_review(args, root: Path) -> int:
             if stack.get("selftest"):
                 st = stack["selftest"]
                 print(f"  全量自检：rc={st['rc']}　{st['tail'][-1][:80] if st['tail'] else ''}")
-            print(f"  末态树判：{stack['tree']['verdict']}")
+            if "tree" in stack:
+                print(f"  末态树判：{stack['tree']['verdict']}")
+            else:
+                print(f"  {stack['detail']}")
 
     if args.json:
         print(json.dumps({"reports": reports, "stack": stack}, ensure_ascii=False, indent=2))
@@ -721,6 +730,8 @@ def cmd_review(args, root: Path) -> int:
                               "--body-file", "-"], timeout=120)
             if rc != 0:
                 print(f"  评论失败 #{report['pr']}: {err.strip()[:120]}", file=sys.stderr)
+    if args.full and not stack["ok"]:
+        return 1
     worst = "PASS"
     for report in reports:
         if report["verdict"] == "BLOCK":
@@ -833,6 +844,56 @@ def _init_repo(path: Path):
     (path / "README.md").write_text("base\n", encoding="utf-8")
     git(path, "add", "-A")
     git(path, "commit", "-qm", "base")
+
+
+def _single_pr_review_cases(repo: Path) -> list:
+    """用本地 PR 引用走 review CLI，全量自检读取试合后的 README。"""
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    _init_repo(repo)
+    runs = repo / "selftest-runs"
+    runs.write_text("", encoding="utf-8")
+    (repo / "scripts" / "selftest.py").write_text(
+        "from pathlib import Path\n"
+        f"with open({str(runs)!r}, 'a') as log:\n"
+        "    log.write('x')\n"
+        "assert Path('README.md').read_text().strip() == 'ready'\n", encoding="utf-8")
+    git(repo, "add", "scripts/selftest.py")
+    git(repo, "commit", "-qm", "fixture selftest")
+    git(repo, "branch", "review-base")
+    (repo / POLICY_FILENAME).write_text(json.dumps({"identities": {
+        "allow": ["selftest@local", "pr-gate@local"]}}), encoding="utf-8")
+
+    def review(*args):
+        output = StringIO()
+        with redirect_stdout(output):
+            rc = main(["review", "--repo", "fixture/repo", "--json", *args])
+        return rc, json.loads(output.getvalue())
+
+    prs = []
+    cases = []
+    with patch.dict(globals(), list_prs=lambda repo_name: prs, mirror_for=lambda *args: repo,
+                    __file__=str(repo / "scripts" / "pr_gate.py")):
+        rc, result = review("--all", "--full")
+        cases.append(("空队列返回空报告", rc == 0 and result == {"reports": [], "stack": None}))
+        for label, contents, options, expected_rc, tier, count in (
+            ("单 PR 默认只跑快检", "unchecked", [], 0, "fast", 0),
+            ("单 PR 全量通过升档", "ready", ["--full"], 0, "full", 1),
+            ("单 PR 全量断言失败返回非零", "unfinished", ["--full"], 1, "fast", 2),
+        ):
+            (repo / "README.md").write_text(contents + "\n", encoding="utf-8")
+            git(repo, "commit", "-qam", contents)
+            head = git(repo, "rev-parse", "HEAD")[1].strip()
+            git(repo, "update-ref", "refs/pull/1/head", head)
+            prs[:] = [{"number": 1, "headRefOid": head, "baseRefName": "review-base"}]
+            rc, result = review("--pr", "1", *options)
+            report = result["reports"][0]
+            cases.append((label,
+                          rc == expected_rc and report["tier"] == tier and report["head_sha"] == head
+                          and runs.read_text(encoding="utf-8") == "x" * count))
+    return cases
 
 
 def selftest() -> int:
@@ -953,6 +1014,7 @@ def selftest() -> int:
         annotate_full(reps2, {"selftest": {"rc": 1}, "tree": {"verdict": "PASS"}, "order": [1]})
         annotate_full(reps2, None)
         cases.append(("全量红或不跑不升档", reps2[0]["tier"] == "fast"))
+        cases.extend(_single_pr_review_cases(tmp / "single-pr"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
