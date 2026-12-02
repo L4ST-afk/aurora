@@ -43,6 +43,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -681,26 +682,47 @@ def cmd_review(args, root: Path) -> int:
             print("没有开放的 PR。")
         return 0
 
-    base_branch = prs[0].get("baseRefName") or "main"
+    tmp_parent = Path(args.tmp_root).resolve() if args.tmp_root else None
+    bases = [pr.get("baseRefName") or "main" for pr in prs]
+    if (args.stack or args.full) and len(set(bases)) > 1:
+        print("堆叠试合和全量自检需要同一目标分支。请按目标分组重跑：", file=sys.stderr)
+        groups = {}
+        for pr, base in zip(prs, bases):
+            groups.setdefault(base, []).append(str(pr["number"]))
+        options = []
+        if args.stack:
+            options.append("--stack")
+        if args.full:
+            options.append("--full")
+        if tmp_parent is not None:
+            options.extend(["--tmp-root", str(tmp_parent)])
+        if args.json:
+            options.append("--json")
+        if args.comment:
+            options.append("--comment")
+        for base, numbers in groups.items():
+            cmd = [sys.executable, str(Path(__file__).resolve()), "review", "--repo", args.repo,
+                   "--prs", ",".join(numbers), *options]
+            print(f"  {base}：{shlex.join(cmd)}", file=sys.stderr)
+        return 2
+
     mirror = mirror_for(args.repo, root)
     for pr in prs:
         head = pr.get("headRefOid")
         rc, oid, _ = git(mirror, "rev-parse", "--verify", f"{head}^{{commit}}")
         if rc != 0 or oid.strip() != head:
             raise RuntimeError(f"镜像中找不到 PR #{pr['number']} 的选定提交 {head}，请重跑 review 获取最新列表。")
-    if args.tmp_root:
-        Path(args.tmp_root).mkdir(parents=True, exist_ok=True)
-        tmp_root = Path(tempfile.mkdtemp(prefix="pr-gate-", dir=args.tmp_root))
-    else:
-        tmp_root = Path(tempfile.mkdtemp(prefix="pr-gate-"))
+    if tmp_parent is not None:
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(tempfile.mkdtemp(prefix="pr-gate-", dir=tmp_parent))
     reports = []
     try:
-        for pr in prs:
+        for pr, base_branch in zip(prs, bases):
             report = review_pr(args.repo, pr, mirror, policy, tmp_root, base_branch)
             reports.append(_annotate(report, pr))
         stack = None
         if args.full or (args.stack and len(prs) > 1):
-            stack = review_stack(args.repo, prs, mirror, policy, tmp_root, base_branch, args.full)
+            stack = review_stack(args.repo, prs, mirror, policy, tmp_root, bases[0], args.full)
             reports = annotate_full(reports, stack)
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -857,9 +879,9 @@ def _init_repo(path: Path):
     git(path, "commit", "-qm", "base")
 
 
-def _single_pr_review_cases(repo: Path) -> list:
-    """用本地 PR 引用走 review CLI，全量自检读取试合后的 README。"""
-    from contextlib import redirect_stdout
+def _pr_review_cases(repo: Path) -> list:
+    """用本地提交走 review CLI，全量自检读取试合后的 README。"""
+    from contextlib import redirect_stderr, redirect_stdout
     from io import StringIO
     from unittest.mock import patch
 
@@ -881,7 +903,8 @@ def _single_pr_review_cases(repo: Path) -> list:
         output = StringIO()
         with redirect_stdout(output):
             rc = main(["review", "--repo", "fixture/repo", "--json", *args])
-        return rc, json.loads(output.getvalue())
+        body = output.getvalue()
+        return rc, json.loads(body) if body else None
 
     prs = []
     cases = []
@@ -908,6 +931,36 @@ def _single_pr_review_cases(repo: Path) -> list:
             cases.append((label,
                           rc == expected_rc and report["tier"] == tier and report["head_sha"] == head
                           and runs.read_text(encoding="utf-8") == "x" * count))
+
+        # 维护分支已含 README 的改动，第二条 PR 自己只新增周报。
+        git(repo, "branch", "maintenance-base")
+        (repo / "docs").mkdir()
+        (repo / "docs" / "weekly.md").write_text("Weekly report\n", encoding="utf-8")
+        git(repo, "add", "docs/weekly.md")
+        git(repo, "commit", "-qm", "Write the weekly report")
+        prs.append({"number": 2, "headRefOid": git(repo, "rev-parse", "HEAD")[1].strip(),
+                    "baseRefName": "maintenance-base"})
+        rc, result = review("--all", "--tmp-root", os.path.relpath(repo / "trial merges"))
+        cases.append(("批量快检只列每条 PR 相对自己目标分支的改动",
+                      rc == 0 and [(r["base_branch"], r["changed_files"]) for r in result["reports"]]
+                      == [("review-base", ["README.md"]), ("maintenance-base", ["docs/weekly.md"])]))
+
+        fresh = repo / "mixed review"
+        entry = (fresh / "scripts" / "pr_gate.py").resolve()
+        trial_parent = (fresh / "trial merges").resolve()
+        rejected = []
+        with patch.dict(globals(), __file__=str(entry)):
+            for mode in ("--stack", "--full"):
+                error = StringIO()
+                with redirect_stderr(error):
+                    rc, result = review("--all", mode, "--tmp-root", os.path.relpath(trial_parent))
+                commands = [shlex.split(line.partition("：")[2]) for line in error.getvalue().splitlines()
+                            if "--prs " in line]
+                expected = [[sys.executable, str(entry), "review", "--repo", "fixture/repo",
+                             "--prs", str(n), mode, "--tmp-root", str(trial_parent), "--json"] for n in (1, 2)]
+                rejected.append(rc == 2 and result is None and commands == expected)
+        cases.append(("混合目标的组合审查先分组，不写裁决",
+                      all(rejected) and not trial_parent.exists() and not (fresh / REVIEW_DIR).exists()))
     return cases
 
 
@@ -1048,7 +1101,7 @@ def selftest() -> int:
         annotate_full(reps2, {"selftest": {"rc": 1}, "tree": {"verdict": "PASS"}, "order": [1]})
         annotate_full(reps2, None)
         cases.append(("全量红或不跑不升档", reps2[0]["tier"] == "fast"))
-        cases.extend(_single_pr_review_cases(tmp / "single-pr"))
+        cases.extend(_pr_review_cases(tmp / "review"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
