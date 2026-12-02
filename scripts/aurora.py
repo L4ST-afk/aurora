@@ -4000,11 +4000,12 @@ def status(repo, task_id, as_json=False, voice=None):
             print(f"        {name}  cursor={entry.get('cursor') or '—'}  "
                   f"last_ok={entry.get('last_ok_at') or '—'}"
                   + (f"  ⚠️ last_fail={entry['last_fail']}" if entry.get("last_fail") else ""))
-    records = read_delivery(directory)
+    records = effective_deliveries(read_delivery(directory))
     if records:
         counts = [sum(1 for item in records if item.get("status") == status) for status in DELIVERY_STATUSES]
         print("投递    confirmed={} maybe={} not_sent={}".format(*counts))
-        for item in pending_deliveries(directory)[:5]:
+        pending = [item for item in records if item.get("status") == "maybe"]
+        for item in pending[:5]:
             print(f"        ⚠️ 待核 {item.get('key')}（{item.get('at')}）")
 
     if next_cmd:
@@ -4868,8 +4869,9 @@ def write_receipt(path, receipt, reason=None):
         # 投递结果不明的（E 批）：回执里点名，⛔ 不改裁决、⛔ 不把 maybe 当失败。
         pending = pending_deliveries(path.parent.parent)
         if pending:
-            receipt.setdefault("delivery_pending",
-                               [{"key": item.get("key"), "at": item.get("at")} for item in pending])
+            receipt["delivery_pending"] = [{"key": item.get("key"), "at": item.get("at")} for item in pending]
+        else:
+            receipt.pop("delivery_pending", None)
     write_json(path, enrich_stuck(receipt, reason))
     if isinstance(receipt, dict) and (receipt.get("state") == "stuck"):
         try:
@@ -4990,13 +4992,21 @@ def read_delivery(directory):
     return records if isinstance(records, list) else []
 
 
-def pending_deliveries(directory):
-    """同一 key 以最后一条为准：最后状态是 maybe 才算「结果不明」。"""
+def effective_deliveries(records):
+    """每个 key 保留最新结果；已有 confirmed 时，迟到的回执只留在原账。"""
     latest = {}
-    for record in read_delivery(directory):
-        if isinstance(record, dict) and str(record.get("key") or "").strip():
-            latest[str(record["key"])] = record
-    return [record for record in latest.values() if record.get("status") == "maybe"]
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        key = str(record.get("key") or "")
+        if key.strip() and latest.get(key, {}).get("status") != "confirmed":
+            latest[key] = record
+    return list(latest.values())
+
+
+def pending_deliveries(directory):
+    return [record for record in effective_deliveries(read_delivery(directory))
+            if record.get("status") == "maybe"]
 
 
 def record_delivery(directory, task_id, status, key, note=None):
@@ -5004,20 +5014,23 @@ def record_delivery(directory, task_id, status, key, note=None):
     if status not in DELIVERY_STATUSES:
         raise AuroraError(f"invalid delivery status: {status!r}",
                           fix="只认 confirmed／maybe／not_sent 三档", code=2)
-    if not str(key or "").strip():
+    key = str(key or "")
+    if not key.strip():
         raise AuroraError("delivery key required", fix="给一个幂等键（标题／消息号／文件名都行）", code=2)
     records = read_delivery(directory)
-    if status == "confirmed":
-        for record in records:
-            if record.get("key") == key and record.get("status") == "confirmed":
-                return {"status": "duplicate", "key": key, "at": record.get("at"),
-                        "detail": "这个 key 已经 confirmed 过：⛔ 不重复记账"}
-    record = {"status": status, "key": str(key), "at": utc_now(), "task_id": task_id}
+    confirmation = next((entry for entry in records if isinstance(entry, dict)
+                         and str(entry.get("key") or "") == key and entry.get("status") == "confirmed"), None)
+    if status == "confirmed" and confirmation is not None:
+        return {"status": "duplicate", "key": key, "at": confirmation.get("at"),
+                "detail": "这个 key 已经 confirmed 过：⛔ 不重复记账"}
+    record = {"status": status, "key": key, "at": utc_now(), "task_id": task_id}
     if note:
         record["note"] = str(note)
     records.append(record)
     write_json(delivery_path(directory),
                {"task_id": task_id, "updated_at": utc_now(), "records": records})
+    if confirmation is not None:
+        return {**record, "effective_status": "confirmed"}
     return record
 
 
@@ -9052,7 +9065,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                 final_record = read_json(directory / "task.json")
                 for line in nautical_block(final_record, final_record.get("evidence") or {},
                                            resolve_sources(final_record, directory),
-                                           read_delivery(directory), label="run"):
+                                           effective_deliveries(read_delivery(directory)), label="run"):
                     print(line, flush=True)
             except (OSError, ValueError):
                 pass  # 航海日志是语气块，读不到不该让靠岸报废
@@ -10470,7 +10483,9 @@ def deliver_cli(repo, task_id, status, key, note=None, as_json=False):
         return 0
     section("信旗", "deliver")
     print(f"{task_id}／{key}：{status}  [{status}]")
-    if status == "confirmed":
+    if record.get("effective_status") == "confirmed":
+        print("  ⇒ 这个 key 已确认；本次回执已留档")
+    elif status == "confirmed":
         print("  ⇒ 可以推进账本与游标了")
     elif status == "maybe":
         print("  ⇒ 进度不回退也不前进；下一轮先按这个 key 查目标处有没有，再决定重发")
