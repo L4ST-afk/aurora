@@ -5377,6 +5377,64 @@ def main():
         'label="run"' in _src and "靠岸也要有 status 那块" in _src
     )
 
+    with tempfile.TemporaryDirectory(prefix="aurora-logs-poll-") as logs_root:
+        logs_repo = Path(logs_root)
+        logs_task = logs_repo / ".aurora" / "tasks" / "poll-card"
+        logs_task_path = logs_task / "task.json"
+        logs_loop_path = logs_task / "loop.log"
+        logs_receipt_path = logs_task / "evidence" / "receipt.json"
+        logs_legacy_receipt = logs_task / "receipt.json"
+        logs_lines = [
+            "2026-12-01T01:01:01Z STOP blocking=step_fail",
+            "2026-12-01T01:01:02Z last line",
+        ]
+        logs_cursor = "2026-12-01T01:01:02Z"
+        logs_args = ("logs", "--task", "poll-card")
+        write(logs_task_path, json.dumps({"state": "stuck", "evidence": {"blocking_stage": "tests_fail"}}))
+        write(logs_loop_path, "\n".join(logs_lines) + "\n")
+        write(logs_receipt_path, json.dumps({"state": "stuck", "blocking_stage": "reviews_vote"}))
+        write(logs_legacy_receipt, json.dumps({"state": "stuck", "blocking_stage": "violations"}))
+        logs_files = (logs_task_path, logs_loop_path, logs_receipt_path, logs_legacy_receipt)
+        before_poll = [path.read_bytes() for path in logs_files]
+
+        def logs_poll(*options):
+            return json.loads(run(logs_repo, *logs_args, "--json", *options).stdout)
+
+        empty_poll = logs_poll("--since", logs_cursor)
+        tail_poll = logs_poll("--tail", "1")
+        text_poll = run(logs_repo, *logs_args, "--since", logs_cursor)
+        total += 1; passed += test(
+            "logs keeps the current stop stage after the cursor without changing its read-only output",
+            empty_poll == {"task": "poll-card", "state": "stuck", "stage": "tests_fail", "lines": []}
+            and tail_poll["lines"] == logs_lines[-1:] and tail_poll["stage"] == "tests_fail"
+            and text_poll.returncode == 0 and "阶段 tests_fail · 共 0 行" in text_poll.stdout
+            and [path.read_bytes() for path in logs_files] == before_poll
+        )
+
+        logs_active = {"state": "testing", "evidence": {"blocking_stage": "tests_fail"},
+                       "blocking_stage": "step_fail", "receipt": {"stage": "violations"}}
+        write(logs_task_path, json.dumps(logs_active))
+        active_poll = logs_poll()
+        write(logs_task_path, json.dumps(dict(logs_active, stage="test")))
+        total += 1; passed += test(
+            "logs ignores previous stop data during resume and keeps an explicit current stage",
+            active_poll["state"] == "testing" and active_poll["stage"] is None
+            and active_poll["lines"] == logs_lines and logs_poll()["stage"] == "test"
+        )
+
+        write(logs_task_path, json.dumps({"state": "stuck"}))
+        receipt_poll = logs_poll("--since", logs_cursor)
+        logs_receipt_path.unlink()
+        legacy_poll = logs_poll("--since", logs_cursor)
+        logs_legacy_receipt.unlink()
+        log_only_poll = logs_poll("--since", logs_cursor)
+        total += 1; passed += test(
+            "logs reads the canonical receipt, legacy receipt, and unfiltered journal as fallbacks",
+            [poll["stage"] for poll in (receipt_poll, legacy_poll, log_only_poll)]
+            == ["reviews_vote", "violations", "blocked:step_fail"]
+            and not any(poll["lines"] for poll in (receipt_poll, legacy_poll, log_only_poll))
+        )
+
     # ── H2 批（1.32.x）：航海演绎开放——五槽可写、字数放宽、呼号真值与回声分离 ──
     # 教师令：船位/星位/天光/旁白/呼号都适当开放给 agent 演绎，限定好 prompt。
     # 真值锚点（state/lat/era/呼号）⛔ 不开放——这是可核验地基，agent 一改就断对账链。
