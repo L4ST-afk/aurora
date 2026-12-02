@@ -2574,13 +2574,13 @@ def main():
                         test_command="python3 -c \"open('src/main.txt').read() == 'x'\"",
                         fix_command="python3 -c \"from pathlib import Path;Path('src/fix-ran.txt').write_text('yes')\"")
 
-        def review_stage_run(card, as_json=False):
+        def review_stage_run(card, as_json=False, env=None):
             write(repo / "tasks.json", json.dumps({"tasks": [card]}))
-            run(repo, "init", "--file", "tasks.json")
+            run(repo, "init", "--file", "tasks.json", env=env)
             args = ["run", "--task", card["id"]]
             if as_json:
                 args.append("--json")
-            result = run(repo, *args)
+            result = run(repo, *args, env=env)
             evidence = repo / ".aurora" / "tasks" / card["id"] / "evidence"
             receipt = json.loads((evidence / "receipt.json").read_text())
             record = json.loads((repo / ".aurora" / "tasks" / card["id"] / "task.json").read_text())
@@ -2630,6 +2630,21 @@ def main():
         total += 1; passed += test(
             "waiting-host summary stays on stderr and leaves JSON stdout clean",
             json_clean and "等待宿主签字" not in result.stdout
+        )
+
+        default_card = review_stage_card("default-host-wait", [], max_attempts=1)
+        for field in ("approval_policy", "reviewer_ids", "review_commands"):
+            default_card.pop(field)
+        crew_home = Path(tmp) / "default-host-wait-crew"
+        write(crew_home / "crew.json", json.dumps({"version": 1}))
+        result, receipt, record, evidence = review_stage_run(
+            default_card, as_json=True, env={"AURORA_CREW_HOME": str(crew_home)})
+        total += 1; passed += test(
+            "default host captain publishes the waiting brief on first unsigned review",
+            result.returncode == 3 and receipt["reason"] == "waiting_host_signature"
+            and (evidence / "waiting.md").is_file()
+            and "captain-host" in (evidence / "waiting.md").read_text()
+            and "交付简报" in result.stderr and "交付简报" not in result.stdout
         )
 
         result, receipt, record, evidence = review_stage_run(review_stage_card(

@@ -8302,25 +8302,20 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                     # 票要记「我评的是哪一版」。否则评审跑完、worktree 又被改过，
                     # 回执里看不出这张票评的是旧内容还是新内容——退出码对不上账。
                     reviewed_fp = worktree_fingerprint(worktree_path)
-                    for command in task.get("review_commands", []):
-                        review_results.append({
-                            "command": command,
-                            "reviewed_fingerprint": reviewed_fp,
-                            "result": run_stage_command(directory, task, "review", command, worktree_path,
-                                                        counts_toward_ready=True, deadline=deadline),
-                        })
                     normalized_votes = []
                     _legacy_reviewer_ids = task.get("reviewer_ids") or []
                     _legacy_models = task.get("reviewer_models") or []
-                    for index, item in enumerate(review_results):
+                    for index, command in enumerate(task.get("review_commands", [])):
+                        result = run_stage_command(directory, task, "review", command, worktree_path,
+                                                   counts_toward_ready=True, deadline=deadline)
                         reviewer_id = (_legacy_reviewer_ids[index]
                                        if index < len(_legacy_reviewer_ids) else None)
                         expected = model_pair(_legacy_models[index]) if index < len(_legacy_models) else None
                         normalized = review_policy.normalize_vote(
                             {
                                 "reviewer_id": reviewer_id,
-                                "output": item["result"].get("output"),
-                                "result": item["result"],
+                                "output": result.get("output"),
+                                "result": result,
                                 "evidence_fingerprint": reviewed_fp,
                             },
                             reviewer_ids=_legacy_reviewer_ids or None,
@@ -8331,8 +8326,12 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                             independence_policy=task.get("independence_policy", "cross_vendor"),
                             current_evidence_fingerprint=reviewed_fp,
                         )
-                        item["normalized_vote"] = normalized
+                        review_results.append({"command": command, "reviewed_fingerprint": reviewed_fp,
+                                               "result": result, "normalized_vote": normalized})
                         normalized_votes.append(normalized)
+                        if "waiting_host_signature" in (normalized["verdict"], normalized["status"]):
+                            emit_waiting_host_summary(directory, task, {
+                                "votes": normalized_votes, "evidence_fingerprint": reviewed_fp})
                     legacy_decision = review_policy.decide_review(
                         normalized_votes,
                         registered_reviewers=len(normalized_votes),
