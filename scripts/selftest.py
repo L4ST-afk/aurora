@@ -242,6 +242,76 @@ def _git_init(repo):
     git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init")
 
 
+def _pending_replacement_probe(repo, entry, template, crew_home):
+    _git_init(repo)
+    source = repo / "report.json"
+    leaf = repo / ".aurora" / "tasks" / "report" / "task.json"
+
+    def submit(card, *options):
+        write(source, json.dumps({"tasks": [card]} if entry == "init" else card))
+        args = [] if entry == "init" else ["--no-chain"]
+        return run(repo, entry, "--file", str(source), *args, *options,
+                   env={"AURORA_CREW_HOME": str(crew_home)}).returncode == 0
+
+    original = dict(template, id="report", fix_command="/bin/echo fix",
+                    sailor_model={"provider": "fixture", "model": "original"})
+    if not submit(original):
+        return False
+    voyage = json.loads(leaf.read_text())["voyage_code"]
+    revised = dict(original, implement_command="/bin/echo report", fix_command="/bin/echo revise",
+                   sailor_model={"provider": "fixture", "model": "revised"})
+    if not submit(revised, "--force"):
+        return False
+    record = json.loads(leaf.read_text())
+    fields = ("implement_command", "fix_command", "sailor_model")
+    if any(record.get(field) != revised[field] for field in fields):
+        return False
+    record["fix_command"] = "/bin/echo manual"
+    write(leaf, json.dumps(record))
+
+    index_file = repo / ".aurora" / "tasks.json"
+    def declarations():
+        return {item["id"]: item for item in json.loads(index_file.read_text())["tasks"]}
+
+    def ordinary_init(*cards):
+        write(source, json.dumps({"tasks": cards}))
+        return run(repo, "init", "--file", str(source),
+                   env={"AURORA_CREW_HOME": str(crew_home)}).returncode == 0
+
+    # 铺旁卡不能把本卡的手工命令当成旧声明，也不应改写其叶卡。
+    baseline = declarations()["report"]
+    original_leaf = leaf.read_bytes()
+    side = dict(original, id="other")
+    for other in (side, dict(side, description="更新另一张卡")):
+        if (not ordinary_init(other) or declarations()["report"] != baseline
+                or leaf.read_bytes() != original_leaf):
+            return False
+    # 本卡只改说明，单张与整批都应保留手工 fix，并给下次重收留下实际声明。
+    for cards in ((dict(revised, description="更新说明"),),
+                  (dict(revised, description="批量更新说明"), side)):
+        if not ordinary_init(*cards):
+            return False
+        record = json.loads(leaf.read_text())
+        declared = declarations()["report"]
+        if (record["description"] != cards[0]["description"]
+                or record.get("fix_command") != "/bin/echo manual"
+                or declared.get("fix_command") != revised["fix_command"]
+                or "state" in declared or "updated_at" in declared):
+            return False
+    if not submit({k: v for k, v in revised.items() if k not in fields}, "--force"):
+        return False
+    record = json.loads(leaf.read_text())
+    if ("implement_command" in record or "sailor_model" in record
+            or record.get("fix_command") != "/bin/echo manual"
+            or record.get("state") != "pending" or record.get("voyage_code") != voyage):
+        return False
+    # 索引缺失后，收另一张卡会从叶卡补回该项；补回的人工值仍是人工值。
+    write(repo / ".aurora" / "tasks.json", json.dumps({"tasks": []}))
+    if not submit(dict(original, id="recovery")) or not submit(original, "--force"):
+        return False
+    return json.loads(leaf.read_text()).get("fix_command") == "/bin/echo manual"
+
+
 def _sparse_worktree_probe(root):
     """B4 稀疏检出的机械探针（2026-11-27 晚加）。
 
@@ -4082,7 +4152,10 @@ def main():
         git(hand_repo, "add", "-A")
         git(hand_repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "seed")
         hand_card = {
-            "id": "hand", "description": "交接自检", "acceptance": ["跑通"],
+            "id": "hand",
+            "description": ("核对[周报](https://example.org/reports/weekly.csv) 和 "
+                            "https://example.org/资料/周报，定稿.csv?src=/reports/weekly.csv"),
+            "acceptance": ["跑通"],
             "allowed_paths": ["src/"], "protected_paths": [".env"],
             "implement_command": "python3 -c \"from pathlib import Path; Path('src/seed.txt').write_text('h')\"",
             "build_command": "python3 -m compileall -q src",
@@ -4103,13 +4176,25 @@ def main():
             portable.returncode == 0 and "0 处绝对路径" in portable.stdout
         )
         # 反例：塞一条绝对路径进去并 init 进卡集，审计必须点名（⛔ 不是永远绿的摆设）
-        abs_card = dict(hand_card, id="hand-abs", protected_paths=["/Users/someone/secrets/"])
-        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card]}))
+        mixed = "核对 https://example.org/reports/weekly.csv，另存[本机副本](~/reports/weekly.csv)"
+        abs_card = dict(hand_card, id="hand-abs", description=mixed, protected_paths=["/Users/someone/secrets/"])
+        copy_card = dict(hand_card, id="hand-copy", description=mixed)
+        prose = "在线报表=https://example.org/reports/weekly.csv，本机副本=/tmp/reports/weekly.csv"
+        prose_card = dict(hand_card, id="hand-prose", description=prose)
+        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card, copy_card, prose_card]}))
         run(hand_repo, "init", "--file", "tasks.json")
         portable_bad = run(hand_repo, "status", "--portable")
         total += 1; passed += test(
             "status --portable names the absolute path it found",
-            "1 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
+            "4 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
+            and all(f"卡 {t['id']} · .aurora/tasks.json · description" in portable_bad.stdout
+                    for t in (abs_card, copy_card, prose_card))
+        )
+        findings = json.loads(run(hand_repo, "--json", "status", "--portable").stdout)["portability"]
+        total += 1; passed += test(
+            "status --portable names each card sharing a mixed field once across index and leaf copies",
+            [(f["task_id"], f["value"]) for f in findings if f["field"] == "description"]
+            == [("hand-abs", mixed), ("hand-copy", mixed), ("hand-prose", prose)],
         )
         write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card]}))
 
@@ -6530,6 +6615,12 @@ def main():
         and "reviews_never_pass" not in inherited_dry.stdout + inherited_dry.stderr,
     )
 
+    for entry in ("intake", "init"):
+        total += 1; passed += test(
+            entry + " --force 更新 pending 卡的执行声明，省略回到默认，保留人工修命令和航次号",
+            _pending_replacement_probe(repo / ("retake-" + entry), entry, card_base, crew_home),
+        )
+
     import crew as role_crew
 
     def reviewer_flag_command(reviewer_id, verdict="pass"):
@@ -6956,6 +7047,33 @@ def main():
     total += 1; passed += test(
         "D1 init --force 只对 pending 生效：ready_to_commit 的卡仍原样",
         after_force.get("state") == "ready_to_commit" and "保留" in forced_init.stdout,
+    )
+
+    total += 1; passed += test(
+        "D1 已航卡两次刷新后仍报告原工作树模式与稀疏范围",
+        rerun_init.returncode == 0 and forced_init.returncode == 0
+        and before.get("worktree_mode") in ("full", "sparse")
+        and all(record.get("worktree_mode") == before["worktree_mode"]
+                and record.get("worktree_sparse_scope") == before.get("worktree_sparse_scope")
+                for record in (after, after_force)),
+    )
+
+    task_path = d_repo / ".aurora" / "tasks" / "dguard" / "task.json"
+    spec_path = d_repo / "tasks.json"
+    raised = dict(d_card, max_attempts=d_card["max_attempts"] + 1)
+    write(spec_path, json.dumps({"tasks": [raised]}))
+    declared_init = run(d_repo, "init", "--file", "tasks.json")
+    refreshed = json.loads(task_path.read_text())
+    total += 1; passed += test(
+        "D1 未单独调整尝试上限时，已航卡接收新声明",
+        declared_init.returncode == 0 and refreshed["max_attempts"] == raised["max_attempts"],
+    )
+    manual_limit = raised["max_attempts"] + 1
+    write(task_path, json.dumps(dict(refreshed, max_attempts=manual_limit)))
+    edited_init = run(d_repo, "init", "--file", "tasks.json", "--force")
+    total += 1; passed += test(
+        "D1 已航卡上单独调高的尝试上限在强制刷新后保留",
+        edited_init.returncode == 0 and json.loads(task_path.read_text())["max_attempts"] == manual_limit,
     )
 
     d2_repo = repo / "d2marks"

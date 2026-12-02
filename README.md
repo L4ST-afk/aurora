@@ -174,7 +174,7 @@ python3 scripts/aurora.py --repo <repository> board --json
 python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ```
 
-⛔ **切忌用 `init` 重跑搁浅任务**：`init` 重置整个卡集并丢失原有 `worktree` 绑定记录，再次 `run` 会报 `worktree already exists`。`--resume` 启动时比对验收标准指纹：验收条款改过就自动丢弃旧 worktree、按新验收重来；仅路径／命令／席次／尝试上限改变时保留 worktree、新起预算段。`--rework` 用于强制丢弃旧舱重来。
+已搁浅的卡用 `run --task <id> --resume` 续跑。再次 `init` 会刷新卡的声明，保留当前状态、证据及工作树绑定。`init --force` 只会重新收取 `pending` 卡。`--resume` 会比对验收标准指纹，验收条款改过就丢弃旧工作树、按新标准重来。仅路径、命令、席次或尝试上限改变时，保留工作树并重新计算预算。需要按原标准舍弃旧工作树重做时，使用 `--resume --rework`。
 
 上一轮实现/build/test 已过、工作树指纹未变，或宿主交接单有效且本轮不跑实现器时，`--resume` 走**收尾直通**：不占实现器排队航道，日志记 `lane_skipped`；build/test/goal、独立评审、越界检查与船长签字照常。需要实现器参与时仍走原容量闸。航道不足只叠加 `lane_unavailable` 停因，保留上一轮 attempts、指纹与闸门证据。
 

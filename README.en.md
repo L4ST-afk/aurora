@@ -155,7 +155,7 @@ After a voyage enters `stuck` due to disagreement or exhausted retries, use `--r
 python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ```
 
-⛔ Do not re-run a beached task with `init`: `init` resets the card set and drops existing worktree bindings, so a subsequent `run` will fail with `worktree already exists`. At startup, `--resume` compares the acceptance fingerprint: if criteria changed, it automatically discards the old worktree, restarts against the new criteria, and logs the reason; `--rework` force-discards the old compartment to restart even when criteria are unchanged.
+Resume a beached task with `run --task <id> --resume`. Running `init` again refreshes the card definition and preserves the task’s state, evidence, and worktree binding. `init --force` only takes in `pending` cards afresh. On resume, Aurora compares the acceptance fingerprint. If the criteria have changed, it discards the old worktree and starts a new one. Changes only to paths, commands, review seats, or the attempt limit start a new budget period in the same worktree. Use `--resume --rework` to discard the old worktree and restart with unchanged criteria.
 
 When the prior implementation/build/test passed and the worktree fingerprint is unchanged, or a valid host handoff exists and no implementer will run, `--resume` takes a **closing pass**: it does not reserve an implementer lane and logs `lane_skipped`. Build/test/goal, independent review, boundary checks, and captain signature still run normally. Runs that need an implementer still use the capacity gate. Lane shortages only add the `lane_unavailable` stop reason and preserve prior attempts, fingerprints, and gate evidence.
 
