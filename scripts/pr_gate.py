@@ -99,12 +99,13 @@ DEFAULT_POLICY = {
 
 # ─────────────────────────── 基础工具 ───────────────────────────
 
-def run(cmd, cwd=None, timeout=1800):
+def run(cmd, cwd=None, timeout=1800, *, input_text=None):
     """跑一条外部命令，返回 (rc, stdout, stderr)。⛔ 不抛，交调用方判。"""
     try:
         proc = subprocess.run(
             cmd, cwd=str(cwd) if cwd else None, capture_output=True,
-            text=True, timeout=timeout, errors="replace",
+            input=input_text, text=True, encoding="utf-8" if input_text is not None else None,
+            timeout=timeout, errors="replace",
         )
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError:
@@ -756,14 +757,15 @@ def cmd_review(args, root: Path) -> int:
 
     if args.json:
         print(json.dumps({"reports": reports, "stack": stack}, ensure_ascii=False, indent=2))
+    comment_failed = False
     if args.comment:
         for report in reports:
-            body = render_markdown(report)
             rc, _, err = run(["gh", "pr", "comment", str(report["pr"]), "-R", args.repo,
-                              "--body-file", "-"], timeout=120)
+                              "--body-file", "-"], timeout=120, input_text=render_markdown(report))
             if rc != 0:
+                comment_failed = True
                 print(f"  评论失败 #{report['pr']}: {err.strip()[:120]}", file=sys.stderr)
-    if args.full and not stack["ok"]:
+    if comment_failed or (args.full and not stack["ok"]):
         return 1
     worst = "PASS"
     for report in reports:
@@ -944,6 +946,40 @@ def _pr_review_cases(repo: Path) -> list:
         cases.append(("批量快检只列每条 PR 相对自己目标分支的改动",
                       rc == 0 and [(r["base_branch"], r["changed_files"]) for r in result["reports"]]
                       == [("review-base", ["README.md"]), ("maintenance-base", ["docs/weekly.md"])]))
+
+        # 只替换外部 gh 进程；本地评审、落盘和 CLI 的 JSON 输出照常运行。
+        real_run = run
+        deliveries = []
+        comment_root = repo / "周报 回执"
+
+        def local_gh(command, **kwargs):
+            if command[0] != "gh":
+                return real_run(command, **kwargs)
+            assert command[1:3] == ["pr", "comment"]
+            number = int(command[3])
+            path = command[command.index("--body-file") + 1]
+            # 另一轮评审可能在 gh 读取正文前刷新同号回执。
+            (comment_root / REVIEW_DIR / f"pr-{number}.md").write_text("另一份回执", encoding="utf-8")
+            body = kwargs.get("input_text") if path == "-" else Path(path).read_text(encoding="utf-8")
+            deliveries.append((number, body))
+            return (1, "", "fixture refused") if number == 1 else (0, "", "")
+
+        prs[1]["title"] = "每周 报表"
+        with patch.dict(globals(), run=local_gh, __file__=str(comment_root / "scripts/pr_gate.py")):
+            rc, result = review("--all")
+            cases.append(("默认仅保存评审回执", rc == 0 and not deliveries))
+            rc, result = review("--pr", "2", "--comment")
+            cases.append(("同号回执刷新后仍投递本轮完整中文正文",
+                          rc == 0 and deliveries == [(2, render_markdown(result["reports"][0]))]))
+            deliveries.clear()
+            error = StringIO()
+            with redirect_stderr(error):
+                rc, result = review("--all", "--comment")
+            expected = [(r["pr"], render_markdown(r)) for r in result["reports"]]
+            cases.append(("批量投递失败仍发后续回执并返回非零，原裁决照常保存",
+                          rc == 1 and deliveries == expected and "#1" in error.getvalue()
+                          and all(r == load_report(comment_root, r["pr"]) and r["verdict"] == "PASS"
+                                  for r in result["reports"])))
 
         fresh = repo / "mixed review"
         entry = (fresh / "scripts" / "pr_gate.py").resolve()
