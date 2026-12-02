@@ -4223,7 +4223,8 @@ def _sparse_scope(task, root=None):
                 return path.resolve().relative_to(root_real).as_posix()
             except Exception:
                 return None
-        return text.lstrip("./") if text not in (".", "./") else None
+        relative = PurePosixPath(text).as_posix()
+        return relative if relative != "." else None
 
     def _add(cand):
         if not cand or cand in (".", "..", "/"):
