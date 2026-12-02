@@ -10485,52 +10485,64 @@ def cmd_logs(repo, task_id, tail=30, since=None, as_json=False):
     **为什么在 CLI 里加这条**：`run` 在 GUI harness（豆包、某些 IDE 的 exec 面板）里是黑盒——
     会话拿到的只是最后一坨回执，中途的航海日志在 stderr 里被丢了。人要看「现在跑到哪」，
     只有轮询这条路：`aurora logs --task X --tail 20`，隔几秒调一次，不比等回执差。
-    ⛔ 只读 loop.log／task.json，不改任何状态。
+    ⛔ 只读日志、卡面和回执，不改任何状态。
     """
     directory = repo / ".aurora" / "tasks" / task_id
     loop = directory / "loop.log"
     if not directory.is_dir():
         print(f"没有这张卡：{task_id}（看 .aurora/tasks/ 下有什么）", file=sys.stderr)
         return 2
-    state = stage = None
     try:
-        task = json.loads((directory / "task.json").read_text(encoding="utf-8"))
-        state = task.get("state")
-        stage = (task.get("blocking_stage") or task.get("stage")
-                 or (task.get("receipt") or {}).get("stage"))
-        if stage is None:
-            # 卡把阻塞点记在 receipt.json 里（task.json 只留 state），这里补一次。
-            try:
-                receipt = json.loads((directory / "receipt.json").read_text(encoding="utf-8"))
-                stage = receipt.get("blocking_stage") or (receipt.get("reason") and
-                                                          f"{receipt.get('state') or ''}／{receipt.get('reason')}")
-                if not stage:
-                    attempts = receipt.get("attempts") or []
-                    if attempts:
-                        last = attempts[-1]
-                        stage = f"attempt {last.get('attempt')} stage={last.get('stage')}"
-            except (OSError, ValueError):
-                pass
+        task = read_json(directory / "task.json")
     except (OSError, ValueError):
-        pass
+        task = {}
+    if not isinstance(task, dict):
+        task = {}
+    state = task.get("state")
+    stage = task.get("stage")
+    # 续跑后的卡面可能仍带上一轮 evidence，日志和回执也会保留旧停点。
+    stopped_or_unknown = state in ("stuck", None)
+    if stopped_or_unknown:
+        evidence = task.get("evidence")
+        blocking_stage = evidence.get("blocking_stage") if isinstance(evidence, dict) else None
+        legacy_embedded = task.get("receipt")
+        legacy_stage = legacy_embedded.get("stage") if isinstance(legacy_embedded, dict) else None
+        stage = blocking_stage or task.get("blocking_stage") or stage or legacy_stage
+        if not stage:
+            for path in (directory / "evidence" / "receipt.json", directory / "receipt.json"):
+                try:
+                    receipt = read_json(path)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(receipt, dict):
+                    continue
+                stage = receipt.get("blocking_stage")
+                if not stage and receipt.get("reason"):
+                    stage = f"{receipt.get('state') or ''}／{receipt['reason']}"
+                attempts = receipt.get("attempts")
+                if not stage and isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict):
+                    last = attempts[-1]
+                    stage = f"attempt {last.get('attempt')} stage={last.get('stage')}"
+                if stage:
+                    break
     lines = []
     if loop.exists():
         with open(loop, encoding="utf-8") as handle:
             lines = [line.rstrip("\n") for line in handle]
-    if since:
-        idx = 0
-        for i, line in enumerate(lines):
-            if line.startswith(since):
-                idx = i + 1
-        lines = lines[idx:]
-    if stage is None and lines:
-        # 最后一道兜底：loop.log 的收尾行常带 blocking=xxx
+    if stopped_or_unknown and not stage:
+        # 最后一道兜底：从原始日志尾部找停点，不随 --since 裁掉。
         # （``STOP attempts exhausted (2/4) blocking=reviews_vote``）。
         for line in reversed(lines[-6:]):
             hit = re.search(r"blocking=([A-Za-z0-9_]+)", line)
             if hit:
                 stage = "blocked:" + hit.group(1)
                 break
+    if since:
+        idx = 0
+        for i, line in enumerate(lines):
+            if line.startswith(since):
+                idx = i + 1
+        lines = lines[idx:]
     lines = lines[-max(1, tail):]
     if as_json:
         print(json.dumps({"task": task_id, "state": state, "stage": stage,
