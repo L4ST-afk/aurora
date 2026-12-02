@@ -7,3 +7,5 @@
 - Never commit secrets or proprietary evidence.
 - Run `python3 scripts/selftest.py` before delivery.
 
+
+<!-- pr-gate smoke -->
