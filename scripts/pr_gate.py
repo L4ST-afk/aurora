@@ -982,10 +982,7 @@ def main(argv=None) -> int:
     p_rev.add_argument("--all", action="store_true")
     p_rev.add_argument("--stack", action="store_true", help="按序累积试合，看会不会互相挤冲突")
     p_rev.add_argument("--full", action="store_true", help="末态跑全量自检（慢；多条时自动含 stack）")
-    p_rev.add_argument("--tmp-root", help="临时工作树的父目录。全量自检有两类布局敏感用例："
-                                          "① 按目录层级推根（parents[1]），须两级嵌套且路径命中"
-                                          "脱敏指纹（如含日期或 /Users/）；② host_seat 路径被"
-                                          "裸嵌进 shell 命令，⛔ 路径不能带空格。推荐 /tmp/prgate-<日期>/")
+    p_rev.add_argument("--tmp-root", help="临时工作树的父目录。全量自检的目录建议见 references/pr-gate.md。")
     p_rev.add_argument("--comment", action="store_true", help="把裁决贴回 PR")
     p_rev.add_argument("--json", action="store_true")
     p_merge = sub.add_parser("merge")

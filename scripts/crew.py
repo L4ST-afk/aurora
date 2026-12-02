@@ -232,24 +232,16 @@ def missing_roles(crew: dict | None) -> list[str]:
 
 
 def _first_token(command: str) -> str:
-    """取命令的第一个词，用来判「这个可执行文件还在不在」。
-
-    2026-11-25 修：relay 命令形如 `AUR_PROMPT="含空格与 $PWD 的长串" python3 -c '...'`。
-    旧版 `cmd.split()` 会把引号串拆碎，`$PWD` 被当首词 ⇒ 判「找不到可执行文件」。
-    先把顶层引号串整体抠掉，再取剩下的第一个词。
-    """
-    cmd = (command or "").strip()
-    if not cmd:
+    """按 shell 引号和转义读取可执行文件名，略过前置的环境变量赋值。"""
+    words = shlex.shlex(command or "", posix=True)
+    words.whitespace_split = True
+    words.commenters = ""
+    try:
+        for word in words:
+            if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word):
+                return word
+    except ValueError:  # 命令名前的引号或转义不完整
         return ""
-    spans = _top_level_quoted_spans(cmd)
-    masked = list(cmd)
-    for start, end in spans:
-        for i in range(start, end):
-            masked[i] = " "
-    for tok in "".join(masked).split():
-        if "=" in tok and not tok.startswith("-"):
-            continue
-        return tok
     return ""
 
 

@@ -5228,6 +5228,22 @@ def main():
         need_u is False and any("不可自证" in r for r in reasons_u)
         and need_b is True and any("不可用" in r for r in reasons_b)
     )
+    with tempfile.TemporaryDirectory(prefix="aurora crew ") as tool_dir:
+        reviewer = Path(tool_dir) / "reviewer"
+        reviewer.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        reviewer.chmod(0o755)
+        command = shlex.quote(str(reviewer)) + " -c 'exit 0'"
+        shallow = crewmod.probe({"captain": {"command": command}}, deep=False)["roles"]["captain"]
+        deep = crewmod.probe_role({"role": "captain", "command": "LABEL='two words' " + command})
+        total += 1; passed += test(
+            "船员探活识别含空格的程序路径和带引号的环境变量",
+            shallow.get("ok") and deep.get("ok")
+            and shallow.get("exe") == deep.get("exe") == str(reviewer),
+        )
+    total += 1; passed += test(
+        "只有环境变量或命令名引号未闭合时没有可探活程序",
+        crewmod._first_token("LABEL='two words'") == "" and crewmod._first_token("'reviewer") == "",
+    )
     # (h22) 豆包 GUI 席（2026-11-26 加，「豆包模式」）：
     #   一席一会话、档位在界面里选 ⇒ 同机可并存 Kimi Pro 与「自动」两档。
     #   ⛔ 不许拿声明的 tier 冒充当场读到的档位。
