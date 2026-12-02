@@ -19,8 +19,17 @@
     "LICENSE.txt",
     "NOTICE",
     "scripts/selftest.py",
-    "scripts/selftest-baseline.txt"
+    "scripts/selftest-baseline.txt",
+    "pr-policy.json"
   ],
+  "identities": {
+    "allow": [
+      "336877330+L4ST-afk@users.noreply.github.com",
+      "45525855+geyreal@users.noreply.github.com",
+      "wj9gygsrrm@privaterelay.appleid.com",
+      "luyu452@gmail.com"
+    ]
+  },
   "max_files": 24,
   "max_changed_lines": 900,
   "max_single_file_lines": 600,

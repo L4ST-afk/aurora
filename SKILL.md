@@ -69,7 +69,7 @@ python3 scripts/pr_gate.py merge  --repo <owner/name> --pr 18 --yes
 python3 scripts/pr_gate.py check  --root . --base origin/main   # CI 用
 ```
 
-`PASS` 可进合并队列，`HUMAN`（碰了自检脚本／`.github/`／许可）只做人工签，`BLOCK` 退回。五道闸为合入（真合一遍）、路径、体量、编译／CLI 契约、公开面（新增行里的本机路径与凭据）。`merge` 只认同 head SHA 的裁决，默认要求跑过全量自检。策略在 `pr-policy.json`，逐条口径见 [references/pr-gate.md](references/pr-gate.md)。
+`PASS` 可进合并队列，`HUMAN`（碰了自检脚本／`.github/`／许可，或**首次出现的新贡献者**）只做人工签，`BLOCK` 退回。身份闸单列：未登记的 `Co-authored-by` 联署一律 `BLOCK`（公开仓 Contributors 只从提交邮箱与联署推导，那是陌生账号被带进来的唯一口子）；新贡献者人签一次后用 `pr_gate.py trust --email …` 登记，只改白名单、不碰历史。五道闸为合入（真合一遍）、路径、体量、编译／CLI 契约、公开面（新增行里的本机路径与凭据）。`merge` 只认同 head SHA 的裁决，默认要求跑过全量自检。策略在 `pr-policy.json`，逐条口径见 [references/pr-gate.md](references/pr-gate.md)。
 
 ## 装一次，之后敲 `aurora`
 

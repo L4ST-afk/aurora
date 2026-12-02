@@ -88,6 +88,11 @@ DEFAULT_POLICY = {
     "merge_method": "squash",
     # fork 的分支不归本仓管，⛔ 不代删
     "delete_branch": False,
+    # 身份闸：公开仓的 Contributors 只由「提交邮箱」与「Co-authored-by」两处推导。
+    # 白名单只解决「这个邮箱算不算已认可」，⛔ 不是「谁能提 PR」——任何人的 PR 都进闸。
+    "identities": {
+        "allow": ["336877330+L4ST-afk@users.noreply.github.com"],
+    },
 }
 
 
@@ -216,6 +221,90 @@ def scan_leaks(diff_text) -> list:
     return out
 
 
+# 平台身份：网页编辑、squash 合并、Actions 都挂这些地址，它们不是“人”，
+# 也不是 contributor——不豁免会让每条网页提交都假红成“新面孔”。
+_PLATFORM_IDENTITIES = {
+    "noreply@github.com",
+    "actions@github.com",
+    "github-actions[bot]@users.noreply.github.com",
+    "41898282+github-actions[bot]@users.noreply.github.com",
+}
+
+
+def _is_platform(email):
+    return (email or "").strip().lower() in _PLATFORM_IDENTITIES
+
+
+def _split_identity(raw):
+    """把 `Name <mail>` 拆成 (name, mail)；没有尖括号就整串当名字。"""
+    raw = (raw or "").strip()
+    m = re.search(r"<([^>]*)>\s*$", raw)
+    if m:
+        return raw[:m.start()].strip(), m.group(1).strip()
+    return raw, ""
+
+
+def _identity_rows(root: Path, base):
+    """取比较范围内的身份：作者、提交者、以及 Co-authored-by 联署。"""
+    rng = [f"{base}..HEAD"] if base else ["HEAD~1..HEAD"]
+    rc, out, _ = git(root, "log", "--format=%x1e%h%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f"
+                     "%(trailers:key=Co-authored-by,valueonly)", *rng)
+    if rc != 0:
+        return []
+    rows, cur = [], None
+    # ⛔ 不用 splitlines()：它把 \x1e 也当行界，记录分隔符会被吃掉（首版就栽在这里）。
+    for line in out.split("\n"):
+        if line.startswith("\x1e"):
+            if cur:
+                rows.append(cur)
+            parts = line[1:].split("\x1f")
+            if len(parts) < 5:
+                cur = None
+                continue
+            cur = {"sha": parts[0], "author": (parts[1], parts[2]),
+                   "committer": (parts[3], parts[4]), "coauthors": []}
+            rest = parts[5] if len(parts) > 5 else ""
+            if rest.strip():
+                cur["coauthors"].append(rest.strip())
+        elif cur is not None and line.strip():
+            cur["coauthors"].append(line.strip())
+    if cur:
+        rows.append(cur)
+    return rows
+
+
+def scan_identities(root: Path, base, policy) -> list:
+    """身份闸：新面孔判人签，未登记的联署直接拦。
+
+    为什么只对联署下重手：Contributors 由**提交邮箱**与**Co-authored-by**推导。
+    新贡献者自己提交，署名本来就该留——人签一次后用 `trust --email` 登记即转 PASS；
+    而「人提交、机器挂联署」没有正当场景，出现即拦，那正是陌生账号混进 Contributors 的路子。
+    """
+    allow = {str(x).strip().lower()
+             for x in ((policy.get("identities") or {}).get("allow") or [])}
+    out, seen = [], set()
+    for row in _identity_rows(root, base):
+        for role in ("author", "committer"):
+            name, email = row[role]
+            key = ("id", role, (email or "").lower())
+            if _is_platform(email) or (email or "").strip().lower() in allow or key in seen:
+                continue
+            seen.add(key)
+            out.append(_findings("human", f"identity_{role}",
+                                 f"{row['sha']} 的{'作者' if role == 'author' else '提交者'}未登记："
+                                 f"{name} <{email}>；认可后 `pr_gate.py trust --email {email}`"))
+        for raw in row["coauthors"]:
+            name, email = _split_identity(raw)
+            key = ("co", (email or name).lower())
+            if _is_platform(email) or (email or "").strip().lower() in allow or key in seen:
+                continue
+            seen.add(key)
+            out.append(_findings("block", "identity_coauthor",
+                                 f"{row['sha']} 带未登记联署：{name} <{email}>；"
+                                 "外部贡献者请自己提交，⛔ 不代挂联署"))
+    return out
+
+
 def detect_special_modes(raw_diff) -> list:
     """符号链接（120000）/ 可执行位变换（100755）需人看——它们能绕过路径闸。"""
     out = []
@@ -321,6 +410,8 @@ def check_tree(root: Path, base: str | None, policy: dict, staged: bool = False)
     rc, diff_text, _ = git(root, "diff", "--unified=0", *diff_args())
     if rc == 0:
         findings.extend(scan_leaks(diff_text))
+    if not staged:
+        findings.extend(scan_identities(root, base, policy))
     findings.extend(compile_check(root, changed))
     findings.extend(cli_contract(root))
     return {
@@ -692,6 +783,35 @@ def cmd_merge(args, root: Path) -> int:
     return 0
 
 
+def cmd_trust(args, root: Path) -> int:
+    """把一次人签记进身份白名单：只改策略文件，⛔ 不碰历史、不改署名。"""
+    email = (args.email or "").strip().lower()
+    if "@" not in email:
+        print("trust: --email 不是邮箱", file=sys.stderr)
+        return 2
+    path = Path(root) / POLICY_FILENAME
+    data = {}
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            print("trust: 现有策略读不了，先修它再登记", file=sys.stderr)
+            return 1
+    ident = data.setdefault("identities", {})
+    allow = ident.setdefault("allow", [])
+    if email in [str(x).strip().lower() for x in allow]:
+        print(json.dumps({"trusted": email, "changed": False}, ensure_ascii=False))
+        return 0
+    allow.append(email)
+    human = data.setdefault("human_only_prefixes", list(DEFAULT_POLICY["human_only_prefixes"]))
+    if POLICY_FILENAME not in human:
+        human.append(POLICY_FILENAME)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"trusted": email, "changed": True, "policy": str(path)},
+                     ensure_ascii=False))
+    return 0
+
+
 def cmd_check(args, root: Path) -> int:
     policy = load_policy(root)
     result = check_tree(Path(args.root).resolve(), args.base, policy)
@@ -717,7 +837,9 @@ def _init_repo(path: Path):
 
 def selftest() -> int:
     """每条判据都要能被造坏证伪，⛔ 只测正向。"""
-    policy = dict(DEFAULT_POLICY)
+    # 夹具自己用 selftest@local 提交，得先被认作已登记——否则每条都会被身份闸判人签。
+    policy = dict(DEFAULT_POLICY, identities={"allow": [
+        "336877330+L4ST-afk@users.noreply.github.com", "selftest@local"]})
     cases = []
     tmp = Path(tempfile.mkdtemp(prefix="pr-gate-st-"))
     try:
@@ -802,7 +924,31 @@ def selftest() -> int:
         cases.append(("堆叠全量绿只升按序 PASS 的档",
                       reps[0]["tier"] == "full" and reps[1]["tier"] == "fast"
                       and reps[2]["tier"] == "fast"))
-        # 20 全量红／没跑全量，一律不升档（反向臂）
+        # 21 身份闸：新面孔只判人签，⛔ 不拒之门外（未来贡献者的入口）
+        ids = tmp / "ids"
+        _init_repo(ids)
+        (ids / "docs").mkdir()
+        (ids / "docs" / "a.md").write_text("x\n", encoding="utf-8")
+        git(ids, "add", "-A")
+        git(ids, "-c", "user.name=New Person", "-c", "user.email=new@example.org",
+            "commit", "-qm", "ext")
+        id_policy = dict(policy, identities={"allow": ["selftest@local"]})
+        cases.append(("未登记作者判人签", check_tree(ids, None, id_policy)["verdict"] == "HUMAN"))
+        # 22 身份闸：未登记联署直接拦（反向臂：Contributors 被带进陌生账号的唯一口子）
+        co = tmp / "coauth"
+        _init_repo(co)
+        (co / "docs").mkdir()
+        (co / "docs" / "b.md").write_text("y\n", encoding="utf-8")
+        git(co, "add", "-A")
+        git(co, "-c", "user.name=selftest", "-c", "user.email=selftest@local",
+            "commit", "-qm", "doc", "-m", "Co-authored-by: Stranger <stranger@example.org>")
+        cases.append(("未登记联署拦下",
+                      check_tree(co, None, id_policy)["verdict"] == "BLOCK"))
+        # 23 联署登记后即放行（trust 的语义：只改白名单，不给历史开绿灯）
+        ok_policy = dict(policy, identities={"allow": ["selftest@local", "stranger@example.org"]})
+        cases.append(("联署登记后放行",
+                      check_tree(co, None, ok_policy)["verdict"] != "BLOCK"))
+        # 24 全量红／没跑全量，一律不升档（反向臂）
         reps2 = [{"pr": 1, "verdict": "PASS", "tier": "fast"}]
         annotate_full(reps2, {"selftest": {"rc": 1}, "tree": {"verdict": "PASS"}, "order": [1]})
         annotate_full(reps2, None)
@@ -847,6 +993,8 @@ def main(argv=None) -> int:
     p_merge.add_argument("--pr", type=int, required=True)
     p_merge.add_argument("--yes", action="store_true")
     p_merge.add_argument("--allow-fast", action="store_true")
+    p_trust = sub.add_parser("trust", help="人签登记一位新贡献者（只改身份白名单）")
+    p_trust.add_argument("--email", required=True)
     p_check = sub.add_parser("check")
     p_check.add_argument("--root", default=".")
     p_check.add_argument("--base", default=None)
@@ -859,6 +1007,8 @@ def main(argv=None) -> int:
         return cmd_review(args, root)
     if args.cmd == "merge":
         return cmd_merge(args, root)
+    if args.cmd == "trust":
+        return cmd_trust(args, root)
     if args.cmd == "check":
         return cmd_check(args, root)
     parser.print_help()

@@ -9703,8 +9703,12 @@ def main():
         total += 1; passed += test(
             "PR 闸 ③ CI 只调同一判据（pr_gate.py check），不另写一份标准",
             "scripts/pr_gate.py check" in _wf and "max_files" not in _wf)
+        total += 1; passed += test(
+            "PR 闸 ④ 身份白名单在位，且改策略本身要人签（⛔ 让提交者自己放行自己）",
+            bool((_pol.get("identities") or {}).get("allow"))
+            and "pr-policy.json" in _pol["human_only_prefixes"])
     except Exception as exc:  # noqa: BLE001
-        total += 3; FAILED_NAMES.append("PR 闸用例不可用：%s" % exc)
+        total += 4; FAILED_NAMES.append("PR 闸用例不可用：%s" % exc)
 
     known, unknown = [], []
     if "--no-baseline" not in sys.argv:
