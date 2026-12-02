@@ -3725,6 +3725,63 @@ def main():
             patch_out.returncode == 0 and "@@" in patch_out.stdout
         )
 
+        diff_repo = Path(tmp) / "localized-diff"
+        tracked, staged, untracked = "周报 摘要.txt", "共有 議事録.txt", "검토 요약.txt"
+        write(diff_repo / tracked, "old\n")
+        _git_init(diff_repo)
+        git(diff_repo, "config", "core.quotePath", "true").check_returncode()
+        git(diff_repo, "config", "diff.renames", "true").check_returncode()
+        tree = diff_repo / ".aurora" / "worktrees" / "reports"
+        git(diff_repo, "worktree", "add", "--detach", "-q", str(tree), "HEAD").check_returncode()
+        allowed = [tracked, staged, untracked, "archive.txt", "seed.txt"]
+        record = {"id": "reports", "state": "ready_to_commit", "worktree": str(tree),
+                  "allowed_paths": allowed, "protected_paths": []}
+        write(diff_repo / ".aurora" / "tasks" / "reports" / "task.json", json.dumps(record))
+        write(tree / tracked, "edited line\nsecond line\n")
+        write(tree / staged, "staged line\n")
+        git(tree, "add", "--", staged).check_returncode()
+        write(tree / untracked, "one\ntwo\n")
+        write(tree / "extra.txt", "outside scope\n")
+        # 归档旧报告后用原名开新稿，Git 的 numstat 会返回包含源、目标的重命名记录。
+        git(tree, "mv", "seed.txt", "archive.txt").check_returncode()
+        write(tree / "seed.txt", "next report\n")
+
+        diff_args = ("diff", "--task", "reports")
+        preview = run(diff_repo, "--json", *diff_args)
+        paths = json.loads(preview.stdout)["changed_paths"] if preview.returncode == 0 else []
+        total += 1; passed += test(
+            "diff JSON keeps localized filenames and scope checks flag only the undeclared file",
+            paths == sorted(allowed + ["extra.txt"])
+            and aurora.scan_violations(paths, record) == [{"type": "outside_allowlist", "path": "extra.txt"}],
+        )
+        summary = run(diff_repo, *diff_args)
+        rows = [line.split(maxsplit=2) for line in summary.stdout.splitlines() if line.lstrip().startswith("+")]
+        total += 1; passed += test(
+            "diff summary reports localized line counts and preserves the rename",
+            summary.returncode == 0 and ["+2", "-1", tracked] in rows and ["+1", "-0", staged] in rows
+            and ["+2", "新文件", untracked] in rows and ["+0", "-0", "seed.txt => archive.txt"] in rows,
+        )
+        patch = run(diff_repo, *diff_args, "--patch")
+        patch_lines = patch.stdout.splitlines()
+        total += 1; passed += test(
+            "diff patch shows tracked edits and lists the original untracked filenames",
+            patch.returncode == 0 and "+edited line" in patch_lines and "+staged line" in patch_lines
+            and {line[4:] for line in patch_lines if line.startswith("#   ")} == {untracked, "extra.txt", "seed.txt"},
+        )
+
+        (tree / "extra.txt").unlink()
+        (tree / "seed.txt").unlink()
+        git(tree, "config", "diff.renames", "false").check_returncode()
+        committed = run(diff_repo, "commit", "--task", "reports", "--yes", "--no-land",
+                        env={"AURORA_MANUAL_COMMIT": "1"})
+        total += 1; passed += test(
+            "commit keeps the staged deletion and includes unstaged localized files",
+            committed.returncode == aurora.EXIT_DELIVERY_PARTIAL
+            and git(tree, "show", "HEAD:" + untracked).stdout == "one\ntwo\n"
+            and git(tree, "show", "HEAD:archive.txt").returncode == 0
+            and git(tree, "cat-file", "-e", "HEAD:seed.txt").returncode != 0,
+        )
+
         # diff 打错 id 也要给出路
         diff_typo = run(skip_repo, "diff", "--task", "nope")
         total += 1; passed += test(

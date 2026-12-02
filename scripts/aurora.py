@@ -128,13 +128,13 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def run_git(repo, *args, timeout=30):
+def run_git(repo, *args, timeout=30, text=True):
     return subprocess.run(
         ["git", *args],
         cwd=str(repo),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        text=text,
         timeout=timeout,
     )
 
@@ -4175,16 +4175,34 @@ def is_within(path, allowed_roots):
     return False
 
 
-def changed_paths(repo):
-    result = run_git(repo, "diff", "--name-only", "HEAD")
+def _git_path_list(repo, command, *args):
+    """Read Git pathnames verbatim, without quoting or text-mode newline conversion."""
+    result = run_git(repo, command, "-z", *args, text=False)
     if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip())
-    staged = run_git(repo, "diff", "--cached", "--name-only")
-    names = set(filter(None, result.stdout.splitlines()))
-    names.update(filter(None, staged.stdout.splitlines()))
-    untracked = run_git(repo, "ls-files", "--others", "--exclude-standard")
-    names.update(filter(None, untracked.stdout.splitlines()))
+        raise RuntimeError(os.fsdecode(result.stderr).strip())
+    return [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+
+
+def _untracked_paths(repo):
+    return _git_path_list(repo, "ls-files", "--others", "--exclude-standard")
+
+
+def changed_paths(repo):
+    names = set(_git_path_list(repo, "diff", "--name-only", "HEAD"))
+    names.update(_git_path_list(repo, "diff", "--cached", "--name-only"))
+    names.update(_untracked_paths(repo))
     return sorted(names)
+
+
+def _stage_changes(repo, paths):
+    # 已经暂存的删除没有可再 add 的路径；其余只暂存验过且仍有工作区改动的文件。
+    unstaged = set(_git_path_list(repo, "diff", "--name-only"))
+    unstaged.update(_untracked_paths(repo))
+    pending = [path for path in paths if path in unstaged]
+    if pending:
+        result = run_git(repo, "add", "--", *pending)
+        if result.returncode != 0:
+            raise RuntimeError(f"{repo}: {result.stderr.strip()}")
 
 
 def _sparse_scope(task, root=None):
@@ -9182,6 +9200,10 @@ def arrival_report(receipt, task, directory=None):
     lines.append("回执  evidence/result.md · evidence/receipt.json · loop.log")
     return "\n".join(lines)
 
+def _display_path(name):
+    return name if name.isprintable() else json.dumps(name)
+
+
 def diff_task(repo, task_id, patch=False, as_json=False):
     """看一张卡改了什么（2026-11-24 加）。
 
@@ -9228,32 +9250,32 @@ def diff_task(repo, task_id, patch=False, as_json=False):
     print(f"{task_id} 改了 {len(changes)} 个文件（{record.get('state')}）")
     print(f"worktree  {worktree_path}")
     print()
+    new_files = sorted(_untracked_paths(worktree_path))
+    # Git formats tracked paths for display. Keep printable localized names legible.
+    diff_args = ("-c", "core.quotePath=false", "diff", "HEAD")
     if patch:
         # --patch：完整 diff。untracked 文件 git diff 看不到，单独列出来并提示。
-        tracked = run_git(worktree_path, "diff", "HEAD", "--", *changes)
+        tracked = run_git(worktree_path, *diff_args)
         if tracked.returncode == 0 and tracked.stdout.strip():
             print(tracked.stdout.rstrip())
-        untracked = run_git(worktree_path, "ls-files", "--others", "--exclude-standard")
-        new_files = sorted(filter(None, untracked.stdout.splitlines()))
         if new_files:
             print()
             print(f"# 新增文件（git diff 不显示内容，共 {len(new_files)} 个）：")
             for name in new_files:
-                print(f"#   {name}")
+                print(f"#   {_display_path(name)}")
     else:
         # 默认：每个文件一行增删统计。--numstat 对 untracked 不生效，所以分开算。
-        stats = run_git(worktree_path, "diff", "HEAD", "--numstat", "--", *changes)
+        stats = run_git(worktree_path, *diff_args, "--numstat")
         seen = set()
         if stats.returncode == 0:
-            for line in stats.stdout.splitlines():
+            for line in stats.stdout.split("\n"):
                 parts = line.split("\t")
                 if len(parts) != 3:
                     continue
                 added, removed, name = parts
                 seen.add(name)
-                print(f"  +{added:<6} -{removed:<6} {name}")
-        untracked = run_git(worktree_path, "ls-files", "--others", "--exclude-standard")
-        for name in sorted(filter(None, untracked.stdout.splitlines())):
+                print(f"  +{added:<6} -{removed:<6} {_display_path(name)}")
+        for name in new_files:
             if name in seen:
                 continue
             line_count = 0
@@ -9261,7 +9283,7 @@ def diff_task(repo, task_id, patch=False, as_json=False):
                 line_count = len((worktree_path / name).read_text(encoding="utf-8", errors="replace").splitlines())
             except OSError:
                 pass
-            print(f"  +{line_count:<6} {'新文件':<6} {name}")
+            print(f"  +{line_count:<6} {'新文件':<6} {_display_path(name)}")
     print()
     print(f"看完整 diff：diff --task {task_id} --patch")
     return 0
@@ -9480,9 +9502,7 @@ def commit_task(repo, task_id, message=None, land=None):
                     _block_and_archive(directory, root, path, "protected_path", record)
                     raise RuntimeError(f"protected path: {path}")
             rel = [os.path.relpath(x, str(root)) for x in ch]
-            a = run_git(root, "add", "--", *rel)
-            if a.returncode != 0:
-                raise RuntimeError(f"{root}: {a.stderr.strip()}")
+            _stage_changes(root, rel)
             mf = directory / ("commit-message-%s.txt" % root.name)
             mf.write_text(body0 if body0.endswith("\n") else body0 + "\n", encoding="utf-8")
             c = run_git(root, "commit", "-F", str(mf))
@@ -9532,9 +9552,7 @@ def commit_task(repo, task_id, message=None, land=None):
             raise RuntimeError(f"protected path: {path}")
     rel_changes = [os.path.relpath(x, str(commit_root)) if os.path.isabs(x) else x
                    for x in changes]
-    add = run_git(commit_root, "add", "--", *rel_changes)
-    if add.returncode != 0:
-        raise RuntimeError(add.stderr.strip())
+    _stage_changes(commit_root, rel_changes)
     body = message or f"aurora: {record['name'] if 'name' in record else task_id}"
     # 用 -F 落临时文件传正文：`-m` 里带反引号/换行会被 shell 解释（2026-11-27 手工提交绕的坑）。
     msg_file = directory / "commit-message.txt"
