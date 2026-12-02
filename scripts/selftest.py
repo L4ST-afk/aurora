@@ -5463,7 +5463,10 @@ def main():
         p.write_text(good, encoding="utf-8")
 
         # 脱敏闸：正文塞内部指纹
-        p.write_text(good.replace("**证据**：e", "**证据**：见 " + str(LIB_ROOT)), encoding="utf-8")
+        # ⛔ 不再写 str(LIB_ROOT)：闸认的是**固定指纹**，而 LIB_ROOT 的形状随布局变——
+        # CI 上 LIB_ROOT=/home/runner/work/...，一个 /Users/ 都不含 ⇒ 闸不红 ⇒ 假红（2026-12-02 实况）。
+        # 改成用规则真正认的内部项目名，夹具不再依赖「本机绝对路径长什么样」。
+        p.write_text(good.replace("**证据**：e", "**证据**：见 天明渡Aurora 主库"), encoding="utf-8")
         ok_r, res_r = lite.run_all(base)
         red_red = any(n == "脱敏闸" and not o for n, (o, _) in res_r)
         total += 1; passed += test("check_lite: internal path turns redaction gate red", red_red)
