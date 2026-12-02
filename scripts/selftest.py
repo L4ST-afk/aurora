@@ -4768,21 +4768,21 @@ def main():
             aurora._stall_kill('sx run "做事" --json') == 3
             and aurora._stall_kill("python3 worker.py") == 0,
         )
-        _t0 = time.monotonic()
-        _st = aurora.run_command('sleep 30; sx run "做事" --json', "/tmp", 120, echo=False)
-        _st_elapsed = time.monotonic() - _t0
+        # 看门狗会采样 cwd 的落盘变化；共享临时目录里的其他写入会干扰空转用例。
+        with tempfile.TemporaryDirectory(prefix="aurora-stall-") as stall_workdir:
+            _t0 = time.monotonic()
+            _st = aurora.run_command('sleep 30; sx run "做事" --json', stall_workdir, 120, echo=False)
+            _st_elapsed = time.monotonic() - _t0
+            _writer = ('python3 -c "import time,pathlib\nfor i in range(4):\n'
+                       "    pathlib.Path('w.txt').write_text(str(i))\n"
+                       '    time.sleep(3)"; : sx run --json')
+            _wr = aurora.run_command(_writer, stall_workdir, 60, echo=False)
         total += 1; passed += test(
             "空转判死：挂死的 sx 通道在阈值后被杀，回执留 stall_timeout",
             _st.get("stall_timeout") is True
             and _st_elapsed < 30
             and "stall_timeout" in (_st.get("output") or ""),
         )
-        _tmp_w = Path(tmp) / "stallwork"
-        _tmp_w.mkdir(exist_ok=True)
-        _writer = (f'python3 -c "import time,pathlib\nfor i in range(4):\n'
-                   f'    pathlib.Path(\'{_tmp_w}/w.txt\').write_text(str(i))\n'
-                   f'    time.sleep(3)"; : sx run --json')
-        _wr = aurora.run_command(_writer, str(_tmp_w), 60, echo=False)
         total += 1; passed += test(
             "空转判死：悄悄落盘的命令不被误杀（有物证就不算空转）",
             _wr.get("ok") is True and not _wr.get("stall_timeout"),
