@@ -1958,11 +1958,12 @@ def main():
         )
         # 改动落在 worktree 之外（2026-11-27 真事故）：allowed_paths 指另一个仓 ⇒
         # worktree 恒空，「只改了允许路径」与「被测指纹」两类证据对它全瞎。
+        outside_criteria = repo.parent / "another-repo" / "criteria"
         _bo, _wo = aurora.preflight_refusals({
             "id": "out", "implementer": "host", "build_command": "true",
             "test_command": "true", "approval_policy": "none", "cost_ceiling": 1.0,
-            "allowed_paths": ["/tmp/another-repo/criteria/", "skills/"],
-        }, repo=str(LIB_ROOT))
+            "allowed_paths": [str(outside_criteria.resolve()), "skills/"],
+        }, repo=str(repo))
         total += 1; passed += test(
             "allowed_paths 出仓要警告「diff 与指纹不覆盖它」，且不拦（build/test 照样真验）",
             "allowed_paths_outside_repo" in [w.get("code") for w in _wo]
@@ -1972,7 +1973,7 @@ def main():
             "id": "in", "implementer": "host", "build_command": "true",
             "test_command": "true", "approval_policy": "none", "cost_ceiling": 1.0,
             "allowed_paths": ["skills/", "references/"],
-        }, repo=str(LIB_ROOT))
+        }, repo=str(repo))
         total += 1; passed += test(
             "仓内相对路径不算出仓（别把正常卡也报一遍）",
             "allowed_paths_outside_repo" not in [w.get("code") for w in _win],
