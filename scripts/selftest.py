@@ -7579,10 +7579,24 @@ def main():
                 "GUI --stop 真能关：起一只、关掉、进程退出",
                 _before == 1 and any(pid == _view.pid for pid, _ in _killed) and not _alive,
             )
+        # ⛔ 不再只认小写 python：macOS Framework 的解释器在进程表里叫 `Python`，
+        # 判据 `_VIEWER_PYTHON` 本就认 [Pp]ython，断言只认小写 ⇒ CI 的 macOS 必假红（2026-12-02）。
+        # 反向臂也补上：grep／shell 形态的命令行必须判不中，⛔ 只靠「长得像」放行。
         total += 1; passed += test(
             "GUI --stop 不误杀自身：_view_pids 只认解释器直跑，⛔ 认 grep/shell",
-            all("aurora_view.py" in cmd and "python" in cmd.split("aurora_view.py")[0]
+            all("aurora_view.py" in cmd
+                and "python" in cmd.split("aurora_view.py")[0].lower()
                 for _, _, cmd in _av._view_pids()),
+        )
+        _not_viewer = []
+        for _fake in ("grep aurora_view.py", "zsh -c 'python3 aurora_view.py --port 1'",
+                      "vim /tmp/aurora_view.py"):
+            _head = _av._viewer_command_tokens(_fake)[0]
+            _not_viewer.append(not _av._VIEWER_PYTHON.fullmatch(
+                __import__("os").path.basename(_head)))
+        total += 1; passed += test(
+            "GUI --stop 反向臂：grep／shell／编辑器形态的命令行判不中（⛔ 只认解释器直跑）",
+            all(_not_viewer),
         )
     except Exception as exc:  # noqa: BLE001
         total += 2; FAILED_NAMES.append("GUI --stop 不可用：%s" % exc)
