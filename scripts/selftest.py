@@ -4178,6 +4178,44 @@ def main():
         and not any(r["status"] == "maybe" for r in records[-1:])
     )
 
+    # 确认后的迟到报告留档；状态和新回执只反映当前需要待核的键。
+    confirmed_key = "daily-2026-11-25"
+    pending_key = "daily-2026-11-26"
+    late_reports = [
+        run(e_repo, "deliver", "--task", "e-card", "--key", confirmed_key, "--status", outcome, "--json")
+        for outcome in ("not_sent", "maybe")
+    ]
+    other_report = run(e_repo, "deliver", "--task", "e-card", "--key", pending_key, "--status", "maybe")
+    dirty_history = e_repo / ".aurora" / "tasks" / "e-card" / "evidence" / "delivery.json"
+    before_status = dirty_history.read_bytes()
+    delivered_status = run(e_repo, "status", "--task", "e-card", "--voice", "nautical")
+    total += 1; passed += test(
+        "late delivery outcomes stay in history without reopening a confirmed key",
+        all(report.returncode == 0 and json.loads(report.stdout).get("effective_status") == "confirmed"
+            for report in late_reports)
+        and other_report.returncode == 0 and delivered_status.returncode == 0
+        and [record["status"] for record in json.loads(before_status)["records"]
+             if record["key"] == confirmed_key] == ["maybe", "confirmed", "not_sent", "maybe"]
+        and "confirmed=1 maybe=1 not_sent=0" in delivered_status.stdout
+        and "1 条状态待核" in delivered_status.stdout
+        and f"待核 {confirmed_key}" not in delivered_status.stdout
+        and f"待核 {pending_key}" in delivered_status.stdout
+        and dirty_history.read_bytes() == before_status
+    )
+
+    import aurora as delivery_aurora
+    snapshot_path = dirty_history.with_name("delivery-snapshot.json")
+    snapshot = {"delivery_pending": [{"key": confirmed_key}]}
+    delivery_aurora.write_receipt(snapshot_path, snapshot)
+    pending_keys = [entry["key"] for entry in json.loads(snapshot_path.read_bytes())["delivery_pending"]]
+    other_confirmed = run(e_repo, "deliver", "--task", "e-card", "--key", pending_key, "--status", "confirmed")
+    delivery_aurora.write_receipt(snapshot_path, snapshot)
+    total += 1; passed += test(
+        "new receipts replace stale pending deliveries and clear resolved keys",
+        pending_keys == [pending_key] and other_confirmed.returncode == 0
+        and "delivery_pending" not in json.loads(snapshot_path.read_bytes())
+    )
+
     # A3：用户规则（卡内副本）读不到就停——⛔ 不退回默认值继续跑
     gate_card = dict(e_card, id="gate", sources=None)
     gate_card.pop("sources", None)
