@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "allow_prefixes": [
+    "scripts/",
+    "docs/",
+    "judgments/",
+    "references/",
+    "assets/",
+    "SKILL.md",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    ".gitignore"
+  ],
+  "human_only_prefixes": [
+    ".github/",
+    "LICENSE",
+    "LICENSE.txt",
+    "NOTICE",
+    "scripts/selftest.py",
+    "scripts/selftest-baseline.txt"
+  ],
+  "max_files": 24,
+  "max_changed_lines": 900,
+  "max_single_file_lines": 600,
+  "merge_method": "squash",
+  "delete_branch": false
+}

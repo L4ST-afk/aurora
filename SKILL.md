@@ -60,6 +60,17 @@ aurora verify-skill --repo <skill目录> [--report <回执.json>] [--internal]
 
 体检器默认找同级太玉洞；也可 `SKILL_AUDIT=/path/to/delivery_check.py` 指过去（指空了不回落）。找不到体检器 ⇒ 硬失败退出 2，⛔ 不留「未体检也放行」的口子。`--internal` 是本机型档：P7/P8/P10 降为「按设计不外发」，只在明确不外发时用。退出码：0 全绿／2 有硬失败或未体检／3 参数错。
 
+**外部 PR 准入闸（1.35.5）**：公开镜像仓收外部 PR 之后，「这条能不能合」不该每轮重判一次。`pr_gate.py` 把它收成三档裁决＋五道闸，判据只在一处，CI 与本地共用：
+
+```sh
+python3 scripts/pr_gate.py list   --repo <owner/name>
+python3 scripts/pr_gate.py review --repo <owner/name> --all --stack [--full]
+python3 scripts/pr_gate.py merge  --repo <owner/name> --pr 18 --yes
+python3 scripts/pr_gate.py check  --root . --base origin/main   # CI 用
+```
+
+`PASS` 可进合并队列，`HUMAN`（碰了自检脚本／`.github/`／许可）只做人工签，`BLOCK` 退回。五道闸为合入（真合一遍）、路径、体量、编译／CLI 契约、公开面（新增行里的本机路径与凭据）。`merge` 只认同 head SHA 的裁决，默认要求跑过全量自检。策略在 `pr-policy.json`，逐条口径见 [references/pr-gate.md](references/pr-gate.md)。
+
 ## 装一次，之后敲 `aurora`
 
 Mac/Linux 先装全局入口，省掉每次一长串路径：`sh scripts/install-cli.sh`（链到 `~/.local/bin/aurora`，

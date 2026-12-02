@@ -9672,6 +9672,26 @@ def main():
         _probe_labels == ["sparse", "full"] and _probe_inc_labels == ["sparse", "full"],
     )
 
+    # ── H 批（1.35.5）：外部 PR 准入闸 pr_gate 自身的可证伪性 ────────────────────
+    # 闸若只会放行，等于没有闸；每条判据都要能被造坏证伪（见 pr_gate.selftest）。
+    try:
+        import pr_gate as _pg
+        total += 1; passed += test(
+            "PR 闸 ① 判据自带反向用例全绿（占位路径不误杀／删除行不判／编译坏树必红）",
+            _pg.selftest() == 0)
+        _pol = _pg.load_policy(SKILL_ROOT)
+        total += 1; passed += test(
+            "PR 闸 ② 策略在位，人签前缀覆盖自检脚本与 .github（改门槛者不得机判放行）",
+            (SKILL_ROOT / "pr-policy.json").is_file()
+            and "scripts/selftest.py" in _pol["human_only_prefixes"]
+            and ".github/" in _pol["human_only_prefixes"])
+        _wf = (SKILL_ROOT / ".github" / "workflows" / "pr-gate.yml").read_text(encoding="utf-8")
+        total += 1; passed += test(
+            "PR 闸 ③ CI 只调同一判据（pr_gate.py check），不另写一份标准",
+            "scripts/pr_gate.py check" in _wf and "max_files" not in _wf)
+    except Exception as exc:  # noqa: BLE001
+        total += 3; FAILED_NAMES.append("PR 闸用例不可用：%s" % exc)
+
     known, unknown = [], []
     if "--no-baseline" not in sys.argv:
         try:
