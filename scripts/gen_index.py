@@ -109,7 +109,7 @@ def render(items: list[dict]) -> str:
             if KIND_CN.get(item["kind"]) != kind_cn:
                 continue
             proof = item["proof"] or "—"
-            rows.append("| [{}](judgments/{}.md) | {} | {} | {} |".format(
+            rows.append("| [{}](../judgments/{}.md) | {} | {} | {} |".format(
                 item["id"], item["id"], item["summary"], kind_cn, proof))
     return "\n".join(head + rows) + "\n"
 
