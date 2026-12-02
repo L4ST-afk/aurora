@@ -2862,20 +2862,22 @@ def _heartbeat(state_ref, stage, record_getter):
     """
     tick = _silence_tick()
     beated = 0
-    last_beat_idle = 0.0
+    last_beat = time.monotonic()
     while not state_ref.get("done"):
         time.sleep(min(1, tick / 3))
         if state_ref.get("done"):
             return
         # ⛔ 心跳**不许**回写 state_ref["last"]：那是「最后一次有输出」的时刻，
         # 心跳自己重置它，静默计时就永远是 0，静默看门狗一辈子不触发（2026-11-27 实测踩到）。
-        idle = time.monotonic() - state_ref.get("last", time.monotonic())
-        if idle - last_beat_idle < tick:
+        now = time.monotonic()
+        last_output = state_ref.get("last", now)
+        if now - max(last_output, last_beat) < tick:
             continue
-        last_beat_idle = idle
+        idle = now - last_output
+        last_beat = now
         beated += 1
-        started = state_ref.get("started") or time.monotonic()
-        elapsed = time.monotonic() - started
+        started = state_ref.get("started") or now
+        elapsed = now - started
         budget = state_ref.get("timeout")
         budget_txt = f" / 上限 {_human_dur(budget)}" if budget else ""
         quip = ""
@@ -6374,7 +6376,8 @@ def finish_output(raw, limit=8000):
     return smart_keep(raw, limit), None, None
 
 
-def run_command(command, cwd, timeout, env=None, echo=None, label=None, directory=None):
+def run_command(command, cwd, timeout, env=None, echo=None, label=None, directory=None,
+                *, heartbeat_directory=None):
     """跑一条命令，**边跑边回显**，跑完返回尾部输出。
 
     **2026-11-25 重写（用户令）**：旧版用 `proc.communicate(timeout=...)`，那是**全程阻塞**——
@@ -6388,6 +6391,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
     ⛔ 为什么回显到 stderr：`--json` 的 stdout 要留给机器读的 JSON。
 
     `echo` 传 None 时按 `AURORA_ECHO` 环境变量决定（默认开）；传 False 可关。
+    `heartbeat_directory` 可只接收心跳，不镜像子进程正文；通常心跳和正文同写 `directory`。
     """
     started = time.monotonic()
     proc = None
@@ -6503,10 +6507,11 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
         # 心跳（1.22.0）：子进程几十秒不吐字时，屏幕不能是死的。
         # ⛔ 只在 echo 开时起——关掉回显就是给脚本用的，不该混进风景。
         if echo:
-            state_ref["dir"] = str(cwd)
+            task_log_dir = heartbeat_directory if heartbeat_directory is not None else directory
+            state_ref["dir"] = task_log_dir
             threading.Thread(
                 target=_heartbeat,
-                args=(state_ref, label, _record_getter(directory)),
+                args=(state_ref, label, _record_getter(task_log_dir)),
                 daemon=True,
             ).start()
         # 轮询等：每 0.5s 看一眼「子进程还吐字吗」。静默超 AURORA_SILENCE_KILL 就先收工，
@@ -7080,7 +7085,8 @@ def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, revi
                 break
             env = stage_env(task, "panel", directory)
             env["AURORA_PANEL_SEAT"] = str(index)
-            seat = run_command(command, worktree_path, remaining, env=env)
+            seat = run_command(command, worktree_path, remaining, env=env, label="panel",
+                               heartbeat_directory=directory)
             ledger_append(directory, {
                 "at": utc_now(), "stage": "panel", "seat": index, "command": command,
                 "exit": seat.get("exit"), "ok": bool(seat.get("ok")),

@@ -4888,24 +4888,45 @@ def main():
 
     # (h14) 静默太久要吐一条阻塞日志（2026-11-25 加，用户令）。
     #       子进程自己也可能几十秒不吐字（模型在想），光流式回显不够。
-    import io as _io2
-    import contextlib as _ctx2
-    _buf2 = _io2.StringIO()
-    _prev = os.environ.get("AURORA_SILENCE_TICK")
-    os.environ["AURORA_SILENCE_TICK"] = "2"
-    try:
-        with _ctx2.redirect_stderr(_buf2):
-            aurora.run_command('sleep 4; echo 完事', "/tmp", 30, label="review")
-    finally:
-        if _prev is None:
-            os.environ.pop("AURORA_SILENCE_TICK", None)
-        else:
-            os.environ["AURORA_SILENCE_TICK"] = _prev
-    _hb = _buf2.getvalue()
-    total += 1; passed += test(
-        "a silent stage prints a hard-data heartbeat (已等／上限／静默), not just scenery",
-        "⏳" in _hb and "已等" in _hb and "上限" in _hb and "静默" in _hb and "完事" in _hb
-    )
+    from contextlib import redirect_stderr
+    with tempfile.TemporaryDirectory(prefix="aurora-heartbeat-") as heartbeat_tmp, \
+            unittest.mock.patch.dict(os.environ, {"AURORA_SILENCE_TICK": "1", "AURORA_ECHO": "1"}):
+        work = Path(heartbeat_tmp) / "worktree"
+        task_log = Path(heartbeat_tmp) / "task"
+        work.mkdir()
+        task_log.mkdir()
+        for directory in (None, task_log):
+            stream = io.StringIO()
+            quiet_command = "sleep 2; echo 完事" if directory else "sleep 3.5; echo 进度; sleep 2.4; echo 完事"
+            with redirect_stderr(stream):
+                aurora.run_command(quiet_command, work, 30, echo=True,
+                                   label="review", directory=directory)
+            heartbeat = stream.getvalue()
+            total += 1; passed += test(
+                "silent %s keeps the heartbeat on stderr and the worktree clean"
+                % ("stage" if directory else "standalone command"),
+                all(word in heartbeat for word in ("⏳ review", "已等", "上限", "静默", "完事"))
+                and not list(work.iterdir()))
+            if directory is None:
+                before, progress, after = heartbeat.partition("进度")
+                total += 1; passed += test(
+                    "a new quiet period after real output receives its own heartbeat",
+                    bool(progress) and "⏳ review" in before and "⏳ review" in after)
+        total += 1; passed += test(
+            "stage heartbeats are persisted in both task logs",
+            all((task_log / name).is_file() and "⏳ review" in (task_log / name).read_text()
+                for name in ("loop.log", "loop.jsonl")))
+        panel_task = {"id": "heartbeat-panel", "timeout_seconds": 30,
+                      "panel_commands": ['sleep 2; echo panel-observation; echo "verdict: pass"']}
+        with redirect_stderr(io.StringIO()):
+            panel = aurora.evaluate_escalation(task_log, panel_task, work, [], True, [{}], False, None)
+        total += 1; passed += test(
+            "panel heartbeats reach the task log without mirroring the seat's output there",
+            not list(work.iterdir()) and "panel-observation" in panel["panel"][0]["output"]
+            and all((task_log / name).is_file()
+                    and "⏳ panel" in (task_log / name).read_text()
+                    and "panel-observation" not in (task_log / name).read_text()
+                    for name in ("loop.log", "loop.jsonl")))
 
     # (h24) 静默看门狗（2026-11-27 晚加，用户令）：实测水手 30 分钟零输出、零改动，
     #       只能等到总超时才收场，期间日志只有风景句。现在默认 600s 不吐字就判死，
