@@ -3730,6 +3730,8 @@ def main():
         tracked, staged, untracked = "周报 摘要.txt", "共有 議事録.txt", "검토 요약.txt"
         write(diff_repo / tracked, "old\n")
         _git_init(diff_repo)
+        git(diff_repo, "config", "user.name", "Fixture Author").check_returncode()
+        git(diff_repo, "config", "user.email", "fixture@example.invalid").check_returncode()
         git(diff_repo, "config", "core.quotePath", "true").check_returncode()
         git(diff_repo, "config", "diff.renames", "true").check_returncode()
         tree = diff_repo / ".aurora" / "worktrees" / "reports"
