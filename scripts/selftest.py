@@ -3999,7 +3999,9 @@ def main():
         git(hand_repo, "add", "-A")
         git(hand_repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "seed")
         hand_card = {
-            "id": "hand", "description": "核对[周报](https://example.org/reports/weekly.csv) 和 reports/weekly.csv",
+            "id": "hand",
+            "description": ("核对[周报](https://example.org/reports/weekly.csv) 和 "
+                            "https://example.org/资料/周报，定稿.csv?src=/reports/weekly.csv"),
             "acceptance": ["跑通"],
             "allowed_paths": ["src/"], "protected_paths": [".env"],
             "implement_command": "python3 -c \"from pathlib import Path; Path('src/seed.txt').write_text('h')\"",
@@ -4024,20 +4026,22 @@ def main():
         mixed = "核对 https://example.org/reports/weekly.csv，另存[本机副本](~/reports/weekly.csv)"
         abs_card = dict(hand_card, id="hand-abs", description=mixed, protected_paths=["/Users/someone/secrets/"])
         copy_card = dict(hand_card, id="hand-copy", description=mixed)
-        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card, copy_card]}))
+        prose = "在线报表=https://example.org/reports/weekly.csv，本机副本=/tmp/reports/weekly.csv"
+        prose_card = dict(hand_card, id="hand-prose", description=prose)
+        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card, copy_card, prose_card]}))
         run(hand_repo, "init", "--file", "tasks.json")
         portable_bad = run(hand_repo, "status", "--portable")
         total += 1; passed += test(
             "status --portable names the absolute path it found",
-            "3 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
+            "4 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
             and all(f"卡 {t['id']} · .aurora/tasks.json · description" in portable_bad.stdout
-                    for t in (abs_card, copy_card))
+                    for t in (abs_card, copy_card, prose_card))
         )
         findings = json.loads(run(hand_repo, "--json", "status", "--portable").stdout)["portability"]
         total += 1; passed += test(
             "status --portable names each card sharing a mixed field once across index and leaf copies",
             [(f["task_id"], f["value"]) for f in findings if f["field"] == "description"]
-            == [("hand-abs", mixed), ("hand-copy", mixed)],
+            == [("hand-abs", mixed), ("hand-copy", mixed), ("hand-prose", prose)],
         )
         write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card]}))
 

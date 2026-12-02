@@ -1788,8 +1788,11 @@ def dry_run(repo):
 ACTIVE_STATES = {"planning", "implementing", "testing", "fixing", "reviewing"}
 # 可移植性审计时豁免的键：这些字段是**机器本地状态**，天生是绝对路径（worktree 就在本机盘上）。
 PORTABLE_EXEMPT_KEYS = {"worktree", "worktree_path", "repo"}
-# Markdown 的右括号可以结束链接，网址本身也可能带一对括号。
-WEB_URL_RE = re.compile(r"""https?://(?:[^\s<>"'`()]+|\([^\s<>"'`()]*\))+""", re.IGNORECASE)
+# 明确包裹的网址可包含中文标点；裸网址后可能直接接「，本机副本=/目录/文件」。
+WEB_URL_RE = re.compile(r"""https?://(?:[^\s<>"'`()]|\([^\s<>"'`()]*\))+""", re.IGNORECASE)
+WEB_LINK_RE = re.compile(r"<https?://[^<>\s]+>|\]\(" + WEB_URL_RE.pattern + r"(?=[\s)])", re.IGNORECASE)
+# 中文标点也可出现在网址本身，仅在其后另起本机路径或「标签=本机路径」时断开。
+PROSE_BREAK_RE = re.compile(r"\]\(|[，。；、！？：](?=(?:[\w.-]+[=:：])?(?:/|~/|[A-Za-z]:[\\/]))")
 ABS_PATH_RE = re.compile(r"""(?:^|[\s"'`=:(])(?:~/|[A-Za-z]:[\\/]|/[^\s"']+/)""")
 
 
@@ -1838,7 +1841,8 @@ def portability_audit(repo, tasks=None):
             if key in PORTABLE_EXEMPT_KEYS:
                 continue
             # 相邻 Markdown 链接的 ]( 也会引入一个独立目标，即使它前面没有空格。
-            if any(ABS_PATH_RE.search(WEB_URL_RE.sub(" ", part)) for part in value.split("](")):
+            prose = WEB_LINK_RE.sub(" ", value)
+            if any(ABS_PATH_RE.search(WEB_URL_RE.sub(" ", part)) for part in PROSE_BREAK_RE.split(prose)):
                 # 卡集与叶卡是同一卡的两份记录，不同卡要各自指出。
                 location = (task_id, key, value)
                 if location in seen:
