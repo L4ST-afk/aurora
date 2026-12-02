@@ -5896,8 +5896,9 @@ def main():
         stdout = "123 python3 aurora.py run --task demo\ufffd"
     with _patch_encoding.object(_cap_encoding.subprocess, "run", return_value=_PsResult()) as _ps_encoding:
         _cap_encoding._run_process_alive("/tmp/aurora-encoding-test", "demo")
-    test("capacity ps tolerates non-UTF-8 command lines",
-         _ps_encoding.call_args.kwargs.get("errors") == "replace")
+    total += 1; passed += test(
+        "capacity ps tolerates non-UTF-8 command lines",
+        _ps_encoding.call_args.kwargs.get("errors") == "replace")
 
     # can_skip_implement 为真 ⇒ 水手不执行，也不该先付一次深探活。
     _skip_repo = Path(tmp) / "skip-implement-probe"
@@ -9585,10 +9586,8 @@ def main():
         return 3
     import runtime_policy
     known_names = [name for name, _meta in known]
-    full_total = total - sparse_total
-    full_passed = passed - sparse_passed
     full_ledger = runtime_policy.normalize_selftest_counts(
-        full_total, full_passed,
+        total, passed,
         known=[name for name in known_names if TEST_VARIANTS.get(name, "full") == "full"],
         skipped=[name for name in SKIPPED_NAMES if TEST_VARIANTS.get(name, "full") == "full"],
         inconclusive=[name for name in INCONCLUSIVE_NAMES if TEST_VARIANTS.get(name, "full") == "full"],
