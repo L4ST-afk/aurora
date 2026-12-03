@@ -147,7 +147,7 @@ def run_git(repo, *args, timeout=30, text=True):
 
 
 def linkage_guide():
-    """同场联动（可选件）：读库根 `linkage.manifest.json` 里本船的指导口径。
+    """连读变调（同场规则互相影响，可选件）：读库根 `linkage.manifest.json` 里的指导口径。
 
     清单由使用者自己的技能库生成，本仓不生产它。这里**只读、绝不阻塞**：
     文件不在／解析失败／没这一条，一律返回 None。
@@ -8850,13 +8850,13 @@ def _run_task_locked(repo, task, from_disk, cost, resume, rework, as_json):
             run_identity = review_run_identity(task, ledger["episode"])
         task["current_run"] = run_identity
 
-        # 同场联动（可选件）：开船前读一次库根 linkage.manifest.json，记住
+        # 连读变调（可选件）：开船前读一次库根 linkage.manifest.json，记住
         # 「此刻谁在场、按谁的口径做」。**只读、绝不阻塞**；缺件照常开船，但留 degraded 痕。
         guide = linkage_guide()
         if guide is not None:
             task = dict(task)
             task["linkage"] = guide
-            log(directory, "同场联动：%d 条在场规则（%s）" % (
+            log(directory, "连读变调：%d 条同场规则（%s）" % (
                 len(guide["guide"]),
                 "；".join("%s%s" % (g.get("by"),
                                    "（缺件降级）" if g.get("degraded") else "：按口径")

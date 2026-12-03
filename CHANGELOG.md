@@ -9,7 +9,7 @@
 - **页面只开不关的收口**：自动弹浏览器只在 stdin 与 stdout 都是终端时发生（`AURORA_VIEW_OPEN` 可强制），
   agent 会话里只印地址；仓根在系统临时目录的页无人访问 15 分钟后自己退出（`AURORA_VIEW_IDLE` 可调、
   `--idle-timeout 0` 不限），且只绑 `127.0.0.1`（不与 `*:8890` 的实例抢口）；正本页不设寿命。
-- **同场联动（可选件）**：开船前读一次库根 `linkage.manifest.json` 的 `guides["aurora"]`，
+- **连读变调（同场规则互相影响）**：开船前读一次库根 `linkage.manifest.json` 的 `guides["aurora"]`，
   记住此刻同场的是谁、该按谁的口径做；读数进 `loop.log` 与 `task.json.linkage`。
   只读、不阻塞、不改裁决，缺件照常开船并留 `degraded` 痕。
 

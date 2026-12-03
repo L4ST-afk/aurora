@@ -335,7 +335,9 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 - 只在真命中时挂（路径段命中／名字命中），⛔ 不猜产出物类型；`--no-chain` 一件不挂，人写的 `skills` 优先。
 - 细则、两种关系的判据、发布流程：[references/skill-chain.md](references/skill-chain.md)。
 
-## 同场联动（可选件，2026-12-03）
+## 连读变调（同场规则互相影响，可选件，2026-12-03）
+
+名字借自语音学：相邻音节挨在一起，调值会互相牵动。这里指**同场的几个技能同时在场时，按谁的口径做会互相影响**——一个在场，另一个的判据层就要对齐。
 
 `aurora run` 进 planning 之前读一次库根 `linkage.manifest.json` 的 `guides["aurora"]`：此刻同场的是谁、该按谁的口径做。读数写进 `loop.log` 一行与 `task.json.linkage`；**只读、不阻塞、不改裁决**，缺件照常开船并留 `degraded` 痕。
 
