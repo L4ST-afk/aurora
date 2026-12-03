@@ -4190,6 +4190,59 @@ def main():
         gate_run.returncode != 0 and "hard_gate_unreadable" in (gate_run.stdout + gate_run.stderr)
     )
 
+    # 批量换索引后，原卡与游标账仍留在盘上，读写游标不应受索引换批影响。
+    replacement_cards = [dict(e_card, id=task_id) for task_id in ("source-indexed", "source-peer")]
+    write(e_repo / "tasks.json", json.dumps({"tasks": replacement_cards}))
+    replacement = run(e_repo, "init", "--file", "tasks.json")
+    source_index = e_repo / ".aurora" / "tasks.json"
+    index_before = source_index.read_bytes()
+    retained_dir = e_repo / ".aurora" / "tasks" / "e-card"
+    retained_card = retained_dir / "task.json"
+    retained_card_before = retained_card.read_bytes()
+    retained_ledger = retained_dir / "sources.json"
+    old_cursor = "2026-11-25T00:00:00Z"
+    new_cursor = "2026-11-26T00:00:00Z"
+    retained_show = run(e_repo, "sources", "--task", "e-card", "--json")
+    retained_fail = run(e_repo, "sources", "--task", "e-card", "--fail", "slack-eng", "--json")
+    retained_advance = run(e_repo, "sources", "--task", "e-card", "--ok", f"slack-eng={new_cursor}", "--json")
+    total += 1
+    passed += test(
+        "sources keeps reading and updating a card retained after a batch index replacement",
+        replacement.returncode == 0
+        and {card["id"] for card in json.loads(index_before)["tasks"]} == {"source-indexed", "source-peer"}
+        and retained_show.returncode == retained_fail.returncode == retained_advance.returncode == 0
+        and json.loads(retained_show.stdout)["sources"]["slack-eng"]["cursor"] == old_cursor
+        and json.loads(retained_fail.stdout)["sources"]["slack-eng"]["cursor"] == old_cursor
+        and bool(json.loads(retained_fail.stdout)["sources"]["slack-eng"]["last_fail"])
+        and json.loads(retained_advance.stdout)["sources"]["slack-eng"]["cursor"] == new_cursor
+        and json.loads(retained_advance.stdout)["sources"]["slack-eng"]["last_fail"] is None
+        and json.loads(retained_ledger.read_bytes())["sources"] == json.loads(retained_advance.stdout)["sources"]
+        and source_index.read_bytes() == index_before
+        and retained_card.read_bytes() == retained_card_before
+    )
+
+    # 有索引时以索引里声明的来源为准，旧卡也只能推进自己声明的来源。
+    indexed_copy = e_repo / ".aurora" / "tasks" / "source-indexed" / "task.json"
+    indexed_card = json.loads(indexed_copy.read_bytes())
+    indexed_card["sources"] = [{"name": "old-copy-only"}]
+    write(indexed_copy, json.dumps(indexed_card))
+    indexed_show = run(e_repo, "sources", "--task", "source-indexed", "--json")
+    ledger_before_rejection = retained_ledger.read_bytes()
+    retained_undeclared = run(e_repo, "sources", "--task", "e-card", "--ok", "not-declared=x")
+    unknown_sources = run(e_repo, "sources", "--task", "unknown-source-card", "--json")
+    total += 1
+    passed += test(
+        "sources keeps index precedence and refuses unknown cards and undeclared sources",
+        indexed_show.returncode == 0
+        and set(json.loads(indexed_show.stdout)["sources"]) == {"slack-eng", "gh-prs"}
+        and retained_undeclared.returncode == 2
+        and "source not declared on this card" in retained_undeclared.stderr
+        and unknown_sources.returncode == 2
+        and "task not found" in unknown_sources.stderr
+        and not (retained_dir.parent / "unknown-source-card").exists()
+        and retained_ledger.read_bytes() == ledger_before_rejection
+    )
+
     # ── F 批（1.13.0）：独立性三档 ＋ 航海语气 ──────────────────────────────
     # 核心口径：cross_vendor 才是「独立评审」；multi_session 只隔离上下文，票要打标；
     # single_model_serial 的票只作建议、不进裁决。⛔ 三档不许互相顶替。

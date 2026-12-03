@@ -10370,7 +10370,8 @@ def doctor(repo, as_json=False):
 
 
 def _load_one_task(repo, task_id):
-    """给新子命令共用：卡集里取一张卡，并确认它已经 init（有 task.json 才谈得上写状态）。"""
+    """从索引取已初始化的卡，索引缺卡时读取盘上的卡。"""
+    directory = task_dir(repo, task_id)
     _, tasks = load_tasks(repo)
     task = next((item for item in tasks if item["id"] == task_id), None)
     if task is None:
@@ -10381,7 +10382,6 @@ def _load_one_task(repo, task_id):
             f"task not found: {task_id!r}",
             fix=(f"卡集里现有这些 id：{', '.join(available)}" if available else "卡集是空的，先 init 写卡"),
         )
-    directory = task_dir(repo, task_id)
     if not (directory / "task.json").exists():
         raise AuroraError(
             f"task not initialized: {task_id}",
@@ -10396,13 +10396,7 @@ def sources_cli(repo, task_id, advance=None, fail_name=None, as_json=False):
     和 `status` 的分工：`status` 回答「这张卡跑到哪」，`sources` 回答「这些来源读到哪」。
     ⛔ 两者不互相替代——游标推进不代表这张卡的状态变了。
     """
-    _, tasks = load_tasks(repo)
-    task = next((item for item in tasks if item["id"] == task_id), None)
-    if task is None:
-        raise AuroraError(f"task not found: {task_id!r}", fix="先确认卡集里有这张卡")
-    directory = task_dir(repo, task_id)
-    if not (directory / "task.json").exists():
-        raise AuroraError(f"task not initialized: {task_id}", fix="先 `init --file <卡集.json>`")
+    task, directory = _load_one_task(repo, task_id)
     if not task.get("sources"):
         raise AuroraError(
             "这张卡没有声明 sources（没有「读到哪」这回事）",
