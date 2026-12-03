@@ -205,6 +205,32 @@ def _reserved_pid(repo, task_id):
     return None
 
 
+def _process_option(args, name):
+    """Read an option value from the flattened argument string returned by ps."""
+    option = rf"""(?:^|\s)--{name}(?:=|\s+)("[^"]*"|'[^']*'|.+?)(?=\s+--|$)"""
+    value = None
+    for match in re.finditer(option, args):
+        raw = match.group(1)
+        value = raw[1:-1] if raw[0] in "\"'" and raw[-1] == raw[0] else raw
+    return value
+
+
+def _process_cwd(pid):
+    """Return the observed process's directory, or None when it cannot be read."""
+    try:
+        if sys.platform.startswith("linux"):
+            return Path("/proc", str(pid), "cwd").readlink()
+        if sys.platform == "darwin":
+            result = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                                    capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=5, check=True)
+            return next((Path(line[1:]) for line in result.stdout.splitlines()
+                         if line.startswith("n/")), None)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _run_process_alive(repo, task_id):
     """这张卡有没有 `aurora.py run` 进程在跑。
 
@@ -229,38 +255,34 @@ def _run_process_alive(repo, task_id):
         # 占位 pid 已死且 ps 不可用：有账就按账判死；没账仍不下结论。
         return False if pid is not None else None
     tid = str(task_id)
-    repo_s = str(Path(repo).resolve())
+    current_repo = Path(repo).resolve()
+    unknown_repo = False
     for line in out.stdout.splitlines():
         line = line.strip()
-        if not line or "aurora_view.py" in line:
+        command = re.search(r"""(?:^|[\s/"'])aurora\.py["']?\s+(?:(.*?)\s+)?run\s+(--.*)$""", line)
+        if not command or _process_option(command.group(2), "task") != tid:
             continue
-        if "aurora.py" not in line or " run" not in line:
+        # --resume 进程不能把自己算成另一张在航卡。
+        run_pid = line.split(None, 1)[0]
+        if run_pid == str(os.getpid()):
             continue
-        # 卡号不是全局身份：自检／隔离仓也会跑同名卡（61128QA 实测）。
-        # 旧版先匹配 --task，导致 worktree 里的自检子进程把主仓卡判成在航；
-        # 显式 --repo 指向别仓时必须先排除，再看卡号。缺 --repo 时才按 cwd 约定
-        # 接受同卡号（脚本默认 repo=cwd），保留旧卡调用方式的兼容。
-        explicit_repo = re.search(r"(?:^|\s)--repo(?:=|\s+)(?:\"([^\"]*)\"|'([^']*)'|(\S+))", line)
-        if explicit_repo:
-            raw_repo = next((x for x in explicit_repo.groups() if x is not None), "")
-            try:
-                same_repo = str(Path(raw_repo).expanduser().resolve()) == repo_s
-            except (OSError, RuntimeError):
-                same_repo = False
-            if not same_repo:
-                continue
-        if f"--task {tid}" in line or f"--task={tid}" in line:
-            # 2026-11-29：当前进程就是这次 --resume；⛔ 把自己当另一张在航卡。
-            try:
-                line_pid = int(line.split(None, 1)[0])
-            except (ValueError, IndexError):
-                line_pid = None
-            if line_pid == os.getpid():
-                continue
+        # 同名卡可在隔离仓运行。显式传仓库时必须再核对仓库，同仓的其他卡不占本卡航道。
+        raw_repo = _process_option(command.group(1) or "", "repo")
+        if not raw_repo:
             return True
-        if repo_s and explicit_repo:
-            return True
-    return False
+        run_repo = Path(raw_repo)
+        if not run_repo.is_absolute():
+            cwd = _process_cwd(int(run_pid)) if run_pid.isdecimal() else None
+            if cwd is None:
+                unknown_repo = True
+                continue
+            run_repo = cwd / run_repo
+        try:
+            if run_repo.resolve() == current_repo:
+                return True
+        except (OSError, RuntimeError):
+            unknown_repo = True
+    return None if unknown_repo else False
 
 
 def running_cards(repo):
