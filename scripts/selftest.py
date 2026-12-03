@@ -7052,10 +7052,8 @@ def main():
             and bogus.returncode != 0 and "找不到" in bogus.stdout,
         )
 
-    if segment_enabled("parallel"):
-        # ── 1.30.9：航卡归档（intake）／卡级船员／批次门／自动串行 ────────────────
-        # 这一批的来由是用户那句「任何进入天明渡的任务，发船前都得有一张合规航卡」。
-        # ⛔ 每条都验「真拒」那一向：只测「合规的能过」等于在空域上恒真（禅院塔 §2.341）。
+    if segment_enabled("parallel") or segment_enabled("host"):
+        # 宿主席的收卡用例也需要已有两张待发卡的隔离仓库。
         inbox = repo / "inbox-repo"
         _git_init(inbox)
         (inbox / "src").mkdir(parents=True, exist_ok=True)
@@ -7076,15 +7074,18 @@ def main():
               "# 航 甲\n\n> 出处：另一会话按天明渡格式给的卡\n\n```json\n"
               + json.dumps(dict(card_base, id="甲"), ensure_ascii=False) + "\n```\n")
         ok_intake = run(inbox, "intake", "--dir", "cards", env={"AURORA_CREW_HOME": str(crew_home)})
-        index = json.loads((inbox / ".aurora" / "tasks.json").read_text(encoding="utf-8"))
-        first = (index.get("tasks") or [{}])[0] if index.get("tasks") else {}
-        total += 1; passed += test(
-            "intake 收下一张合规卡：进库、state=pending，并把出处与指纹记在卡上",
-            ok_intake.returncode == 0 and first.get("id") == "甲"
-            and (first.get("origin") or {}).get("note") == "另一会话按天明渡格式给的卡"
-            and len((first.get("origin") or {}).get("sha256") or "") == 16
-            and json.loads((inbox / ".aurora" / "tasks" / "甲" / "task.json").read_text())["state"] == "pending",
-        )
+        if segment_enabled("parallel"):
+            index = json.loads((inbox / ".aurora" / "tasks.json").read_text(encoding="utf-8"))
+            first = (index.get("tasks") or [{}])[0] if index.get("tasks") else {}
+            total += 1; passed += test(
+                "intake 收下一张合规卡：进库、state=pending，并把出处与指纹记在卡上",
+                ok_intake.returncode == 0 and first.get("id") == "甲"
+                and (first.get("origin") or {}).get("note") == "另一会话按天明渡格式给的卡"
+                and len((first.get("origin") or {}).get("sha256") or "") == 16
+                and json.loads((inbox / ".aurora" / "tasks" / "甲" / "task.json").read_text())["state"] == "pending",
+            )
+        else:
+            ok_intake.check_returncode()
 
         # 写卡默认不指定角色：收卡与 dry-run 用全局默认解析，且不把默认值写回卡面。
         inherited = dict(card_base, id="继承")
@@ -7093,21 +7094,24 @@ def main():
         write(cards_dir / "继承.md", json.dumps(inherited, ensure_ascii=False))
         inherited_intake = run(inbox, "intake", "--file", "cards/继承.md",
                                env={"AURORA_CREW_HOME": str(crew_home)})
-        if inherited_intake.returncode != 0:
-            print("DIAG inherited_intake", inherited_intake.returncode,
-                  inherited_intake.stdout[-2000:], inherited_intake.stderr[-2000:])
-        inherited_card = json.loads(
-            (inbox / ".aurora" / "tasks" / "继承" / "task.json").read_text())
-        inherited_dry = run(inbox, "dry-run", env={"AURORA_CREW_HOME": str(crew_home)})
-        total += 1; passed += test(
-            "写卡角色默认空缺：收卡继承全局，预检不误拒，卡面不固化默认命令",
-            inherited_intake.returncode == 0
-            and "implement_command" not in inherited_card
-            and "review_commands" not in inherited_card
-            and "sailor_model" not in inherited_card
-            and "adapter_missing" not in inherited_dry.stdout + inherited_dry.stderr
-            and "reviews_never_pass" not in inherited_dry.stdout + inherited_dry.stderr,
-        )
+        if segment_enabled("parallel"):
+            if inherited_intake.returncode != 0:
+                print("DIAG inherited_intake", inherited_intake.returncode,
+                      inherited_intake.stdout[-2000:], inherited_intake.stderr[-2000:])
+            inherited_card = json.loads(
+                (inbox / ".aurora" / "tasks" / "继承" / "task.json").read_text())
+            inherited_dry = run(inbox, "dry-run", env={"AURORA_CREW_HOME": str(crew_home)})
+            total += 1; passed += test(
+                "写卡角色默认空缺：收卡继承全局，预检不误拒，卡面不固化默认命令",
+                inherited_intake.returncode == 0
+                and "implement_command" not in inherited_card
+                and "review_commands" not in inherited_card
+                and "sailor_model" not in inherited_card
+                and "adapter_missing" not in inherited_dry.stdout + inherited_dry.stderr
+                and "reviews_never_pass" not in inherited_dry.stdout + inherited_dry.stderr,
+            )
+        else:
+            inherited_intake.check_returncode()
 
         import crew as role_crew
 
@@ -7119,9 +7123,12 @@ def main():
                     f"--reviewer-id {shlex.quote(reviewer_id)}")
 
         captain_vote = reviewer_flag_command("captain-host")
+        captain_fixture = {"command": captain_vote, "model": {"provider": "host", "model": "captain"}}
+
+    if segment_enabled("parallel"):
         mate_vote = reviewer_flag_command("mate-cli-m31flash")
         majority_defaults = {
-            "captain": {"command": captain_vote, "model": {"provider": "host", "model": "captain"}},
+            "captain": captain_fixture,
             "mate": {"command": mate_vote, "model": {"provider": "api", "model": "mate"}},
             "second_mate": {"command": "second-cmd", "model": {"provider": "api", "model": "second"}},
         }
@@ -7230,7 +7237,7 @@ def main():
         #   ② 探活不能报「命令为空」——它本来就不跑命令；
         #   ③ 继承到卡上要落 implementer=host，⛔ 不写 implement_command。
         host_sailor = role_crew.host_sailor_slot("selftest")
-        host_crew = {"sailor": host_sailor, "captain": majority_defaults["captain"]}
+        host_crew = {"sailor": host_sailor, "captain": captain_fixture}
         total += 1; passed += test(
             "水手＝宿主：无命令不算必填角色未定",
             role_crew.missing_roles(host_crew) == [],
