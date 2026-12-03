@@ -984,6 +984,139 @@ def _multi_repo_commit_probe(root):
     return checks
 
 
+def _run_terminal_guard_probe(root, aurora_script=AURORA):
+    repo = root / "repo"
+    _git_init(repo)
+    store = repo / ".aurora"
+    running_started, running_done = root / "running-started", root / "running-done"
+    test_ready = root / "test-ready"
+
+    def python_command(code):
+        return "{} -c {}".format(shlex.quote(sys.executable), shlex.quote(code))
+
+    def card(task_id, implementation="", check=""):
+        return {
+            "id": task_id, "description": "本地状态门测试", "acceptance": ["写出 product.txt"],
+            "allowed_paths": ["product.txt"], "protected_paths": [], "max_attempts": 2,
+            "timeout_seconds": 15, "approval_policy": "none", "review_commands": [],
+            "exclusive": True, "cost_ceiling": 1,
+            "implement_command": python_command(
+                "from pathlib import Path; " + implementation + "Path('product.txt').write_text('done')"),
+            "build_command": python_command("from pathlib import Path; assert Path('product.txt').is_file()"),
+            "test_command": python_command(
+                "from pathlib import Path; " + check + "assert Path('product.txt').read_text() == 'done'"),
+        }
+
+    source = root / "cards.json"
+    running_code = (
+        "import time; Path(%r).touch(); deadline = time.monotonic() + 12\n"
+        "while not Path(%r).is_file() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        "assert Path(%r).is_file(); "
+        % (str(running_started), str(running_done), str(running_done))
+    )
+    cards = [card(task_id) for task_id in ("cost", "hold", "rework")]
+    cards.extend(card(task_id, check="assert 'timeout=600'; ") for task_id in ("committed", "cancelled"))
+    cards.append(card("running", implementation=running_code))
+    cards.append(card("resume", check="assert Path(%r).is_file(); " % str(test_ready)))
+    write(source, json.dumps({"tasks": cards}))
+    silent_bin = root / "silent-bin"
+    silent = silent_bin / "osascript"
+    write(silent, "#!/bin/sh\nexit 0\n")
+    silent.chmod(0o700)
+    env = {k: v for k, v in os.environ.items() if k not in _LAUNCH_IDENTITY_ENV}
+    env.update(AURORA_CREW_HOME=str(root / "crew"), AURORA_NOTIFY_CMD="",
+               AURORA_VIEW="0", AURORA_FORCE_ALL="0", AURORA_NO_AUTOCLEAN="1",
+               PATH=str(silent_bin) + os.pathsep + env.get("PATH", ""))
+
+    def command(*options):
+        return [sys.executable, "-B", str(aurora_script), "--repo", str(repo), *options]
+
+    def cli(*options):
+        return subprocess.run(command(*options), env=env, capture_output=True, text=True, timeout=25)
+
+    def task_dir(task_id):
+        return store / "tasks" / task_id
+
+    def task_state(task_id):
+        result = cli("status", "--task", task_id, "--json")
+        result.check_returncode()
+        return json.loads(result.stdout)["state"]
+
+    def snapshot(task_id):
+        directory = task_dir(task_id)
+        paths = (directory / "task.json", directory / "evidence" / "receipt.json",
+                 directory / "evidence" / "result.md", directory / "ledger.json", store / "tasks.json")
+        return [path.read_bytes() if path.is_file() else None for path in paths]
+
+    def run_card(task_id, *options):
+        return cli("run", "--task", task_id, "--no-view", "--json", *options)
+
+    assert cli("init", "--file", str(source)).returncode == 0
+    for task_id in ("cost", "hold", "rework"):
+        first = run_card(task_id)
+        assert first.returncode == 0 and bool(json.loads(first.stdout)["fingerprint"]), first.stderr
+
+    cost_before = snapshot("cost")
+    cost = run_card("cost", "--cost", "2")
+    cost_preserved = (cost.returncode == 8 and "state_gate" in cost.stderr
+                      and task_state("cost") == "ready_to_commit" and snapshot("cost") == cost_before)
+    assert cli("hold", "--task", "hold", "--reason", "isolated fixture").returncode == 0
+    hold_before = snapshot("hold")
+    held = run_card("hold")
+    hold_preserved = (held.returncode == 8 and "state_gate" in held.stderr
+                      and task_state("hold") == "ready_to_commit" and snapshot("hold") == hold_before)
+
+    terminal_ok = True
+    for task_id in ("committed", "cancelled"):
+        path = task_dir(task_id) / "task.json"
+        terminal = json.loads(path.read_text(encoding="utf-8"))
+        terminal.update(state=task_id, evidence={"fingerprint": "preserved"})
+        write(path, json.dumps(terminal))
+        write(task_dir(task_id) / "evidence" / "receipt.json", json.dumps(terminal["evidence"]))
+        before = snapshot(task_id)
+        rejected = run_card(task_id, "--resume", "--rework", "--cost", "2")
+        terminal_ok = (terminal_ok and rejected.returncode == 8 and "state_gate" in rejected.stderr
+                       and task_state(task_id) == task_id and snapshot(task_id) == before)
+
+    child = subprocess.Popen(command("run", "--task", "running", "--no-view", "--json"), env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 8
+        while not running_started.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert running_started.is_file(), "first CLI never entered its local implementation"
+        assert cli("hold", "--task", "running", "--reason", "isolated fixture").returncode == 0
+        running_before = snapshot("running")
+        concurrent = run_card("running")
+        running_preserved = (concurrent.returncode == 7 and "run_locked" in concurrent.stderr
+                             and snapshot("running") == running_before)
+        running_done.touch()
+        child_out, child_error = child.communicate(timeout=15)
+    finally:
+        running_done.touch()
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    assert child.returncode == 0, child_error
+    assert json.loads(child_out)["state"] == "ready_to_commit"
+
+    stopped = run_card("resume")
+    assert stopped.returncode != 0 and task_state("resume") == "stuck"
+    test_ready.touch()
+    resumed = run_card("resume", "--resume")
+    reworked = run_card("rework", "--rework")
+    return [
+        ("待签字卡重复发船遇超额时保留回执与指纹", cost_preserved),
+        ("待签字卡重复发船遇停航时保留回执与指纹", hold_preserved),
+        ("已提交或取消的卡不被重新发船或自动升卡改写", terminal_ok),
+        ("同卡在航时第二个发船器即使命中停航也只返回 run_locked", running_preserved),
+        ("合法续跑和显式重做仍能到待签字",
+         resumed.returncode == reworked.returncode == 0
+         and task_state("resume") == task_state("rework") == "ready_to_commit"),
+    ]
+
+
 def _filelock_roundtrip(repo):
     """跨平台锁的往返：拿到 → 别人拿不到 → 放掉 → 别人拿得到。
 
@@ -1669,6 +1802,11 @@ def main():
         finally:
             aurora.filelock.release(held)
         total += 1; passed += test("concurrent run is refused by lock", locked.returncode != 0 and "run_locked" in locked.stderr)
+        if segment_enabled("aurora"):
+            with tempfile.TemporaryDirectory(prefix="aurora-run-state-") as terminal_tmp:
+                terminal_checks = _run_terminal_guard_probe(Path(terminal_tmp))
+            for name, ok in terminal_checks:
+                total += 1; passed += test(name, ok)
 
         goal_fail_task = dict(base, id="goalfail", goal="目标可见", goal_check="python3 -c \"import sys; sys.exit(1)\"")
         write(repo / "tasks.json", json.dumps({"tasks": [goal_fail_task]}))
