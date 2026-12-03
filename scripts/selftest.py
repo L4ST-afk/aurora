@@ -2825,6 +2825,26 @@ def main():
             "没有 test_groups 的卡 test_groups_command 返回 None（⛔ 不凭空造命令）",
             aurora.test_groups_command({"id": "x", "test_command": "true"}) is None,
         )
+        _grouped_selftest = aurora.test_groups_command({"test_groups": [
+            {"name": "selftest", "cmd": ["python3", "scripts/selftest.py"], "tier": "fast"},
+        ]})
+        total += 1; passed += test(
+            "自动选段只追加到未主动选段的直接 selftest 命令",
+            all(aurora._uses_automatic_selftest_segments(command) for command in (
+                "python3 scripts/selftest.py",
+                "/usr/bin/python3.11 -B -u '/repo #1 with spaces/scripts/selftest.py'",
+                "./scripts/selftest.py",
+            ))
+            and not any(aurora._uses_automatic_selftest_segments(command) for command in (
+                _grouped_selftest,
+                "python3 scripts/selftest.py --only usage",
+                "python3 scripts/selftest.py --only-changed scripts/fake_model.py",
+                "python3 scripts/selftest.py && true",
+                "python3 scripts/selftest.py # an existing comment",
+                "sh -c 'python3 scripts/selftest.py'",
+                "python3 -c 'print(\"scripts/selftest.py\")'",
+            )),
+        )
         # 真跑一遍编排器：fast 全过 + slow 红 ⇒ 整体 rc=1（合取，不是投票）
         _tg_run = subprocess.run(
             aurora.test_groups_command({"id": "tg", "test_groups": [
