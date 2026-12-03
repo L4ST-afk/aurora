@@ -342,6 +342,7 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 `aurora run` 进 planning 之前读一次库根 `linkage.manifest.json` 的 `guides["aurora"]`：此刻同场的是谁、该按谁的口径做。读数写进 `loop.log` 一行与 `task.json.linkage`；**只读、不阻塞、不改裁决**，缺件照常开船并留 `degraded` 痕。
 
 - 清单由使用者自己的技能库生成，本仓不生产它，⛔ 不许把别处的规则表抄进来。
+- 清单在哪儿找：`AURORA_LIBRARY=<库根>` 显式指定优先；没给就从本脚本所在目录逐级向上找第一个 `linkage.manifest.json`。⛔ 按目录深度硬退几级——正本 `skills/<skill>/scripts/` 与镜像 `<repo>/scripts/` 深度不同，退固定级数只会恒读空，或读到隔壁库的清单。
 - 单件环境（只有本仓、库根没有清单）自动跳过——读到「跳过」就是降级态，⛔ 当失败。
 - 阻塞式联动（等谁、等多久）**另开航卡**；本件只按口径做，⛔ 拿它卡住发船。
 
