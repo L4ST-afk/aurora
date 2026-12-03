@@ -6325,6 +6325,29 @@ def _release_test_gate(handle):
         pass
 
 
+def _uses_automatic_selftest_segments(command):
+    """只向直接执行的 selftest.py 追加选段参数。"""
+    if "\n" in command:
+        return False
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        argv = list(lexer)
+    except ValueError:
+        return False
+    if not argv or any(arg and (arg.startswith("#") or not arg.strip(lexer.punctuation_chars)) for arg in argv):
+        return False
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(argv[0]).name):
+        argv = argv[1:]
+        while argv and argv[0] in {"-B", "-u", "-I", "-E", "-s", "-S", "-O", "-OO"}:
+            argv = argv[1:]
+        if argv[:1] == ["--"]:
+            argv = argv[1:]
+    return bool(argv) and Path(argv[0]).name == "selftest.py" and not any(
+        arg.partition("=")[0] in {"--only", "--only-changed"} for arg in argv[1:])
+
+
 def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
                       deadline=None, extra_env=None, reviewer_id=None):
     """跑一条外部命令并记一条账本（丙批）。"""
@@ -6381,15 +6404,15 @@ def run_stage_command(directory, task, stage, command, cwd, counts_toward_ready,
                     event="rebase_target_not_yet_produced")
                 _REBASE_MISSING_TARGETS.clear()
             # ── 分段测试（2026-12-02，教师令「改完再开船又要全量，堵塞严重」）──────
-            # 只给「跑的是 selftest.py」的 test 阶段加 `--only-changed`：
-            # 按改动选段，段内断言一条不少。⛔ 不给其他命令乱加参数。
+            # 直接执行 selftest.py 才传 `--only-changed`。测试组编排器和 shell 包装
+            # 各自处理自己的参数。
             #
             # 2026-12-02 降级：分段隔离实测有 **15 处跨段依赖**（段 A 用段 B 赋值的变量），
             # 靠补默认值修不完，需要一层「共享夹具」——那是重构。
             # ⇒ 默认**关闭**，只有 `AURORA_SELFTEST_SEGMENTS=1` 才启用。
             # 默认行为与旧版一致（全量），⛔ 不把未验证的隔离当默认。
-            if (stage == "test" and "selftest.py" in command and "--only" not in command
-                    and os.environ.get("AURORA_SELFTEST_SEGMENTS") == "1"):
+            if (stage == "test" and os.environ.get("AURORA_SELFTEST_SEGMENTS") == "1"
+                    and _uses_automatic_selftest_segments(command)):
                 _seg_changes = changed_paths(env["AURORA_WORKTREE"]) or []
                 if _seg_changes:
                     command = command + " --only-changed " + " ".join(
