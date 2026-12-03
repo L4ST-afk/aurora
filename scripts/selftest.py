@@ -9596,6 +9596,30 @@ def main():
             _pt_sample["processes"] == [] and "mem_avail_mb" in _pt_sample
             and "interaction" in _pt_sample and "disk_free_mb" in _pt_sample,
         )
+        _vm = ("vm_stat",)
+        _sysctl = ("sysctl", "-n", "hw.pagesize")
+        _header = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        _pages = "Pages free: 32.\nPages inactive: 24.\nPages speculative: 8.\nPages active: 600.\n"
+        _memory_cases = [
+            ("沙盒禁用 sysctl 时使用 vm_stat 表头", _header + _pages, None,
+             (1.0, "vm_stat"), [_vm]),
+            ("表头缺失时回退 sysctl", _pages, "4096", (0.25, "vm_stat"), [_vm, _sysctl]),
+            ("页大小表头无效时回退 sysctl", _header.replace("16384", "0") + _pages,
+             "4096", (0.25, "vm_stat"), [_vm, _sysctl]),
+            ("两路页大小均缺失时报告未知", _pages, None, (None, "unreadable"), [_vm, _sysctl]),
+            ("无可用页数时报告未知", _header + "Pages active: 600.\n", None,
+             (None, "unreadable"), [_vm]),
+            ("vm_stat 不可读时报告未知", None, "4096", (None, "unreadable"), [_vm]),
+        ]
+        for _name, _vm_text, _sysctl_text, _expected, _commands in _memory_cases:
+            _outputs = {_vm: _vm_text, _sysctl: _sysctl_text}
+            with unittest.mock.patch.object(_patrol.sys, "platform", "darwin"), \
+                 unittest.mock.patch.object(_patrol, "_run", side_effect=lambda cmd: _outputs[tuple(cmd)]) as _read:
+                _actual = _patrol._memory_mb()
+            total += 1; passed += test(
+                "轻巡狩 macOS：" + _name,
+                _actual == _expected and [tuple(call.args[0]) for call in _read.call_args_list] == _commands,
+            )
         (_pt_repo / ".aurora" / "lane-reservations.json").write_text(json.dumps({
             "reservations": [{"task_id": "dead", "pid": 999999,
                               "created_at": time.time() - 3600}]}), encoding="utf-8")
@@ -9635,7 +9659,7 @@ def main():
             and json.loads(run(repo, "patrol", "--json").stdout)["read_only"] is True,
         )
     except Exception as exc:  # noqa: BLE001
-        total += 6; FAILED_NAMES.extend(["内置轻巡狩不可用：%s" % exc] * 6)
+        total += 12; FAILED_NAMES.extend(["内置轻巡狩不可用：%s" % exc] * 12)
 
     # (h27zz) 更表与部署表与可执行轻巡狩。
     try:
