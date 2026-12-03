@@ -1547,7 +1547,7 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
         label = str(path)
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             refused.append((label, "读不出文件：{}".format(exc)))
             continue
         try:
@@ -1583,6 +1583,10 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
                     refused.append((label, "id「{}」已在库（state={}）；改 id，或对 pending 卡加 --force 重收"
                                     .format(task_id, prior_state)))
                 continue
+        try:
+            source_file = str(path.relative_to(repo))
+        except ValueError:
+            source_file = label
         chain = []
         if not no_chain:
             chain, _root = chain_for(card)
@@ -1591,7 +1595,7 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
         if not dry:
             card["vessel"] = allocate_vessel(repo, card)
         card["origin"] = {
-            "file": str(path.relative_to(repo)) if str(path).startswith(str(repo)) else str(path),
+            "file": source_file,
             "note": note,
             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
             "ingested_at": utc_now(),

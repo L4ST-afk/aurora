@@ -7387,6 +7387,29 @@ def main():
             and not (empty_inbox / ".aurora").exists(),
         )
 
+        external_card = empty_inbox.resolve().with_name(empty_inbox.name + "-incoming") / "外卡.json"
+        write(external_card, json.dumps(dict(card_base, id="outside-card")))
+        external_preview = run(empty_inbox, "intake", "--file", str(external_card), "--dry-run",
+                               "--no-chain", env=dry_env)
+        total += 1; passed += test(
+            "仓外同前缀路径的卡正常预览且不建库",
+            external_preview.returncode == 0 and str(external_card) in external_preview.stdout
+            and not (empty_inbox / ".aurora").exists(),
+        )
+        bad_encoding = empty_inbox / "坏编码.json"
+        bad_encoding.write_bytes(b"\xff")
+        mixed_input = run(empty_inbox, "intake", "--file", "乙.md", "--file", bad_encoding.name,
+                          "--file", str(external_card), "--no-chain", env=dry_env)
+        mixed_index = empty_inbox / ".aurora" / "tasks.json"
+        mixed_cards = json.loads(mixed_index.read_text(encoding="utf-8"))["tasks"] if mixed_index.exists() else []
+        total += 1; passed += test(
+            "收卡批次只拒非 UTF-8 文件，仓内相对来源和仓外绝对来源均能入库",
+            mixed_input.returncode == 1 and "读不出文件" in mixed_input.stderr
+            and bad_encoding.name in mixed_input.stderr
+            and {card["id"]: card["origin"]["file"] for card in mixed_cards}
+            == {"乙": "乙.md", "outside-card": str(external_card)},
+        )
+
         intake_store = inbox / ".aurora"
         before_dry = {path: path.read_bytes() for path in intake_store.rglob("*") if path.is_file()}
         previews = [run(inbox, "intake", "--file", "cards/乙.md", "--dry-run", env=dry_env)
