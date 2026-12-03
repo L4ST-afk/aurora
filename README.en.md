@@ -1,12 +1,14 @@
 # Tianmingdu Aurora
 
+[中文](README.md) · English
+
 > 🔴 **Beta | 1.35.3-beta | Known bugs — do not treat as stable.**
 > This release folds the "sailing discipline" into the engine and is being validated on the author's own machines first. The main chain (worktree → implement → build/test → dual review → stop at `ready_to_commit`) works,
 > but edge cases are still shaking out — notably sparse checkout, review-channel degradation, and preemption when several overnight runs share one host.
 > Before pointing it at your real repository: run one full chain in a scratch repo (`aurora status` → `aurora run --task`) and confirm the sign-off gate and receipts behave as you expect.
 > Issues are welcome. We would rather publish slowly than pretend this is stable.
 
-<img src="assets/cover.jpg" alt="Tianmingdu Aurora — a copperplate night-voyage engraving: a red crescent and gold star-glints in a star-swirled sky, the white-hulled steamer Minzhu with a red flag on an ink-blue sea, giant AURORA and Tianmingdu lettering showing through the water, four lines of verse at lower right" width="720">
+<img src="docs/cover.jpg" alt="Tianmingdu Aurora — a copperplate night-voyage engraving: a red crescent and gold star-glints in a star-swirled sky, the white-hulled steamer Minzhu with a red flag on an ink-blue sea, giant AURORA and Tianmingdu lettering showing through the water, four lines of verse at lower right" width="720">
 
 > 午发麻行，夜入溟沧；
 > 雾深迷向，塔影为航；
@@ -17,7 +19,9 @@
 > 汽笛三响，长夜相将；
 > 天明十六铺，东海已渡港。
 
-Long-horizon execution skill: continues implementation, testing, fixing, and review across sessions overnight, pausing each round for your sign-off. Constraints come from the acceptance commands you put on the card and a manual commit gate, not model self-discipline.
+> **In one line**: A resumable long-horizon workbench for controlled engineering tasks — implementation, tests, fixes and review continue across sessions overnight, stopping at `ready_to_commit` for your signature.
+> **When you need it**: You want an agent to run a chain of changes overnight, and you need proof, rollback, and a hard stop before anything lands.
+> **Start here**: `python3 scripts/aurora.py status`; beta — run one full chain in a scratch repo first, not your real one.
 
 ## Voyage Origin
 
@@ -196,4 +200,4 @@ This tool maintains strict engineering restraint and transparency; keep the foll
 
 ## License
 
-Apache License 2.0. See `LICENSE.txt` and `NOTICE`.
+Apache License 2.0. See `LICENSE` and `NOTICE`.

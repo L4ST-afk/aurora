@@ -16,7 +16,6 @@
   "human_only_prefixes": [
     ".github/",
     "LICENSE",
-    "LICENSE.txt",
     "NOTICE",
     "scripts/selftest.py",
     "scripts/selftest-baseline.txt",
