@@ -11253,57 +11253,57 @@ def main():
         except Exception as exc:  # noqa: BLE001
             total += 9; FAILED_NAMES.append("用量账／假模型用例不可用：%s" % exc)
 
-        known, unknown = [], []
-        if "--no-baseline" not in sys.argv:
-            try:
-                known, unknown = apply_baseline(FAILED_NAMES, load_baseline(BASELINE))
-            except ValueError as exc:
-                print("BASELINE_ERROR " + str(exc))
-                return 1
-        else:
-            unknown = list(FAILED_NAMES)
-        for name, meta in known:
-            print("KNOWN {} :: {} :: 复查 {}".format(name, meta["why"], meta["review"]))
-        for name in unknown:
-            print("UNFIXED " + name)
-        if unknown:
-            # 2026-11-28 加（丹恒简评建议）：UNFIXED 有两个来源分不清——
-            # ① 本轮改坏的回归；② 前人没登记的漏网（简评里的 7 条 commit 红就是这种）。
-            # 给评审者一句话点破：稳定复现的去修、别登记；只有偶发（看机器心情）才登记。
-            print("UNFIXED {} 条：既可能是本轮改坏的回归，也可能是前人没登记的漏网——"
-                  "⛔ 别想当然，两条都要查（稳定复现去修别登记，偶发才登记）".format(len(unknown)))
-        finished_fingerprint = source_fingerprint()
-        print("SELFTEST_SOURCE_FINAL " + finished_fingerprint)
-        if started_fingerprint != finished_fingerprint:
-            print("INCONCLUSIVE tested_fingerprint_drift：自检期间被测源码／文档改变；"
-                  "本轮不代表任何确定版本，⛔ 不拿它证明当前树", file=sys.stderr)
-            return 3
-        import runtime_policy
-        known_names = [name for name, _meta in known]
-        # full 段计数器本就不含 sparse（见 variant_ledgers 口径①）；⛔ 不再减 sparse。
-        full_ledger, sparse_ledger = variant_ledgers(
-            total, passed, sparse_total, sparse_passed,
-            known_full=[name for name in known_names if TEST_VARIANTS.get(name, "full") == "full"],
-            known_sparse=[name for name in known_names if TEST_VARIANTS.get(name) == "sparse"],
-            skipped_records=SKIPPED_RECORDS,
-            inconclusive_records=INCONCLUSIVE_RECORDS,
-            source_hash=started_fingerprint,
-        )
-        effective = full_ledger["effective_passed"] + sparse_ledger["effective_passed"]
-        effective_total = full_ledger["effective_total"] + sparse_ledger["effective_total"]
-        print("CORE {}/{}".format(effective, effective_total))
-        print("VARIANTS full={}/{} sparse={}/{}".format(
-            full_ledger["effective_passed"], full_ledger["effective_total"],
-            sparse_ledger["effective_passed"], sparse_ledger["effective_total"]))
-        print("KNOWN {} SKIPPED {} INCONCLUSIVE {}".format(
-            len(known), len(SKIPPED_NAMES), len(INCONCLUSIVE_NAMES)))
-        print(f"SUMMARY {effective}/{effective_total}")
-        if known:
-            print("BASELINE {} 条已知红（scripts/selftest-baseline.txt：登记不等于允许烂着）".format(len(known)))
-        if (INCONCLUSIVE_NAMES or full_ledger["status"] == "INCONCLUSIVE"
-                or sparse_ledger["status"] == "INCONCLUSIVE"):
-            return 3
-        return 0 if not unknown else 1
+    known, unknown = [], []
+    if "--no-baseline" not in sys.argv:
+        try:
+            known, unknown = apply_baseline(FAILED_NAMES, load_baseline(BASELINE))
+        except ValueError as exc:
+            print("BASELINE_ERROR " + str(exc))
+            return 1
+    else:
+        unknown = list(FAILED_NAMES)
+    for name, meta in known:
+        print("KNOWN {} :: {} :: 复查 {}".format(name, meta["why"], meta["review"]))
+    for name in unknown:
+        print("UNFIXED " + name)
+    if unknown:
+        # 2026-11-28 加（丹恒简评建议）：UNFIXED 有两个来源分不清——
+        # ① 本轮改坏的回归；② 前人没登记的漏网（简评里的 7 条 commit 红就是这种）。
+        # 给评审者一句话点破：稳定复现的去修、别登记；只有偶发（看机器心情）才登记。
+        print("UNFIXED {} 条：既可能是本轮改坏的回归，也可能是前人没登记的漏网——"
+              "⛔ 别想当然，两条都要查（稳定复现去修别登记，偶发才登记）".format(len(unknown)))
+    finished_fingerprint = source_fingerprint()
+    print("SELFTEST_SOURCE_FINAL " + finished_fingerprint)
+    if started_fingerprint != finished_fingerprint:
+        print("INCONCLUSIVE tested_fingerprint_drift：自检期间被测源码／文档改变；"
+              "本轮不代表任何确定版本，⛔ 不拿它证明当前树", file=sys.stderr)
+        return 3
+    import runtime_policy
+    known_names = [name for name, _meta in known]
+    # full 段计数器本就不含 sparse（见 variant_ledgers 口径①）；⛔ 不再减 sparse。
+    full_ledger, sparse_ledger = variant_ledgers(
+        total, passed, sparse_total, sparse_passed,
+        known_full=[name for name in known_names if TEST_VARIANTS.get(name, "full") == "full"],
+        known_sparse=[name for name in known_names if TEST_VARIANTS.get(name) == "sparse"],
+        skipped_records=SKIPPED_RECORDS,
+        inconclusive_records=INCONCLUSIVE_RECORDS,
+        source_hash=started_fingerprint,
+    )
+    effective = full_ledger["effective_passed"] + sparse_ledger["effective_passed"]
+    effective_total = full_ledger["effective_total"] + sparse_ledger["effective_total"]
+    print("CORE {}/{}".format(effective, effective_total))
+    print("VARIANTS full={}/{} sparse={}/{}".format(
+        full_ledger["effective_passed"], full_ledger["effective_total"],
+        sparse_ledger["effective_passed"], sparse_ledger["effective_total"]))
+    print("KNOWN {} SKIPPED {} INCONCLUSIVE {}".format(
+        len(known), len(SKIPPED_NAMES), len(INCONCLUSIVE_NAMES)))
+    print(f"SUMMARY {effective}/{effective_total}")
+    if known:
+        print("BASELINE {} 条已知红（scripts/selftest-baseline.txt：登记不等于允许烂着）".format(len(known)))
+    if (INCONCLUSIVE_NAMES or full_ledger["status"] == "INCONCLUSIVE"
+            or sparse_ledger["status"] == "INCONCLUSIVE"):
+        return 3
+    return 0 if not unknown else 1
 
 
 def _segment_lock_path(segments, *, manual):
