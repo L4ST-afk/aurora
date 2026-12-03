@@ -128,13 +128,13 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def run_git(repo, *args, timeout=30):
+def run_git(repo, *args, timeout=30, text=True):
     return subprocess.run(
         ["git", *args],
         cwd=str(repo),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        text=text,
         timeout=timeout,
     )
 
@@ -474,6 +474,13 @@ def card_from_disk(repo, task_id):
     return record if isinstance(record, dict) and record.get("id") == task_id else None
 
 
+def indexed_cards(path):
+    if not path.exists():
+        return {}
+    return {str(item["id"]): item for item in read_json(path).get("tasks") or []
+            if isinstance(item, dict) and item.get("id")}
+
+
 def load_all_cards(repo, source=None):
     """索引 ∪ 盘上，按 id 去重（索引优先，盘上补缺）。
 
@@ -482,15 +489,10 @@ def load_all_cards(repo, source=None):
     两边并起来，⛔ 不会因为索引陈旧就静默漏卡，也⛔ 不会因为盘上多一个坏目录就多出一张卡。
     """
     index_path = Path(repo) / DEFAULT_STORE / ("tasks.json" if not source else source)
-    by_id = {}
-    if index_path.exists():
-        try:
-            body = read_json(index_path)
-            for item in body.get("tasks") or []:
-                if isinstance(item, dict) and item.get("id"):
-                    by_id[str(item["id"])] = item
-        except (OSError, ValueError):
-            pass
+    try:
+        by_id = indexed_cards(index_path)
+    except (OSError, ValueError):
+        by_id = {}
     for record in cards_on_disk(repo):
         by_id.setdefault(str(record["id"]), record)
     return [by_id[key] for key in sorted(by_id)]
@@ -1165,7 +1167,25 @@ def watch_task(repo, task_id, pid=None, follow=False, interval=5.0):
         time.sleep(interval)
 
 
-def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clear_worktree=False):
+def preserve_execution_overrides(record, task, prior, previous_declaration, *, extra_fields=()):
+    """声明可更新，叶卡上单独调整过的执行配置继续使用。"""
+    declared = previous_declaration or {}
+    # 索引缺卡时会从叶卡补回整条运行记录。这种副本无法证明字段来自原声明。
+    if "state" in declared and "updated_at" in declared:
+        declared = {}
+    for field in ("implement_command", "fix_command", "sailor_model") + extra_fields:
+        if field not in prior:
+            continue
+        # 更新声明时只替换仍与旧索引声明一致的值；省略即恢复船员默认。
+        if field in declared and prior[field] == declared[field]:
+            if task.get(field) is None:
+                record.pop(field, None)
+        else:
+            record[field] = prior[field]
+
+
+def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clear_worktree=False,
+              *, previous_declaration=None):
     directory = task_dir(repo, task["id"])
     directory.mkdir(parents=True, exist_ok=True)
     # ⛔ **盘上 per-task 是真源，索引只补缺**（2026-11-28 实测）：
@@ -1184,12 +1204,9 @@ def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clea
             prior = {}
     record = dict(prior)
     record.update({k: v for k, v in task.items() if v is not None})
-    # 换席／修命令是盘上卡的人工推进，不是索引声明的覆盖目标。
-    # run_task 已把这三项从盘上并入 task；save_task 再把索引旧值盖回来，
-    # 就会出现「本轮读了新卡，planning 一保存又回旧命令」的自覆盖。
-    for _field in ("implement_command", "fix_command", "sailor_model", "voyage_code"):
-        if _field in prior:
-            record[_field] = prior[_field]
+    preserve_execution_overrides(record, task, prior, previous_declaration)
+    if "voyage_code" in prior:
+        record["voyage_code"] = prior["voyage_code"]
     record["id"] = task["id"]
     record["state"] = state
     record["updated_at"] = utc_now()
@@ -1287,10 +1304,11 @@ def init(repo, source, force=False):
     # 已在库的卡：以**盘上** `tasks/<id>/task.json` 为准（state／evidence 的真源就在那里），
     # 索引只用来补「盘上没但索引里有」的条目。⛔ 反过来用索引当 prior，会把 state／evidence
     # 当成「本来就没有」而静默抹掉——那正是 D1 要防的病，只是换了个入口。
-    existing = {}
-    for record in load_all_cards(repo):
-        if isinstance(record, dict) and record.get("id"):
-            existing[str(record["id"])] = record
+    try:
+        declarations = indexed_cards(store / "tasks.json")
+    except (OSError, ValueError):
+        declarations = {}
+    existing = dict(declarations)
     for record in cards_on_disk(repo):
         if isinstance(record, dict) and record.get("id"):
             existing[str(record["id"])] = record
@@ -1311,7 +1329,7 @@ def init(repo, source, force=False):
                 warned_new.append((task_id, "；".join(
                     "{}：{}".format(item["code"], item["detail"]) for item in blocking)))
             fresh.append(task_id)
-            merged.append(task)
+            merged.append(dict(task))
             continue
         # 已在库：先看它现在到底跑到哪了（以 per-task task.json 为准）。
         try:
@@ -1320,7 +1338,7 @@ def init(repo, source, force=False):
             prior_state = "unknown"
         if force and prior_state == "pending":
             retaken.append(task_id)
-            merged.append(task)
+            merged.append(dict(task))
             continue
         # 保留航行史，只把卡定义更新过去；⛔ 不碰 state／evidence／origin／worktree／branch。
         record = dict(task)
@@ -1328,29 +1346,33 @@ def init(repo, source, force=False):
                       "updated_at", "vessel", "voyage_code", "current_run"):
             if field in prior:
                 record[field] = prior[field]
+        # 已开航的工作树由 Git 实际创建，刷新声明不能改写它的模式和范围。
+        extra_overrides = ()
+        if prior_state != "pending":
+            for field in ("worktree_mode", "worktree_sparse_scope"):
+                task.pop(field, None)  # 索引只记声明，续跑从叶卡读取实际选择。
+                if field in prior:
+                    record[field] = prior[field]
+                else:
+                    record.pop(field, None)
+            extra_overrides = ("max_attempts",)
+        preserve_execution_overrides(record, task, prior, declarations.get(task_id),
+                                     extra_fields=extra_overrides)
+        if "origin" in prior:
+            task["origin"] = prior["origin"]
         kept.append((task_id, prior_state))
         merged.append(record)
 
-    # 单卡更新保留未参与卡；多卡卡集仍按「这份卡集就是索引」替换。
-    # 两条语义分开：修一张卡不该删其它卡，整批铺卡也不该把旧卡偷偷带回来。
-    if len(tasks) == 1:
-        by_id = {}
-        for prior in existing.values():
-            if isinstance(prior, dict) and prior.get("id"):
-                by_id[str(prior["id"])] = prior
-        for task in merged:
-            by_id[str(task["id"])] = task
-        merged = [by_id[key] for key in sorted(by_id)]
-    write_json(store / "tasks.json", {"tasks": merged})
+    # 先更新参与卡的叶记录，最后发布声明。中途重试仍能读到原声明。
     for task in merged:
-        task_id = str(task.get("id"))
-        if task_id in fresh:
+        task_id = str(task["id"])
+        if task_id in retaken:
+            save_task(repo, task, "pending", previous_declaration=declarations.get(task_id))
+            declarations[task_id] = task
+        elif task_id in fresh:
             task["vessel"] = allocate_vessel(repo, task)
             save_task(repo, task, "pending")
-        elif task_id in retaken:
-            save_task(repo, task, "pending")
         else:
-            # 已航卡：原样写回（state 从 task.json 读回，evidence 等字段已在 record 里）。
             directory = task_dir(repo, task_id)
             if (directory / "task.json").exists():
                 if not task.get("voyage_code"):
@@ -1358,6 +1380,19 @@ def init(repo, source, force=False):
                 write_json(directory / "task.json", task)
             else:
                 save_task(repo, task, task.get("state") or "pending")
+
+    # 单卡保留其它声明，缺项才从叶卡补回；整批铺卡的索引仍按原文件替换。
+    index_tasks = tasks
+    if len(tasks) == 1:
+        by_id = dict(existing)
+        by_id.update(declarations)
+        by_id[str(tasks[0]["id"])] = tasks[0]
+        index_tasks = [by_id[key] for key in sorted(by_id)]
+        if not retaken:
+            for card in index_tasks:
+                if not (task_dir(repo, card["id"]) / "task.json").exists():
+                    save_task(repo, dict(card), card.get("state") or "pending")
+    write_json(store / "tasks.json", {"tasks": index_tasks})
 
     if kept:
         detail = "、".join("{}（{}）".format(tid, st) for tid, st in kept)
@@ -1464,16 +1499,12 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
       3. id 撞了不覆盖：已存在的卡只有在 pending 且给了 --force 时才替。
     """
     store_file = repo / DEFAULT_STORE / "tasks.json"
-    existing = {}
-    if store_file.exists():
-        try:
-            data = json.loads(store_file.read_text(encoding="utf-8"))
-            for item in data.get("tasks") or []:
-                if isinstance(item, dict) and item.get("id"):
-                    existing[str(item["id"])] = item
-        except (OSError, json.JSONDecodeError) as exc:
-            raise AuroraError("{} 读不出来：{}".format(store_file, exc),
-                              fix="先修好 .aurora/tasks.json（或从备份恢复），⛔ 不要在半坏的索引上收卡")
+    try:
+        declarations = indexed_cards(store_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AuroraError("{} 读不出来：{}".format(store_file, exc),
+                          fix="先修好 .aurora/tasks.json（或从备份恢复），⛔ 不要在半坏的索引上收卡")
+    existing = dict(declarations)
     # 索引 ∪ 盘上（2026-11-27）：收卡时写回的是 `existing`，如果只从索引起手，
     # 索引里已经掉了的卡会被这次重写**再丢一次**（病灶见 `cards_on_disk` 记的那三张）。
     orphaned = 0
@@ -1549,7 +1580,8 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
         return 0 if not refused else 1
 
     for task_id, card, warned in accepted:
-        save_task(repo, card, "pending")
+        save_task(repo, card, "pending", previous_declaration=declarations.get(task_id) if force else None)
+        declarations[task_id] = card
         print("收 {}  ← {}{}".format(task_id, card["origin"]["note"] or card["origin"]["file"],
                                      "" if not warned else "（{} 条预检警告）".format(warned)))
         for item in card.get("skills") or []:
@@ -1788,20 +1820,27 @@ def dry_run(repo):
 ACTIVE_STATES = {"planning", "implementing", "testing", "fixing", "reviewing"}
 # 可移植性审计时豁免的键：这些字段是**机器本地状态**，天生是绝对路径（worktree 就在本机盘上）。
 PORTABLE_EXEMPT_KEYS = {"worktree", "worktree_path", "repo"}
-ABS_PATH_RE = re.compile(r"(^|[\s\"'=:(])/(?:[A-Za-z0-9._~-]+|[^\s\"']+)/")
-WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+# 明确包裹的网址可包含中文标点；裸网址后可能直接接「，本机副本=/目录/文件」。
+WEB_URL_RE = re.compile(r"""https?://(?:[^\s<>"'`()]|\([^\s<>"'`()]*\))+""", re.IGNORECASE)
+WEB_LINK_RE = re.compile(r"<https?://[^<>\s]+>|\]\(" + WEB_URL_RE.pattern + r"(?=[\s)])", re.IGNORECASE)
+# 中文标点也可出现在网址本身，仅在其后另起本机路径或「标签=本机路径」时断开。
+PROSE_BREAK_RE = re.compile(r"\]\(|[，。；、！？：](?=(?:[\w.-]+[=:：])?(?:/|~/|[A-Za-z]:[\\/]))")
+ABS_PATH_RE = re.compile(r"""(?:^|[\s"'`=:(])(?:~/|[A-Za-z]:[\\/]|/[^\s"']+/)""")
 
 
-def _walk_strings(obj, key=None):
-    """遍历 JSON 里的字符串，带上一层键名（审计要知道是哪个字段写的绝对路径）。"""
+def _walk_strings(obj, key=None, task_id=None, *, index=False):
+    """遍历审计字段，索引顶层的 tasks 列表按卡标记来源。"""
     if isinstance(obj, dict):
         for k, v in obj.items():
-            yield from _walk_strings(v, k)
+            yield from _walk_strings(v, k, task_id, index=index and k == "tasks" and isinstance(v, list))
     elif isinstance(obj, list):
         for item in obj:
-            yield from _walk_strings(item, key)
+            owner = task_id
+            if index and isinstance(item, dict) and isinstance(item.get("id"), str):
+                owner = item["id"] or None
+            yield from _walk_strings(item, key, owner)
     elif isinstance(obj, str):
-        yield key, obj
+        yield task_id, key, obj
 
 
 def portability_audit(repo, tasks=None):
@@ -1813,6 +1852,7 @@ def portability_audit(repo, tasks=None):
     ⚠️ 这是审计，不是门禁：`run` 不会因为它拒跑（老仓库里带绝对路径的旧卡照常能用）。
     """
     findings = []
+    seen = set()
     store = repo / DEFAULT_STORE
     card_files = []
     if (store / "tasks.json").exists():
@@ -1821,21 +1861,26 @@ def portability_audit(repo, tasks=None):
     if tasks_root.exists():
         card_files.extend(sorted(p for p in tasks_root.glob("*/task.json")))
     for path in card_files:
+        is_index = path == store / "tasks.json"
+        leaf_id = None if is_index else path.parent.name
         try:
             data = read_json(path)
         except (json.JSONDecodeError, OSError):
-            findings.append({"file": str(path.relative_to(repo)), "field": None,
+            findings.append({"file": str(path.relative_to(repo)), "field": None, "task_id": leaf_id,
                              "value": "<无法解析>", "why": "文件读不出来，搬走也带不动"})
             continue
-        for key, value in _walk_strings(data):
+        for task_id, key, value in _walk_strings(data, task_id=leaf_id, index=is_index):
             if key in PORTABLE_EXEMPT_KEYS:
                 continue
-            if value.startswith("~/") or ABS_PATH_RE.search(value) or WIN_ABS_RE.match(value):
-                # 同一条禁忌路径会同时出现在卡集与每张卡的副本里——报一次就够，
-                # ⛔ 别让「2 处」这种重复计数把真问题淹掉（改一条卡集是唯一修法）。
-                if any(item["field"] == key and item["value"] == value for item in findings):
+            # 相邻 Markdown 链接的 ]( 也会引入一个独立目标，即使它前面没有空格。
+            prose = WEB_LINK_RE.sub(" ", value)
+            if any(ABS_PATH_RE.search(WEB_URL_RE.sub(" ", part)) for part in PROSE_BREAK_RE.split(prose)):
+                # 卡集与叶卡是同一卡的两份记录，不同卡要各自指出。
+                location = (task_id, key, value)
+                if location in seen:
                     continue
-                findings.append({"file": str(path.relative_to(repo)), "field": key,
+                seen.add(location)
+                findings.append({"file": str(path.relative_to(repo)), "field": key, "task_id": task_id,
                                  "value": value, "why": "绝对路径：换目录／换机器后失效"})
     return findings
 
@@ -2862,20 +2907,22 @@ def _heartbeat(state_ref, stage, record_getter):
     """
     tick = _silence_tick()
     beated = 0
-    last_beat_idle = 0.0
+    last_beat = time.monotonic()
     while not state_ref.get("done"):
         time.sleep(min(1, tick / 3))
         if state_ref.get("done"):
             return
         # ⛔ 心跳**不许**回写 state_ref["last"]：那是「最后一次有输出」的时刻，
         # 心跳自己重置它，静默计时就永远是 0，静默看门狗一辈子不触发（2026-11-27 实测踩到）。
-        idle = time.monotonic() - state_ref.get("last", time.monotonic())
-        if idle - last_beat_idle < tick:
+        now = time.monotonic()
+        last_output = state_ref.get("last", now)
+        if now - max(last_output, last_beat) < tick:
             continue
-        last_beat_idle = idle
+        idle = now - last_output
+        last_beat = now
         beated += 1
-        started = state_ref.get("started") or time.monotonic()
-        elapsed = time.monotonic() - started
+        started = state_ref.get("started") or now
+        elapsed = now - started
         budget = state_ref.get("timeout")
         budget_txt = f" / 上限 {_human_dur(budget)}" if budget else ""
         quip = ""
@@ -3773,7 +3820,8 @@ def status_all(repo, as_json=False, stale_days=7, portable=False, voice=None, qu
         else:
             print(f"可移植性  {len(findings)} 处绝对路径（搬走前先改相对路径）")
             for item in findings:
-                print(f"  {item['file']} · {item['field']}：{item['value'][:60]}")
+                owner = f"卡 {item['task_id']} · " if item["task_id"] else ""
+                print(f"  {owner}{item['file']} · {item['field']}：{item['value'][:60]}")
         if not records:
             return 0
         print()
@@ -4176,16 +4224,35 @@ def is_within(path, allowed_roots):
     return False
 
 
-def changed_paths(repo):
-    result = run_git(repo, "diff", "--name-only", "HEAD")
+def _git_path_list(repo, command, *args):
+    """Read Git pathnames verbatim, without quoting or text-mode newline conversion."""
+    result = run_git(repo, command, "-z", *args, text=False)
     if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip())
-    staged = run_git(repo, "diff", "--cached", "--name-only")
-    names = set(filter(None, result.stdout.splitlines()))
-    names.update(filter(None, staged.stdout.splitlines()))
-    untracked = run_git(repo, "ls-files", "--others", "--exclude-standard")
-    names.update(filter(None, untracked.stdout.splitlines()))
+        raise RuntimeError(os.fsdecode(result.stderr).strip())
+    return [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+
+
+def _untracked_paths(repo):
+    return _git_path_list(repo, "ls-files", "--others", "--exclude-standard")
+
+
+def changed_paths(repo):
+    # 清单列出改名的源和目标；人读 diff 仍按 Git 设置显示重命名。
+    names = set(_git_path_list(repo, "diff", "--no-renames", "--name-only", "HEAD"))
+    names.update(_git_path_list(repo, "diff", "--cached", "--no-renames", "--name-only"))
+    names.update(_untracked_paths(repo))
     return sorted(names)
+
+
+def _stage_changes(repo, paths):
+    # 已经暂存的删除没有可再 add 的路径；其余只暂存验过且仍有工作区改动的文件。
+    unstaged = set(_git_path_list(repo, "diff", "--name-only"))
+    unstaged.update(_untracked_paths(repo))
+    pending = [path for path in paths if path in unstaged]
+    if pending:
+        result = run_git(repo, "add", "--", *pending)
+        if result.returncode != 0:
+            raise RuntimeError(f"{repo}: {result.stderr.strip()}")
 
 
 def _sparse_scope(task, root=None):
@@ -5798,16 +5865,16 @@ def waiting_host_summary(directory, task, vote_set, cwd=None):
     if gaps:
         lines.append("缺口  %d 条：%s" % (len(gaps), "；".join(str(x)[:100] for x in gaps[:3])))
     lines.append("证据  evidence/result.draft.md · evidence/ledger.jsonl · evidence/waiting.md")
-    host_seat = Path(__file__).resolve().with_name("host_seat.py")
     script = Path(__file__).resolve()
-    lines.append("签字  AURORA_REPO=%s AURORA_TASK_ID=%s python3 %s --role captain "
-                 "--reviewer-id captain-host --sign pass --reason \"逐条核过验收与证据\""
-                 % (Path(directory).parents[2], task["id"], host_seat))
-    lines.append("续跑  python3 %s --repo %s run --task %s --resume"
-                 % (script, Path(directory).parents[2], task["id"]))
-    lines.append("提交  AURORA_MANUAL_COMMIT=1 python3 %s --repo %s commit --task %s --yes"
-                 "  # 默认接入正本；--no-land 可只留分支"
-                 % (script, Path(directory).parents[2], task["id"]))
+    repo_arg = shlex.quote(str(Path(directory).parents[2]))
+    task_arg = shlex.quote(task["id"])
+    host_seat = shlex.quote(str(script.with_name("host_seat.py")))
+    cli = f"python3 {shlex.quote(str(script))} --repo {repo_arg}"
+    lines.append(f"签字  AURORA_REPO={repo_arg} AURORA_TASK_ID={task_arg} python3 {host_seat} --role captain "
+                 "--reviewer-id captain-host --sign pass --reason \"逐条核过验收与证据\"")
+    lines.append(f"续跑  {cli} run --task {task_arg} --resume")
+    lines.append(f"提交  AURORA_MANUAL_COMMIT=1 {cli} commit --task {task_arg} --yes"
+                 "  # 默认接入正本；--no-land 可只留分支")
     report = "\n".join(lines)
     try:
         (Path(directory) / "evidence" / "waiting.md").write_text(report + "\n", encoding="utf-8")
@@ -6369,7 +6436,8 @@ def finish_output(raw, limit=8000):
     return smart_keep(raw, limit), None, None
 
 
-def run_command(command, cwd, timeout, env=None, echo=None, label=None, directory=None):
+def run_command(command, cwd, timeout, env=None, echo=None, label=None, directory=None,
+                *, heartbeat_directory=None):
     """跑一条命令，**边跑边回显**，跑完返回尾部输出。
 
     **2026-11-25 重写（用户令）**：旧版用 `proc.communicate(timeout=...)`，那是**全程阻塞**——
@@ -6383,6 +6451,7 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
     ⛔ 为什么回显到 stderr：`--json` 的 stdout 要留给机器读的 JSON。
 
     `echo` 传 None 时按 `AURORA_ECHO` 环境变量决定（默认开）；传 False 可关。
+    `heartbeat_directory` 可只接收心跳，不镜像子进程正文；通常心跳和正文同写 `directory`。
     """
     started = time.monotonic()
     proc = None
@@ -6498,10 +6567,11 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
         # 心跳（1.22.0）：子进程几十秒不吐字时，屏幕不能是死的。
         # ⛔ 只在 echo 开时起——关掉回显就是给脚本用的，不该混进风景。
         if echo:
-            state_ref["dir"] = str(cwd)
+            task_log_dir = heartbeat_directory if heartbeat_directory is not None else directory
+            state_ref["dir"] = task_log_dir
             threading.Thread(
                 target=_heartbeat,
-                args=(state_ref, label, _record_getter(directory)),
+                args=(state_ref, label, _record_getter(task_log_dir)),
                 daemon=True,
             ).start()
         # 轮询等：每 0.5s 看一眼「子进程还吐字吗」。静默超 AURORA_SILENCE_KILL 就先收工，
@@ -7075,7 +7145,8 @@ def evaluate_escalation(directory, task, worktree_path, attempts, tests_ok, revi
                 break
             env = stage_env(task, "panel", directory)
             env["AURORA_PANEL_SEAT"] = str(index)
-            seat = run_command(command, worktree_path, remaining, env=env)
+            seat = run_command(command, worktree_path, remaining, env=env, label="panel",
+                               heartbeat_directory=directory)
             ledger_append(directory, {
                 "at": utc_now(), "stage": "panel", "seat": index, "command": command,
                 "exit": seat.get("exit"), "ok": bool(seat.get("ok")),
@@ -8297,25 +8368,20 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                     # 票要记「我评的是哪一版」。否则评审跑完、worktree 又被改过，
                     # 回执里看不出这张票评的是旧内容还是新内容——退出码对不上账。
                     reviewed_fp = worktree_fingerprint(worktree_path)
-                    for command in task.get("review_commands", []):
-                        review_results.append({
-                            "command": command,
-                            "reviewed_fingerprint": reviewed_fp,
-                            "result": run_stage_command(directory, task, "review", command, worktree_path,
-                                                        counts_toward_ready=True, deadline=deadline),
-                        })
                     normalized_votes = []
                     _legacy_reviewer_ids = task.get("reviewer_ids") or []
                     _legacy_models = task.get("reviewer_models") or []
-                    for index, item in enumerate(review_results):
+                    for index, command in enumerate(task.get("review_commands", [])):
+                        result = run_stage_command(directory, task, "review", command, worktree_path,
+                                                   counts_toward_ready=True, deadline=deadline)
                         reviewer_id = (_legacy_reviewer_ids[index]
                                        if index < len(_legacy_reviewer_ids) else None)
                         expected = model_pair(_legacy_models[index]) if index < len(_legacy_models) else None
                         normalized = review_policy.normalize_vote(
                             {
                                 "reviewer_id": reviewer_id,
-                                "output": item["result"].get("output"),
-                                "result": item["result"],
+                                "output": result.get("output"),
+                                "result": result,
                                 "evidence_fingerprint": reviewed_fp,
                             },
                             reviewer_ids=_legacy_reviewer_ids or None,
@@ -8326,8 +8392,12 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                             independence_policy=task.get("independence_policy", "cross_vendor"),
                             current_evidence_fingerprint=reviewed_fp,
                         )
-                        item["normalized_vote"] = normalized
+                        review_results.append({"command": command, "reviewed_fingerprint": reviewed_fp,
+                                               "result": result, "normalized_vote": normalized})
                         normalized_votes.append(normalized)
+                        if "waiting_host_signature" in (normalized["verdict"], normalized["status"]):
+                            emit_waiting_host_summary(directory, task, {
+                                "votes": normalized_votes, "evidence_fingerprint": reviewed_fp})
                     legacy_decision = review_policy.decide_review(
                         normalized_votes,
                         registered_reviewers=len(normalized_votes),
@@ -9195,6 +9265,10 @@ def arrival_report(receipt, task, directory=None):
     lines.append("回执  evidence/result.md · evidence/receipt.json · loop.log")
     return "\n".join(lines)
 
+def _display_path(name):
+    return name if name.isprintable() else json.dumps(name)
+
+
 def diff_task(repo, task_id, patch=False, as_json=False):
     """看一张卡改了什么（2026-11-24 加）。
 
@@ -9241,32 +9315,32 @@ def diff_task(repo, task_id, patch=False, as_json=False):
     print(f"{task_id} 改了 {len(changes)} 个文件（{record.get('state')}）")
     print(f"worktree  {worktree_path}")
     print()
+    new_files = sorted(_untracked_paths(worktree_path))
+    # Git formats tracked paths for display. Keep printable localized names legible.
+    diff_args = ("-c", "core.quotePath=false", "diff", "HEAD")
     if patch:
         # --patch：完整 diff。untracked 文件 git diff 看不到，单独列出来并提示。
-        tracked = run_git(worktree_path, "diff", "HEAD", "--", *changes)
+        tracked = run_git(worktree_path, *diff_args)
         if tracked.returncode == 0 and tracked.stdout.strip():
             print(tracked.stdout.rstrip())
-        untracked = run_git(worktree_path, "ls-files", "--others", "--exclude-standard")
-        new_files = sorted(filter(None, untracked.stdout.splitlines()))
         if new_files:
             print()
             print(f"# 新增文件（git diff 不显示内容，共 {len(new_files)} 个）：")
             for name in new_files:
-                print(f"#   {name}")
+                print(f"#   {_display_path(name)}")
     else:
         # 默认：每个文件一行增删统计。--numstat 对 untracked 不生效，所以分开算。
-        stats = run_git(worktree_path, "diff", "HEAD", "--numstat", "--", *changes)
+        stats = run_git(worktree_path, *diff_args, "--numstat")
         seen = set()
         if stats.returncode == 0:
-            for line in stats.stdout.splitlines():
+            for line in stats.stdout.split("\n"):
                 parts = line.split("\t")
                 if len(parts) != 3:
                     continue
                 added, removed, name = parts
                 seen.add(name)
-                print(f"  +{added:<6} -{removed:<6} {name}")
-        untracked = run_git(worktree_path, "ls-files", "--others", "--exclude-standard")
-        for name in sorted(filter(None, untracked.stdout.splitlines())):
+                print(f"  +{added:<6} -{removed:<6} {_display_path(name)}")
+        for name in new_files:
             if name in seen:
                 continue
             line_count = 0
@@ -9274,7 +9348,7 @@ def diff_task(repo, task_id, patch=False, as_json=False):
                 line_count = len((worktree_path / name).read_text(encoding="utf-8", errors="replace").splitlines())
             except OSError:
                 pass
-            print(f"  +{line_count:<6} {'新文件':<6} {name}")
+            print(f"  +{line_count:<6} {'新文件':<6} {_display_path(name)}")
     print()
     print(f"看完整 diff：diff --task {task_id} --patch")
     return 0
@@ -9493,9 +9567,7 @@ def commit_task(repo, task_id, message=None, land=None):
                     _block_and_archive(directory, root, path, "protected_path", record)
                     raise RuntimeError(f"protected path: {path}")
             rel = [os.path.relpath(x, str(root)) for x in ch]
-            a = run_git(root, "add", "--", *rel)
-            if a.returncode != 0:
-                raise RuntimeError(f"{root}: {a.stderr.strip()}")
+            _stage_changes(root, rel)
             mf = directory / ("commit-message-%s.txt" % root.name)
             mf.write_text(body0 if body0.endswith("\n") else body0 + "\n", encoding="utf-8")
             c = run_git(root, "commit", "-F", str(mf))
@@ -9545,9 +9617,7 @@ def commit_task(repo, task_id, message=None, land=None):
             raise RuntimeError(f"protected path: {path}")
     rel_changes = [os.path.relpath(x, str(commit_root)) if os.path.isabs(x) else x
                    for x in changes]
-    add = run_git(commit_root, "add", "--", *rel_changes)
-    if add.returncode != 0:
-        raise RuntimeError(add.stderr.strip())
+    _stage_changes(commit_root, rel_changes)
     body = message or f"aurora: {record['name'] if 'name' in record else task_id}"
     # 用 -F 落临时文件传正文：`-m` 里带反引号/换行会被 shell 解释（2026-11-27 手工提交绕的坑）。
     msg_file = directory / "commit-message.txt"

@@ -242,6 +242,76 @@ def _git_init(repo):
     git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init")
 
 
+def _pending_replacement_probe(repo, entry, template, crew_home):
+    _git_init(repo)
+    source = repo / "report.json"
+    leaf = repo / ".aurora" / "tasks" / "report" / "task.json"
+
+    def submit(card, *options):
+        write(source, json.dumps({"tasks": [card]} if entry == "init" else card))
+        args = [] if entry == "init" else ["--no-chain"]
+        return run(repo, entry, "--file", str(source), *args, *options,
+                   env={"AURORA_CREW_HOME": str(crew_home)}).returncode == 0
+
+    original = dict(template, id="report", fix_command="/bin/echo fix",
+                    sailor_model={"provider": "fixture", "model": "original"})
+    if not submit(original):
+        return False
+    voyage = json.loads(leaf.read_text())["voyage_code"]
+    revised = dict(original, implement_command="/bin/echo report", fix_command="/bin/echo revise",
+                   sailor_model={"provider": "fixture", "model": "revised"})
+    if not submit(revised, "--force"):
+        return False
+    record = json.loads(leaf.read_text())
+    fields = ("implement_command", "fix_command", "sailor_model")
+    if any(record.get(field) != revised[field] for field in fields):
+        return False
+    record["fix_command"] = "/bin/echo manual"
+    write(leaf, json.dumps(record))
+
+    index_file = repo / ".aurora" / "tasks.json"
+    def declarations():
+        return {item["id"]: item for item in json.loads(index_file.read_text())["tasks"]}
+
+    def ordinary_init(*cards):
+        write(source, json.dumps({"tasks": cards}))
+        return run(repo, "init", "--file", str(source),
+                   env={"AURORA_CREW_HOME": str(crew_home)}).returncode == 0
+
+    # 铺旁卡不能把本卡的手工命令当成旧声明，也不应改写其叶卡。
+    baseline = declarations()["report"]
+    original_leaf = leaf.read_bytes()
+    side = dict(original, id="other")
+    for other in (side, dict(side, description="更新另一张卡")):
+        if (not ordinary_init(other) or declarations()["report"] != baseline
+                or leaf.read_bytes() != original_leaf):
+            return False
+    # 本卡只改说明，单张与整批都应保留手工 fix，并给下次重收留下实际声明。
+    for cards in ((dict(revised, description="更新说明"),),
+                  (dict(revised, description="批量更新说明"), side)):
+        if not ordinary_init(*cards):
+            return False
+        record = json.loads(leaf.read_text())
+        declared = declarations()["report"]
+        if (record["description"] != cards[0]["description"]
+                or record.get("fix_command") != "/bin/echo manual"
+                or declared.get("fix_command") != revised["fix_command"]
+                or "state" in declared or "updated_at" in declared):
+            return False
+    if not submit({k: v for k, v in revised.items() if k not in fields}, "--force"):
+        return False
+    record = json.loads(leaf.read_text())
+    if ("implement_command" in record or "sailor_model" in record
+            or record.get("fix_command") != "/bin/echo manual"
+            or record.get("state") != "pending" or record.get("voyage_code") != voyage):
+        return False
+    # 索引缺失后，收另一张卡会从叶卡补回该项；补回的人工值仍是人工值。
+    write(repo / ".aurora" / "tasks.json", json.dumps({"tasks": []}))
+    if not submit(dict(original, id="recovery")) or not submit(original, "--force"):
+        return False
+    return json.loads(leaf.read_text()).get("fix_command") == "/bin/echo manual"
+
+
 def _sparse_worktree_probe(root):
     """B4 稀疏检出的机械探针（2026-11-27 晚加）。
 
@@ -2575,13 +2645,13 @@ def main():
                         test_command="python3 -c \"open('src/main.txt').read() == 'x'\"",
                         fix_command="python3 -c \"from pathlib import Path;Path('src/fix-ran.txt').write_text('yes')\"")
 
-        def review_stage_run(card, as_json=False):
+        def review_stage_run(card, as_json=False, env=None):
             write(repo / "tasks.json", json.dumps({"tasks": [card]}))
-            run(repo, "init", "--file", "tasks.json")
+            run(repo, "init", "--file", "tasks.json", env=env)
             args = ["run", "--task", card["id"]]
             if as_json:
                 args.append("--json")
-            result = run(repo, *args)
+            result = run(repo, *args, env=env)
             evidence = repo / ".aurora" / "tasks" / card["id"] / "evidence"
             receipt = json.loads((evidence / "receipt.json").read_text())
             record = json.loads((repo / ".aurora" / "tasks" / card["id"] / "task.json").read_text())
@@ -2633,6 +2703,21 @@ def main():
             json_clean and "等待宿主签字" not in result.stdout
         )
 
+        default_card = review_stage_card("default-host-wait", [], max_attempts=1)
+        for field in ("approval_policy", "reviewer_ids", "review_commands"):
+            default_card.pop(field)
+        crew_home = Path(tmp) / "default-host-wait-crew"
+        write(crew_home / "crew.json", json.dumps({"version": 1}))
+        result, receipt, record, evidence = review_stage_run(
+            default_card, as_json=True, env={"AURORA_CREW_HOME": str(crew_home)})
+        total += 1; passed += test(
+            "default host captain publishes the waiting brief on first unsigned review",
+            result.returncode == 3 and receipt["reason"] == "waiting_host_signature"
+            and (evidence / "waiting.md").is_file()
+            and "captain-host" in (evidence / "waiting.md").read_text()
+            and "交付简报" in result.stderr and "交付简报" not in result.stdout
+        )
+
         result, receipt, record, evidence = review_stage_run(review_stage_card(
             "substantive-fail", [vote_command("reviewer-a", "fail"), vote_command("reviewer-b", "pass")],
             max_attempts=2))
@@ -2679,6 +2764,10 @@ def main():
 
         host_seat = str(Path(__file__).resolve().parent / "host_seat.py")
 
+        def host_review_command(cid, reviewer):
+            vote_file = repo / ".aurora" / "tasks" / cid / "evidence" / f"host-{reviewer}.json"
+            return shlex.join(["python3", host_seat, "--reviewer-id", reviewer, "--file", str(vote_file)])
+
         def host_review_card(cid, mutate=False):
             impl = ("python3 -c \"import os,json;from pathlib import Path;"
                      "d=Path(os.environ['AURORA_REPO'])/'.aurora'/'tasks'/os.environ['AURORA_TASK_ID']/'evidence';"
@@ -2690,8 +2779,7 @@ def main():
                      "for r in ('reviewer-a','reviewer-b')]\"")
             commands = []
             for reviewer in ("reviewer-a", "reviewer-b"):
-                command = (f"python3 {host_seat} --reviewer-id {reviewer} "
-                           f"--file {repo}/.aurora/tasks/{cid}/evidence/host-{reviewer}.json")
+                command = host_review_command(cid, reviewer)
                 if mutate and reviewer == "reviewer-a":
                     command += " && python3 -c \"from pathlib import Path;Path('src/review-mutated.txt').write_text('x')\""
                 commands.append(command)
@@ -2728,8 +2816,7 @@ def main():
         )
 
         resume_commands = [
-            f"python3 {host_seat} --reviewer-id {reviewer} "
-            f"--file {repo}/.aurora/tasks/host-resume/evidence/host-{reviewer}.json"
+            host_review_command("host-resume", reviewer)
             for reviewer in ("reviewer-a", "reviewer-b")
         ]
         resume_card = review_stage_card("host-resume", resume_commands, max_attempts=1)
@@ -2776,8 +2863,7 @@ def main():
             "host signature survives waiting-to-resume without changing run identity", _host_resume_ok)
 
         budget_commands = [
-            f"python3 {host_seat} --reviewer-id {reviewer} "
-            f"--file {repo}/.aurora/tasks/host-resume-budget/evidence/host-{reviewer}.json"
+            host_review_command("host-resume-budget", reviewer)
             for reviewer in ("reviewer-a", "reviewer-b")
         ]
         budget_card = review_stage_card("host-resume-budget", budget_commands, max_attempts=1)
@@ -3726,6 +3812,73 @@ def main():
             patch_out.returncode == 0 and "@@" in patch_out.stdout
         )
 
+        diff_repo = Path(tmp) / "localized-diff"
+        tracked, staged, untracked = "周报 摘要.txt", "共有 議事録.txt", "검토 요약.txt"
+        write(diff_repo / tracked, "old\n")
+        _git_init(diff_repo)
+        git(diff_repo, "config", "user.name", "Fixture Author").check_returncode()
+        git(diff_repo, "config", "user.email", "fixture@example.invalid").check_returncode()
+        git(diff_repo, "config", "core.quotePath", "true").check_returncode()
+        git(diff_repo, "config", "diff.renames", "true").check_returncode()
+        tree = diff_repo / ".aurora" / "worktrees" / "reports"
+        git(diff_repo, "worktree", "add", "--detach", "-q", str(tree), "HEAD").check_returncode()
+        allowed = [tracked, staged, untracked, "archive.txt", "seed.txt"]
+        record = {"id": "reports", "state": "ready_to_commit", "worktree": str(tree),
+                  "allowed_paths": allowed, "protected_paths": []}
+        write(diff_repo / ".aurora" / "tasks" / "reports" / "task.json", json.dumps(record))
+        git(tree, "mv", "--", tracked, staged).check_returncode()
+        rename_preview = run(diff_repo, "--json", "diff", "--task", "reports")
+        total += 1; passed += test(
+            "diff JSON lists both original and destination paths of a staged report rename",
+            rename_preview.returncode == 0
+            and json.loads(rename_preview.stdout)["changed_paths"] == sorted((tracked, staged)),
+        )
+        git(tree, "mv", "--", staged, tracked).check_returncode()
+        write(tree / tracked, "edited line\nsecond line\n")
+        write(tree / staged, "staged line\n")
+        git(tree, "add", "--", staged).check_returncode()
+        write(tree / untracked, "one\ntwo\n")
+        write(tree / "extra.txt", "outside scope\n")
+        # 归档旧报告后用原名开新稿，Git 的 numstat 会返回包含源、目标的重命名记录。
+        git(tree, "mv", "seed.txt", "archive.txt").check_returncode()
+        write(tree / "seed.txt", "next report\n")
+
+        diff_args = ("diff", "--task", "reports")
+        preview = run(diff_repo, "--json", *diff_args)
+        paths = json.loads(preview.stdout)["changed_paths"] if preview.returncode == 0 else []
+        total += 1; passed += test(
+            "diff JSON keeps localized filenames and scope checks flag only the undeclared file",
+            paths == sorted(allowed + ["extra.txt"])
+            and aurora.scan_violations(paths, record) == [{"type": "outside_allowlist", "path": "extra.txt"}],
+        )
+        summary = run(diff_repo, *diff_args)
+        rows = [line.split(maxsplit=2) for line in summary.stdout.splitlines() if line.lstrip().startswith("+")]
+        total += 1; passed += test(
+            "diff summary reports localized line counts and preserves the rename",
+            summary.returncode == 0 and ["+2", "-1", tracked] in rows and ["+1", "-0", staged] in rows
+            and ["+2", "新文件", untracked] in rows and ["+0", "-0", "seed.txt => archive.txt"] in rows,
+        )
+        patch = run(diff_repo, *diff_args, "--patch")
+        patch_lines = patch.stdout.splitlines()
+        total += 1; passed += test(
+            "diff patch shows tracked edits and lists the original untracked filenames",
+            patch.returncode == 0 and "+edited line" in patch_lines and "+staged line" in patch_lines
+            and {line[4:] for line in patch_lines if line.startswith("#   ")} == {untracked, "extra.txt", "seed.txt"},
+        )
+
+        (tree / "extra.txt").unlink()
+        (tree / "seed.txt").unlink()
+        git(tree, "config", "diff.renames", "false").check_returncode()
+        committed = run(diff_repo, "commit", "--task", "reports", "--yes", "--no-land",
+                        env={"AURORA_MANUAL_COMMIT": "1"})
+        total += 1; passed += test(
+            "commit keeps the staged deletion and includes unstaged localized files",
+            committed.returncode == aurora.EXIT_DELIVERY_PARTIAL
+            and git(tree, "show", "HEAD:" + untracked).stdout == "one\ntwo\n"
+            and git(tree, "show", "HEAD:archive.txt").returncode == 0
+            and git(tree, "cat-file", "-e", "HEAD:seed.txt").returncode != 0,
+        )
+
         # diff 打错 id 也要给出路
         diff_typo = run(skip_repo, "diff", "--task", "nope")
         total += 1; passed += test(
@@ -4000,7 +4153,10 @@ def main():
         git(hand_repo, "add", "-A")
         git(hand_repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "seed")
         hand_card = {
-            "id": "hand", "description": "交接自检", "acceptance": ["跑通"],
+            "id": "hand",
+            "description": ("核对[周报](https://example.org/reports/weekly.csv) 和 "
+                            "https://example.org/资料/周报，定稿.csv?src=/reports/weekly.csv"),
+            "acceptance": ["跑通"],
             "allowed_paths": ["src/"], "protected_paths": [".env"],
             "implement_command": "python3 -c \"from pathlib import Path; Path('src/seed.txt').write_text('h')\"",
             "build_command": "python3 -m compileall -q src",
@@ -4021,13 +4177,25 @@ def main():
             portable.returncode == 0 and "0 处绝对路径" in portable.stdout
         )
         # 反例：塞一条绝对路径进去并 init 进卡集，审计必须点名（⛔ 不是永远绿的摆设）
-        abs_card = dict(hand_card, id="hand-abs", protected_paths=["/Users/someone/secrets/"])
-        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card]}))
+        mixed = "核对 https://example.org/reports/weekly.csv，另存[本机副本](~/reports/weekly.csv)"
+        abs_card = dict(hand_card, id="hand-abs", description=mixed, protected_paths=["/Users/someone/secrets/"])
+        copy_card = dict(hand_card, id="hand-copy", description=mixed)
+        prose = "在线报表=https://example.org/reports/weekly.csv，本机副本=/tmp/reports/weekly.csv"
+        prose_card = dict(hand_card, id="hand-prose", description=prose)
+        write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card, abs_card, copy_card, prose_card]}))
         run(hand_repo, "init", "--file", "tasks.json")
         portable_bad = run(hand_repo, "status", "--portable")
         total += 1; passed += test(
             "status --portable names the absolute path it found",
-            "1 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
+            "4 处绝对路径" in portable_bad.stdout and "/Users/someone/secrets/" in portable_bad.stdout
+            and all(f"卡 {t['id']} · .aurora/tasks.json · description" in portable_bad.stdout
+                    for t in (abs_card, copy_card, prose_card))
+        )
+        findings = json.loads(run(hand_repo, "--json", "status", "--portable").stdout)["portability"]
+        total += 1; passed += test(
+            "status --portable names each card sharing a mixed field once across index and leaf copies",
+            [(f["task_id"], f["value"]) for f in findings if f["field"] == "description"]
+            == [("hand-abs", mixed), ("hand-copy", mixed), ("hand-prose", prose)],
         )
         write(hand_repo / "tasks.json", json.dumps({"tasks": [hand_card]}))
 
@@ -4852,24 +5020,45 @@ def main():
 
     # (h14) 静默太久要吐一条阻塞日志（2026-11-25 加，用户令）。
     #       子进程自己也可能几十秒不吐字（模型在想），光流式回显不够。
-    import io as _io2
-    import contextlib as _ctx2
-    _buf2 = _io2.StringIO()
-    _prev = os.environ.get("AURORA_SILENCE_TICK")
-    os.environ["AURORA_SILENCE_TICK"] = "2"
-    try:
-        with _ctx2.redirect_stderr(_buf2):
-            aurora.run_command('sleep 4; echo 完事', "/tmp", 30, label="review")
-    finally:
-        if _prev is None:
-            os.environ.pop("AURORA_SILENCE_TICK", None)
-        else:
-            os.environ["AURORA_SILENCE_TICK"] = _prev
-    _hb = _buf2.getvalue()
-    total += 1; passed += test(
-        "a silent stage prints a hard-data heartbeat (已等／上限／静默), not just scenery",
-        "⏳" in _hb and "已等" in _hb and "上限" in _hb and "静默" in _hb and "完事" in _hb
-    )
+    from contextlib import redirect_stderr
+    with tempfile.TemporaryDirectory(prefix="aurora-heartbeat-") as heartbeat_tmp, \
+            unittest.mock.patch.dict(os.environ, {"AURORA_SILENCE_TICK": "1", "AURORA_ECHO": "1"}):
+        work = Path(heartbeat_tmp) / "worktree"
+        task_log = Path(heartbeat_tmp) / "task"
+        work.mkdir()
+        task_log.mkdir()
+        for directory in (None, task_log):
+            stream = io.StringIO()
+            quiet_command = "sleep 2; echo 完事" if directory else "sleep 3.5; echo 进度; sleep 2.4; echo 完事"
+            with redirect_stderr(stream):
+                aurora.run_command(quiet_command, work, 30, echo=True,
+                                   label="review", directory=directory)
+            heartbeat = stream.getvalue()
+            total += 1; passed += test(
+                "silent %s keeps the heartbeat on stderr and the worktree clean"
+                % ("stage" if directory else "standalone command"),
+                all(word in heartbeat for word in ("⏳ review", "已等", "上限", "静默", "完事"))
+                and not list(work.iterdir()))
+            if directory is None:
+                before, progress, after = heartbeat.partition("进度")
+                total += 1; passed += test(
+                    "a new quiet period after real output receives its own heartbeat",
+                    bool(progress) and "⏳ review" in before and "⏳ review" in after)
+        total += 1; passed += test(
+            "stage heartbeats are persisted in both task logs",
+            all((task_log / name).is_file() and "⏳ review" in (task_log / name).read_text()
+                for name in ("loop.log", "loop.jsonl")))
+        panel_task = {"id": "heartbeat-panel", "timeout_seconds": 30,
+                      "panel_commands": ['sleep 2; echo panel-observation; echo "verdict: pass"']}
+        with redirect_stderr(io.StringIO()):
+            panel = aurora.evaluate_escalation(task_log, panel_task, work, [], True, [{}], False, None)
+        total += 1; passed += test(
+            "panel heartbeats reach the task log without mirroring the seat's output there",
+            not list(work.iterdir()) and "panel-observation" in panel["panel"][0]["output"]
+            and all((task_log / name).is_file()
+                    and "⏳ panel" in (task_log / name).read_text()
+                    and "panel-observation" not in (task_log / name).read_text()
+                    for name in ("loop.log", "loop.jsonl")))
 
     # (h24) 静默看门狗（2026-11-27 晚加，用户令）：实测水手 30 分钟零输出、零改动，
     #       只能等到总超时才收场，期间日志只有风景句。现在默认 600s 不吐字就判死，
@@ -5206,6 +5395,22 @@ def main():
         "landing_unverifiable passes with a warning, while a truly dead role still blocks",
         need_u is False and any("不可自证" in r for r in reasons_u)
         and need_b is True and any("不可用" in r for r in reasons_b)
+    )
+    with tempfile.TemporaryDirectory(prefix="aurora crew ") as tool_dir:
+        reviewer = Path(tool_dir) / "reviewer"
+        reviewer.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        reviewer.chmod(0o755)
+        command = shlex.quote(str(reviewer)) + " -c 'exit 0'"
+        shallow = crewmod.probe({"captain": {"command": command}}, deep=False)["roles"]["captain"]
+        deep = crewmod.probe_role({"role": "captain", "command": "LABEL='two words' " + command})
+        total += 1; passed += test(
+            "船员探活识别含空格的程序路径和带引号的环境变量",
+            shallow.get("ok") and deep.get("ok")
+            and shallow.get("exe") == deep.get("exe") == str(reviewer),
+        )
+    total += 1; passed += test(
+        "只有环境变量或命令名引号未闭合时没有可探活程序",
+        crewmod._first_token("LABEL='two words'") == "" and crewmod._first_token("'reviewer") == "",
     )
     # (h22) 豆包 GUI 席（2026-11-26 加，「豆包模式」）：
     #   一席一会话、档位在界面里选 ⇒ 同机可并存 Kimi Pro 与「自动」两档。
@@ -6507,6 +6712,12 @@ def main():
         and "reviews_never_pass" not in inherited_dry.stdout + inherited_dry.stderr,
     )
 
+    for entry in ("intake", "init"):
+        total += 1; passed += test(
+            entry + " --force 更新 pending 卡的执行声明，省略回到默认，保留人工修命令和航次号",
+            _pending_replacement_probe(repo / ("retake-" + entry), entry, card_base, crew_home),
+        )
+
     import crew as role_crew
 
     def reviewer_flag_command(reviewer_id, verdict="pass"):
@@ -6933,6 +7144,33 @@ def main():
     total += 1; passed += test(
         "D1 init --force 只对 pending 生效：ready_to_commit 的卡仍原样",
         after_force.get("state") == "ready_to_commit" and "保留" in forced_init.stdout,
+    )
+
+    total += 1; passed += test(
+        "D1 已航卡两次刷新后仍报告原工作树模式与稀疏范围",
+        rerun_init.returncode == 0 and forced_init.returncode == 0
+        and before.get("worktree_mode") in ("full", "sparse")
+        and all(record.get("worktree_mode") == before["worktree_mode"]
+                and record.get("worktree_sparse_scope") == before.get("worktree_sparse_scope")
+                for record in (after, after_force)),
+    )
+
+    task_path = d_repo / ".aurora" / "tasks" / "dguard" / "task.json"
+    spec_path = d_repo / "tasks.json"
+    raised = dict(d_card, max_attempts=d_card["max_attempts"] + 1)
+    write(spec_path, json.dumps({"tasks": [raised]}))
+    declared_init = run(d_repo, "init", "--file", "tasks.json")
+    refreshed = json.loads(task_path.read_text())
+    total += 1; passed += test(
+        "D1 未单独调整尝试上限时，已航卡接收新声明",
+        declared_init.returncode == 0 and refreshed["max_attempts"] == raised["max_attempts"],
+    )
+    manual_limit = raised["max_attempts"] + 1
+    write(task_path, json.dumps(dict(refreshed, max_attempts=manual_limit)))
+    edited_init = run(d_repo, "init", "--file", "tasks.json", "--force")
+    total += 1; passed += test(
+        "D1 已航卡上单独调高的尝试上限在强制刷新后保留",
+        edited_init.returncode == 0 and json.loads(task_path.read_text())["max_attempts"] == manual_limit,
     )
 
     d2_repo = repo / "d2marks"
@@ -7890,6 +8128,31 @@ def main():
         )
     except Exception as exc:  # noqa: BLE001
         total += 2; FAILED_NAMES.append("默认船长宿主不可用：%s" % exc)
+
+    with tempfile.TemporaryDirectory(prefix="aurora host seat ") as install:
+        seat = Path(install).resolve() / "host_seat.py"
+        shutil.copyfile(SKILL_ROOT / "scripts" / seat.name, seat)
+        with unittest.mock.patch.object(_crew_default, "__file__", str(seat.with_name("crew.py"))):
+            probe_cmd = _crew_default.default_captain()["command"] + " --probe"
+        host_probe = subprocess.run(probe_cmd, shell=True, capture_output=True, text=True)
+        total += 1; passed += test(
+            "default captain reaches the host seat when the installation path contains spaces",
+            host_probe.returncode == 0 and "__AUR_LANDING__" in host_probe.stdout,
+        )
+        script = seat.with_name("aurora.py")
+        project = seat.parent / "work project"
+        task_dir = project / ".aurora" / "tasks" / "report"
+        with unittest.mock.patch.object(aurora, "__file__", str(script)), unittest.mock.patch("sys.stderr", io.StringIO()):
+            report = aurora.waiting_host_summary(task_dir, {"id": "report"}, {})
+        commands = [shlex.split(line.split("  ", 1)[1], comments=True) for line in report.splitlines()
+                    if line.startswith(("签字  ", "续跑  ", "提交  "))]
+        cli = ["python3", str(script), "--repo", str(project)]
+        total += 1; passed += test(
+            "host handoff commands preserve the installation and project path arguments",
+            len(commands) == 3 and commands[0][:4] == [f"AURORA_REPO={project}", "AURORA_TASK_ID=report",
+                                                       "python3", str(seat)]
+            and commands[1][:4] == cli and commands[2][1:5] == cli,
+        )
 
     # (h27c) 卡内旧实现器失败后由当前水手接管（61127LA）。
     #       只编译/检查主循环接线，不跑真模型；完整行为由后续真航次回执核验。
@@ -8944,7 +9207,8 @@ def main():
             _rb2.run = _orig_rb_run
 
         _known = {"reviewer_ids": ["a", "b"], "independence_policy": "cross_vendor",
-                  "review_commands": [f"python3 {SKILL_ROOT / 'scripts' / 'host_seat.py'} --reviewer-id a"]}
+                  "review_commands": [shlex.join(["python3", str(SKILL_ROOT / "scripts" / "host_seat.py"),
+                                                  "--reviewer-id", "a"])]}
         _custom = dict(_known, review_commands=["python3 judge.py --stage-aware"])
         _fake = dict(_known, review_commands=["python3 /tmp/host_seat.py --reviewer-id a"])
         _known_contract = aurora.review_contract_hash(_known, "acceptance_review")
