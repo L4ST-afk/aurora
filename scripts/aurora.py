@@ -146,6 +146,26 @@ def run_git(repo, *args, timeout=30, text=True):
     )
 
 
+def linkage_guide():
+    """同场联动（可选件）：读库根 `linkage.manifest.json` 里本船的指导口径。
+
+    清单由使用者自己的技能库生成，本仓不生产它。这里**只读、绝不阻塞**：
+    文件不在／解析失败／没这一条，一律返回 None。
+    ⛔ 凭这份读数改裁决、改验收线或拦住开船——它只决定「按谁的口径做」，
+    邻居不在就退回卡面自带的判据，并在 loop.log 留一行降级痕。
+    """
+    path = Path(__file__).resolve().parents[2] / "linkage.manifest.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    guides = ((data.get("guides") or {}).get("aurora")
+              or (data.get("guides") or {}).get("天明渡Aurora") or [])
+    if not guides:
+        return None
+    return {"source": str(path), "guide": guides}
+
+
 def log(task_dir, message, **fields):
     """写一行日志（2026-11-24 加结构化；2026-11-25 加实时回显）。
 
@@ -7306,6 +7326,34 @@ def finish_output(raw, limit=8000):
     return smart_keep(raw, limit), None, None
 
 
+def _shell_invocation(command):
+    """(argv, shell 布尔)：命令交给谁解释。
+
+    默认保持 `shell=True`（POSIX 上就是 /bin/sh，行为不变、零风险）。
+
+    Windows 上 `shell=True` 走 cmd.exe，而卡里的命令是 bash 语法（`;`、`&&`、管道、
+    `$VAR`、单引号、`grep -c`）——第一天就跑不通。于是三档：
+      ① `AURORA_SHELL=<路径>`：显式指定 bash，交 `[bash, "-c", command]`；
+      ② Windows 且装了内置件（`%LOCALAPPDATA%\\aurora\\vendor\\win32-x64\\flash-sh.exe`）：
+         自动用它（setup 里问过用户、哈希校验过）；
+      ③ `AURORA_SHELL=0/off/false`：强制关掉 ①②，回到 cmd/pwsh。
+    ⛔ 只改「谁来解释命令」，不碰环境注入、看门狗与超时判据。
+    """
+    flag = (os.environ.get("AURORA_SHELL") or "").strip()
+    if flag.lower() in ("0", "off", "false", "no"):
+        return command, True
+    shell = flag
+    if not shell and sys.platform.startswith("win"):
+        try:
+            import win_shell
+            shell, _why = win_shell.find_bash()
+        except Exception:  # noqa: BLE001
+            shell = None
+    if shell and Path(shell).is_file():
+        return [shell, "-c", command], False
+    return command, True
+
+
 def run_command(command, cwd, timeout, env=None, echo=None, label=None, directory=None,
                 *, heartbeat_directory=None):
     """跑一条命令，**边跑边回显**，跑完返回尾部输出。
@@ -7419,10 +7467,11 @@ def run_command(command, cwd, timeout, env=None, echo=None, label=None, director
                 pass
 
     child_env = _command_env(command, env)
+    _argv, _use_shell = _shell_invocation(command)
     try:
         proc = subprocess.Popen(
-            command,
-            shell=True,
+            _argv,
+            shell=_use_shell,
             cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -8800,6 +8849,18 @@ def _run_task_locked(repo, task, from_disk, cost, resume, rework, as_json):
         else:
             run_identity = review_run_identity(task, ledger["episode"])
         task["current_run"] = run_identity
+
+        # 同场联动（可选件）：开船前读一次库根 linkage.manifest.json，记住
+        # 「此刻谁在场、按谁的口径做」。**只读、绝不阻塞**；缺件照常开船，但留 degraded 痕。
+        guide = linkage_guide()
+        if guide is not None:
+            task = dict(task)
+            task["linkage"] = guide
+            log(directory, "同场联动：%d 条在场规则（%s）" % (
+                len(guide["guide"]),
+                "；".join("%s%s" % (g.get("by"),
+                                   "（缺件降级）" if g.get("degraded") else "：按口径")
+                          for g in guide["guide"])))
 
         deadline = (
             time.monotonic() + float(task["total_timeout_seconds"])

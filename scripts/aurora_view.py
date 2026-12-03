@@ -54,7 +54,12 @@ DEFAULT_FLOOR = SKILL_ROOT / "assets" / "floor.jpg"
 DEFAULT_FAVICON = SKILL_ROOT / "assets" / "favicon.jpg"
 
 CFG = {"repo": None, "font": DEFAULT_FONT, "floor": DEFAULT_FLOOR,
-       "favicon": DEFAULT_FAVICON, "aurora": HERE / "aurora.py"}
+       "favicon": DEFAULT_FAVICON, "aurora": HERE / "aurora.py",
+       # 空闲自关：临时仓的页没人看就别常驻；0＝不限。
+       "idle_timeout": 0, "last_hit": time.time()}
+# 临时仓（自检、回归夹具）页面的默认寿命：无人访问这么久就自己退出。
+# ⛔ 正本仓不设这个——人收藏的地址不该自己消失。
+SCRATCH_IDLE_TIMEOUT = int(os.environ.get("AURORA_VIEW_IDLE") or 900)
 # 注意力窗口：GUI 航次胶囊只显示最近 N 个；旧航次不删，仍可从 API/磁盘取回。
 ATTENTION_KEEP = 7
 _VOICE_CACHE = {}
@@ -4099,6 +4104,7 @@ class Handler(BaseHTTPRequestHandler):
             pass  # 客户端断开：静默退出，⛔ 不刷错误日志
 
     def do_GET(self):
+        CFG["last_hit"] = time.time()   # 空闲自关的判据：有人来就续命
         u = urlparse(self.path)
         q = parse_qs(u.query)
         repo = CFG["repo"]
@@ -4500,6 +4506,24 @@ def reap_stale_views(keep_repo=None, quiet=True):
     return killed
 
 
+def _browser_allowed() -> bool:
+    """要不要**自动弹浏览器**。
+
+    判据只认「有没有人在终端前」：`AURORA_VIEW_OPEN=1/0` 显式覆盖；
+    否则**只有 stdin 与 stdout 都是终端才弹**。⛔ 页面本身照旧起（地址照印），
+    只是不替你开窗口——无人值守时弹出来的标签页只会白烧内存。
+    """
+    flag = (os.environ.get("AURORA_VIEW_OPEN") or "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
 def ensure_view(repo, tid: str | None = None, enabled: bool = True, open_browser: bool = True,
                 port: int | None = None, host: str | None = None, stream=None):
     """随 run 起一只读页；复用同仓库实例，失败由调用方降级，绝不阻断裁决。
@@ -4518,6 +4542,11 @@ def ensure_view(repo, tid: str | None = None, enabled: bool = True, open_browser
     configured_port = port if port is not None else os.environ.get("AURORA_VIEW_PORT", "").strip()
     requested_port, candidates = preferred_port_for(repo, configured_port)
     bind_host = host or os.environ.get("AURORA_VIEW_HOST", "").strip() or "0.0.0.0"
+    if host is None and not os.environ.get("AURORA_VIEW_HOST", "").strip() \
+            and _is_scratch_repo(repo):
+        # 临时仓的页只给自己看：绑 0.0.0.0 会和一个 *:8890 的实例抢同一个口
+        # （实测两者能同时 bind，127.0.0.1 那只悄悄被 0.0.0.0 那只盖住）。
+        bind_host = "127.0.0.1"
     port = None
     for candidate in candidates:
         if _probe_view(repo, candidate):
@@ -4562,11 +4591,14 @@ def ensure_view(repo, tid: str | None = None, enabled: bool = True, open_browser
     # 局域网那只印出来供同事／手机复制，绑 0.0.0.0 时才有意义。
     local = _view_url(port, tid)
     lan = _view_url(port, tid, _display_host(bind_host))
-    if open_browser and not reused:
+    if open_browser and not reused and _browser_allowed():
         try:
             webbrowser.open(local, new=2)
         except Exception:
             pass  # 无浏览器／远程会话：仍把 URL 交给用户，不影响 run。
+    elif open_browser and not reused:
+        print("（没替你开浏览器窗口：非交互会话；要看就点上面的地址，"
+              "AURORA_VIEW_OPEN=1 可强制弹窗）", file=stream or sys.stdout, flush=True)
     print_view_links(port, tid, bind_host=bind_host, reused=reused, stream=stream)
     return local
 
@@ -4680,6 +4712,8 @@ def main():
     ap.add_argument("--host", default=os.environ.get("AURORA_VIEW_HOST", "").strip() or "0.0.0.0")
     ap.add_argument("--font", type=Path, default=DEFAULT_FONT)
     ap.add_argument("--floor", type=Path, default=DEFAULT_FLOOR)
+    ap.add_argument("--idle-timeout", type=int, default=None,
+                    help="空闲多少秒自动关；缺省：临时仓 900、正本仓不限（0＝不限）")
     # 2026-11-28 加：显式关闭口。⛔ 不自动关（会打死用户正在看的页面），
     # 但 agent 自己开的必须能自己关——否则 8870–8889 一天就被占满。
     ap.add_argument("--stop", action="store_true",
@@ -4701,7 +4735,15 @@ def main():
     CFG["favicon"] = DEFAULT_FAVICON
     if not (CFG["repo"] / ".aurora").is_dir():
         print(f"警告：{CFG['repo']} 下没有 .aurora，页面将显示空态。", file=sys.stderr)
+    if _is_scratch_repo(CFG["repo"]) and not os.environ.get("AURORA_VIEW_HOST", "").strip():
+        args.host = "127.0.0.1"     # 临时页只给本机，⛔ 不与 *:8890 的实例抢口
     CFG["bind_host"] = args.host
+    # 空闲自关：临时仓默认带寿命，正本仓默认不设（人收藏的地址不该自己消失）。
+    idle = args.idle_timeout
+    if idle is None:
+        idle = SCRATCH_IDLE_TIMEOUT if _is_scratch_repo(CFG["repo"]) else 0
+    CFG["idle_timeout"] = max(0, int(idle))
+    CFG["last_hit"] = time.time()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     lan, local = _urls(args.port, None, args.host)
     print(f"天明渡航海日志 → {lan}")
@@ -4714,10 +4756,39 @@ def main():
         print(f"　本机直达 {local}（只想本机可见：--host 127.0.0.1）")
     else:
         print(f"　警告：拿不到局域网地址，只在本机可见", file=sys.stderr)
+    if CFG["idle_timeout"]:
+        _t = CFG["idle_timeout"]
+        print("　临时页：无人访问 %s后自动关闭（⛔ 不常驻）"
+              % (("%d 秒" % _t) if _t < 120 else ("%d 分钟" % (_t // 60))))
     try:
+        _watch_idle(srv)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+
+
+def _watch_idle(srv):
+    """空闲自关的后台线程：到点就 shutdown（⛔ 只对临时仓，正本 0＝不限）。"""
+    timeout = int(CFG.get("idle_timeout") or 0)
+    if not timeout:
+        return None
+
+    def _loop():
+        while True:
+            time.sleep(min(30, max(5, timeout // 4)))
+            idle = time.time() - float(CFG.get("last_hit") or 0)
+            if idle >= timeout:
+                print(f"　临时页空闲 {int(idle)}s，自动关闭（要看再开：aurora.py view）",
+                      file=sys.stderr, flush=True)
+                try:
+                    srv.shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+
+    t = threading.Thread(target=_loop, name="aurora-view-idle", daemon=True)
+    t.start()
+    return t
 
 
 if __name__ == "__main__":

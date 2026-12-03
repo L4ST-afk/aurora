@@ -228,6 +228,44 @@ def first_run_doc(repo, cards, jobs):
     return "\n".join(lines)
 
 
+def _offer_bash(assume_yes=False, auto=False):
+    """Windows：报 bash 情况；没有就**主动问一句**要不要下载（默认 No，⛔ 不代答）。
+
+    三条纪律：① 只提议、不静默安装（--yes 也不代答，要装给 --with-bash）；
+    ② 说清代价与后果（约 1.7 MB、第三方 MIT、不装就得自己改 pwsh 语法）；
+    ③ 下载必过两道哈希（整包 → exe），不过就一个字都不落盘。
+    """
+    import win_shell
+    found, why = win_shell.find_bash()
+    if found:
+        ok("bash：%s（%s）" % (found, why))
+        return
+    warn("本机没有 bash：%s" % why)
+    win_shell.advice_lines()
+    if auto:
+        res = win_shell.download()
+        (ok if res["ok"] else no)(res.get("path") or res.get("reason"))
+        if res["ok"]:
+            dim("装好了；本件会自动用它跑卡里的命令（AURORA_SHELL=0 可关）")
+        return
+    if assume_yes:
+        dim("--yes 模式不代你下载。要装就加 --with-bash，或按上面的地址手动放。")
+        return
+    try:
+        ans = input("要现在下载并校验吗？[y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        dim("没答，按不下载处理（地址在上面，随时可以手动装）。")
+        return
+    if ans not in ("y", "yes", "是"):
+        dim("跳过。⛔ 不影响接入；Windows 上把卡里的命令写成 pwsh 语法即可。")
+        return
+    res = win_shell.download()
+    (ok if res["ok"] else no)(res.get("path") or res.get("reason"))
+    if res["ok"]:
+        dim("已校验并落盘；本件会自动用它跑卡里的命令（AURORA_SHELL=0 可关）")
+
+
 def main():
     # 参数分组（2026-11-24 改，DX 批）：以前 20 个参数平铺成一大坨，航海隐喻（--sailor／--captain／
     # --mate）和真名（--implement／--reviewer-a）混在一起，人不知道该看哪个。
@@ -265,6 +303,8 @@ def main():
     advanced.add_argument("--no-probe", action="store_true", help="跳过探测")
     advanced.add_argument("--no-selftest", action="store_true", help="跳过自检")
     advanced.add_argument("--force", action="store_true", help="已接入时仍重跑（保留你自己加的卡）")
+    advanced.add_argument("--with-bash", dest="with_bash", action="store_true",
+                          help="Windows：下载并校验内置 bash（跳过询问，给脚本用）")
     advanced.add_argument("--demo-implement", dest="demo_implement", default=None,
                           help="演示卡的实现命令（默认写一个文件）")
 
@@ -341,6 +381,11 @@ def main():
             return 3
     else:
         ok("还没接入过（本向导会新建 .aurora/）")
+
+    # Windows 开箱：卡里的命令是 bash 语法，裸 Windows 只有 cmd/pwsh。
+    # 这一步是**唯一**主动提议装东西的地方，且只提议不强装：先报到手情况，再问要不要下载。
+    if sys.platform == "win32":
+        _offer_bash(assume_yes=assume_yes, auto=args.with_bash)
 
     if blockers:
         print()

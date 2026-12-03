@@ -1,5 +1,18 @@
 # 变更记录
 
+## 未发版 · Windows 开箱垫片与临时页自关
+
+- **Windows 开箱提议**：体检步报到手 bash 情况，缺了就说明后果并主动问一句要不要下载内置 bash
+  （单文件 Rust 解释器，约 1.7 MB，MIT）。默认 No，`--yes` 不代答；下载先核整包 sha256 再核 exe sha256，
+  不符一个字节都不落盘，许可证与 `PROVENANCE.json` 随件落盘。装上后自动走 `bash -c`，
+  `AURORA_SHELL=<路径>` 可指别处、`=0` 关掉回到 cmd/pwsh。
+- **页面只开不关的收口**：自动弹浏览器只在 stdin 与 stdout 都是终端时发生（`AURORA_VIEW_OPEN` 可强制），
+  agent 会话里只印地址；仓根在系统临时目录的页无人访问 15 分钟后自己退出（`AURORA_VIEW_IDLE` 可调、
+  `--idle-timeout 0` 不限），且只绑 `127.0.0.1`（不与 `*:8890` 的实例抢口）；正本页不设寿命。
+- **同场联动（可选件）**：开船前读一次库根 `linkage.manifest.json` 的 `guides["aurora"]`，
+  记住此刻同场的是谁、该按谁的口径做；读数进 `loop.log` 与 `task.json.linkage`。
+  只读、不阻塞、不改裁决，缺件照常开船并留 `degraded` 痕。
+
 ## 未发版 · 航卡升级保留输出捕获
 
 - **航卡升级保留输出捕获**：自动升级保留构建和测试中的 `capture_output=True`，让依赖子进程输出的断言仍能运行。
