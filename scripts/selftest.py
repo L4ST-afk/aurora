@@ -6911,6 +6911,52 @@ def main():
         and abs(_scores.get("d", 0) - 0.25) < 1e-6,
     )
 
+    import errno as _quota_errno
+    _quota_entries = {
+        f"seat{index:02d}": {"left": 0.5, "reset_in_h": 4, "model": "本地席位"}
+        for index in range(7)
+    }
+    _quota_compact = json.dumps(_quota_entries, ensure_ascii=False, separators=(",", ":"))
+    _quota_pretty = json.dumps(_quota_entries, ensure_ascii=False, indent=2)
+    _quota_too_long = OSError(_quota_errno.ENAMETOOLONG, "fixture filename too long")
+    with unittest.mock.patch.object(_quota.Path, "is_file", side_effect=_quota_too_long) as _quota_file_probe:
+        with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": _quota_compact}):
+            try:
+                _quota_inline = _quota._from_env()
+            except OSError as exc:
+                if exc.errno != _quota_errno.ENAMETOOLONG:
+                    raise
+                _quota_inline = (None, "")
+        with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": _quota_pretty}):
+            _quota_multiline = _quota._from_env()
+    total += 1; passed += test(
+        "文件名过长时，长单行与多行额度 JSON 同样计分",
+        len(_quota_compact.encode("utf-8")) > 255 and _quota_inline == _quota_multiline
+        and _quota.pace(_quota_inline[0]).get("seat00") == 0.125 and _quota_file_probe.call_count == 1,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="aurora-quota-input-") as _quota_folder:
+        _quota_path = Path(_quota_folder) / "{额度 夹具}.json"
+        _quota_path.write_text(_quota_compact, encoding="utf-8")
+        with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": str(_quota_path)}):
+            _quota_file_source = _quota._from_env()
+        (Path(_quota_folder) / "{}").write_text(_quota_compact, encoding="utf-8")
+        _quota_cwd = Path.cwd()
+        try:
+            os.chdir(_quota_folder)
+            with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": "{}"}):
+                _quota_object_filename = _quota._from_env()
+        finally:
+            os.chdir(_quota_cwd)
+    total += 1; passed += test(
+        "额度配置仍能从有空格和中文的路径读取",
+        _quota_file_source[0] == _quota_entries,
+    )
+    total += 1; passed += test(
+        "存在的 {} 文件优先于同名内联 JSON",
+        _quota_object_filename[0] == _quota_entries,
+    )
+
     import aurora_capacity as _cap2
     _qtmp = tempfile.mkdtemp(prefix="aur-quota-")
     _qtasks = [

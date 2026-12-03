@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -93,7 +94,14 @@ def _from_env():
         return None, "没设 AURORA_QUOTA_JSON"
     text = raw
     path = Path(raw)
-    if "\n" not in raw and path.is_file():
+    try:
+        is_file = "\n" not in raw and path.is_file()
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        # 单行内联 JSON 可能超过文件名长度。此时直接按 JSON 解析。
+        is_file = False
+    if is_file:
         text = path.read_text(encoding="utf-8")
     try:
         data = json.loads(text)
