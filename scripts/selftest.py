@@ -2159,10 +2159,15 @@ def main():
             "command_first_word_unresolved" in _buw,
         )
         _penv = aurora._command_env("perch run x", {"PATH": "/usr/bin:/bin"})
+        # 跨平台口径（2026-12-03）：兜底目录只在**本机真的存在**时才追加，
+        # ⛔ 不假定 /opt/homebrew/bin 一定在（Linux CI 上它本来就不存在）。
+        _pparts = [x for x in _penv.get("PATH", "").split(":") if x]
+        _pknown = {"/opt/homebrew/bin", "/usr/local/bin"}
         total += 1; passed += test(
             "子进程 PATH 兜底：只追加缺失的常用目录，原有顺序不动",
-            _penv.get("PATH", "").startswith("/usr/bin:/bin")
-            and "/opt/homebrew/bin" in _penv.get("PATH", "").split(":")
+            _pparts[:2] == ["/usr/bin", "/bin"]
+            and set(_pparts[2:]) <= _pknown
+            and all(Path(x).is_dir() for x in _pparts[2:])
             and _penv.get("PYTHONUTF8") == "1",
         )
         # 卡内命令先编译（2026-11-27 真事故）：test_command 的括号从生下来就配不上，
