@@ -2912,7 +2912,7 @@ def main():
                 "base=Path('/Users/nath/dia-skills/skills'); "
                 "roots=['配套判据库Zojuta','对鸟Deducere']; "
                 "[subprocess.run([sys.executable,r+'/scripts/selftest.py'],"
-                "capture_output=True,text=True,timeout=600) for r in roots]\""),
+                "text=True,timeout=600) for r in roots]\""),
         }
         # 夹具自建临时库根（2026-12-03）：⛔ 不拿本机库路径当夹具
         _uroot = Path(tempfile.mkdtemp(prefix="up-roots-"))
@@ -2958,6 +2958,37 @@ def main():
             "卡升级：⛔ 不改 acceptance／description／goal（那是卡的意图，机器不替人重写）",
             all(k not in _ch for k in ("acceptance", "description", "goal", "name")),
         )
+        _capture = shlex.join([
+            sys.executable, "-c",
+            'import subprocess; result=subprocess.run(["/bin/echo", "ok"], '
+            'capture_output=True, text=True); assert result.stdout.strip() == "ok"',
+        ])
+        _capture_task = dict(card_base, build_command=_capture, test_command=_capture)
+        _capture_changes, _, _capture_warnings = _cu.upgrade_task(_capture_task)
+        _capture_blocked, _capture_lint = aurora.preflight_refusals(_capture_task)
+        total += 1; passed += test(
+            "卡升级：保留读取 stdout 的构建和测试，预检提示但不阻断",
+            _capture_task["build_command"] == _capture and _capture_task["test_command"] == _capture
+            and _capture_task.get("card_schema") == _cu.CARD_SCHEMA_VERSION
+            and not _capture_changes and not _capture_warnings and not _capture_blocked
+            and sum(item.get("code") == "card_command_capture_output" for item in _capture_lint) == 2,
+        )
+        _capture_paths = [str(_uroot / root_name) for root_name in ("禅院塔Zojuta", "对鸟Deducere")]
+        for _capture_option in ("capture_output=True", "capture_output = True"):
+            _capture_roots = shlex.join([
+                sys.executable, "-c",
+                f"import subprocess,sys; roots={_capture_paths!r}; "
+                "[subprocess.run([sys.executable,r+'/scripts/selftest.py'], "
+                f"{_capture_option}, text=True).stdout.strip() == 'expected' or sys.exit(17) for r in roots]",
+            ])
+            _capture_roots_task = {"id": "up-capture-roots", "test_command": _capture_roots}
+            _roots_changes, _, _roots_warnings = _cu.upgrade_task(_capture_roots_task)
+            total += 1; passed += test(
+                "卡升级：多根测试保留捕获输出的断言（%s）" % _capture_option,
+                _capture_roots_task["test_command"] == _capture_roots
+                and "test_groups" not in _capture_roots_task
+                and not _roots_changes and not _roots_warnings,
+            )
         _os_mode = __import__("os")
         _os_mode.environ["AURORA_CARD_AUTOUPGRADE"] = "0"
         _off = {"id": "up-o", "test_command": "x capture_output=True"}
