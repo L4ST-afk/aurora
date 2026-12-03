@@ -11,16 +11,13 @@
 - **新增文档**：`references/channel-fault.md`（通道故障≠实现失败）、`card-guard.md`（卡面判据）、
   `exit-codes.md`、`handoff.md`、`improve.md`、`selftest-segments.md`、`usage-ledger.md`、
   `view-address.md`、`voice-layer.md`；`references/card-fields.md`、`crew.md`、`pr-gate.md` 等同步定稿。
+- **航卡升级保留输出捕获**：自动升级保留构建和测试中的 `capture_output=True`，让依赖子进程输出的断言仍能运行。
+  含输出捕获的多根测试保留原命令。预检继续提示慢测试的静默超时风险。
 - **公开面收口**：型号名、内部评审通道与内部项目名改成通用说法（外部评审通道／外部实现通道／
   评审 CLI）；`card_upgrade.py` 的默认根目录从写死路径改成当前工作目录。
 - **未纳入镜像**：一次性内部迁移脚本（`card_stamp`／`card_sync`／`card_supersede_p2`／
   `card_mixed_migrate`）只在正本使用，不上公开面。
 - **自检**：本仓 `scripts/selftest.py` 全量跑过（结果见提交正文）。
-
-## 未发版 · 航卡升级保留输出捕获
-
-- 自动升级保留构建和测试中的 `capture_output=True`，让依赖子进程输出的断言仍能运行。
-  含输出捕获的多根测试保留原命令。预检继续提示慢测试的静默超时风险。
 
 ## 未发版（2026-12-02）· 身份闸：新面孔判人签，未登记的联署直接拦
 
