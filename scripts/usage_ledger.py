@@ -17,6 +17,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import filelock
+
 USAGE_FILE = "usage.jsonl"
 
 # 用途分档：五类，够用即止（⛔ 不再细分）
@@ -31,7 +33,7 @@ def usage_path(directory) -> Path:
 
 def record(directory, *, task_id, stage, purpose, model, input_tokens,
            output_tokens, cost, elapsed_seconds, finish="stop", at=None) -> dict:
-    """追加一条账。原子写：先写临时文件再 rename，⛔ 不留半条。
+    """在同一任务的写锁内追加一条账，临时文件原子替换。
 
     `cost` 传 None ⇒ `priced: false`，记「未定价」；⛔ 用 0 伪装。
     """
@@ -54,23 +56,26 @@ def record(directory, *, task_id, stage, purpose, model, input_tokens,
         "finish": finish,
     }
     path = usage_path(directory)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # 原子追加：整份重写到临时文件再 rename（账文件不大，简单可靠）
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".usage-", suffix=".tmp")
+    # 锁独立文件，跨越 usage.jsonl 的原子替换，读者仍可直接读取旧版或新版。
+    handle = filelock.open_locked(path.with_suffix(".lock"))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(existing)
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".usage-", suffix=".tmp")
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(existing)
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    finally:
+        filelock.release(handle)
     return row
 
 

@@ -858,6 +858,161 @@ def vote_command(reviewer_id, verdict, reported_id=None, status=None, reason=Non
             f"{payload!r}))\"")
 
 
+def _usage_ledger_race_probe(root, aurora_script=AURORA):
+    repo = root / "repo"
+    _git_init(repo)
+    task_id = "fastlane-usage"
+    pause_path = root / "deferred-paused"
+
+    def command(code):
+        return "{} -c {}".format(shlex.quote(sys.executable), shlex.quote(code))
+
+    card = {
+        "id": task_id, "description": "本地快道用量账回归", "acceptance": ["文档已更新"],
+        "allowed_paths": ["docs/fixture.md"], "protected_paths": [], "timeout_seconds": 20,
+        "max_attempts": 1, "cost_ceiling": 1, "exclusive": True, "risk": "low",
+        "approval_policy": "legacy_all",
+        "implement_command": command(
+            "from pathlib import Path; Path('docs').mkdir(exist_ok=True); "
+            "Path('docs/fixture.md').write_text('fixture')"),
+        "build_command": command("from pathlib import Path; assert Path('docs/fixture.md').is_file()"),
+        "smoke_command": command(
+            "from pathlib import Path; assert Path('docs/fixture.md').read_text() == 'fixture'"),
+        "test_command": command("print('local full test')"),
+        "review_commands": [command(
+            "import time; from pathlib import Path\n"
+            "limit = time.monotonic() + 10\nwhile not Path(%r).is_file():\n"
+            "    assert time.monotonic() < limit; time.sleep(.01)\n"
+            "print('verdict: pass')" % str(pause_path))],
+    }
+    source = root / "cards.json"
+    write(source, json.dumps({"tasks": [card]}))
+    silent = root / "silent-bin" / "osascript"
+    write(silent, "#!/bin/sh\nexit 0\n")
+    silent.chmod(0o700)
+    env = {k: v for k, v in os.environ.items() if k not in _LAUNCH_IDENTITY_ENV}
+    env.update(AURORA_CREW_HOME=str(root / "crew"), AURORA_NOTIFY_CMD="", AURORA_VIEW="0",
+               AURORA_FORCE_ALL="0", PATH=str(silent.parent) + os.pathsep + env.get("PATH", ""))
+
+    # 后台测试暂停在发布前。新实现里评审探到同一写锁便放后台先发布；
+    # 旧实现里评审先发布，随后后台替换基于旧账制作的临时文件。
+    child = """
+import json, os, sys, threading
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import aurora
+
+root = Path(sys.argv[2])
+paused = root / "deferred-paused"
+release_deferred = threading.Event()
+deferred_ledgered = threading.Event()
+bases = {}
+contended = False
+replace = os.replace
+open_locked = aurora.filelock.open_locked
+ledger_append = aurora.ledger_append
+
+def lock_with_probe(path, blocking=True):
+    global contended
+    if (Path(path).name == "usage.lock" and paused.is_file()
+            and threading.current_thread() is threading.main_thread()):
+        try:
+            handle = open_locked(path, blocking=False)
+        except aurora.filelock.LockBusy:
+            contended = True
+            release_deferred.set()
+        else:
+            aurora.filelock.release(handle)
+    return open_locked(path, blocking=blocking)
+
+def replace_in_order(source, target):
+    if Path(target).name != "usage.jsonl":
+        return replace(source, target)
+    rows = [json.loads(line) for line in Path(source).read_text().splitlines()]
+    stage = rows[-1]["stage"]
+    if stage in ("review", "test(deferred)"):
+        bases[stage] = [row["stage"] for row in rows[:-1]]
+    if stage == "test(deferred)":
+        paused.touch()
+        if not release_deferred.wait(10):
+            raise RuntimeError("review did not reach the usage ledger")
+        return replace(source, target)
+    replace(source, target)
+    if stage == "review":
+        release_deferred.set()
+        if not deferred_ledgered.wait(10):
+            raise RuntimeError("deferred command ledger did not finish")
+
+def append_and_signal(directory, entry):
+    result = ledger_append(directory, entry)
+    if entry["stage"] == "test(deferred)":
+        deferred_ledgered.set()
+    return result
+
+os.replace = replace_in_order
+aurora.filelock.open_locked = lock_with_probe
+aurora.ledger_append = append_and_signal
+sys.argv = ["aurora", *sys.argv[3:]]
+try:
+    sys.exit(aurora.main())
+finally:
+    (root / "writer-snapshots.json").write_text(json.dumps({"bases": bases, "contended": contended}))
+"""
+
+    def cli(*options):
+        return subprocess.run([sys.executable, "-B", "-c", child, str(aurora_script.resolve().parent),
+                               str(root), "--repo", str(repo), *options],
+                              env=env, capture_output=True, text=True, timeout=30)
+
+    assert cli("init", "--file", str(source)).returncode == 0
+    result = cli("run", "--task", task_id, "--no-view", "--json")
+    assert result.returncode == 0 and json.loads(result.stdout)["fast_lane"], result.stderr
+    evidence = repo / ".aurora" / "tasks" / task_id / "evidence"
+
+    def rows(name):
+        return [json.loads(line) for line in (evidence / name).read_text(encoding="utf-8").splitlines()]
+
+    accounted = rows("usage.jsonl")
+    commands = rows("ledger.jsonl")
+    trace = json.loads((root / "writer-snapshots.json").read_text(encoding="utf-8"))
+    expected = ["implement", "build", "smoke", "test(deferred)", "review"]
+    assert [(row["stage"], row["exit"]) for row in commands] == [
+        (stage, 0) for stage in expected
+    ], commands
+    return (trace["contended"] and trace["bases"] == {
+        "test(deferred)": expected[:3], "review": expected[:4],
+    } and [row["stage"] for row in accounted] == expected
+        and all(row["priced"] is False and row["cost"] is None for row in accounted)
+        and "用量账写入失败" not in result.stderr)
+
+
+def _usage_ledger_publish_probe(root, usage, locks):
+    directory = root / "task"
+    read_only = (usage.read_all(directory) == [] and usage.total(directory)["count"] == 0
+                 and not directory.exists())
+    common = {"task_id": "fixture", "stage": "review", "purpose": "review",
+              "model": {"provider": "fake", "model": "fixture"},
+              "input_tokens": 10, "output_tokens": 2, "elapsed_seconds": 1}
+    prior = usage.record(directory, cost=0.125, **common)
+    path = usage.usage_path(directory)
+    original = path.read_bytes()
+    with unittest.mock.patch.object(usage.os, "replace", side_effect=PermissionError("fixture")):
+        try:
+            usage.record(directory, cost=None, **common)
+        except PermissionError:
+            failed = True
+        else:
+            failed = False
+    preserved = failed and path.read_bytes() == original and not list(path.parent.glob(".usage-*.tmp"))
+    handle = locks.open_locked(path.with_suffix(".lock"), blocking=False)
+    locks.release(handle)
+    retried = usage.record(directory, cost=None, **common)
+    total = usage.total(directory)
+    return (read_only, preserved and usage.read_all(directory) == [prior, retried]
+            and retried["priced"] is False and retried["cost"] is None
+            and total["count"] == 2 and total["unpriced"] == 1 and total["cost"] == 0.125)
+
+
 SEGMENT_MAP = {
     # 段 key → 覆盖文件前缀（判据正本见 references/selftest-segments.md）
     "aurora": ("scripts/aurora.py",),
@@ -10871,6 +11026,18 @@ def main():
                 and (_au_mod._usage_summary(_e2e) or {}).get("unpriced") == 1)
         except Exception as exc:  # noqa: BLE001
             total += 9; FAILED_NAMES.append("用量账／假模型用例不可用：%s" % exc)
+        try:
+            import filelock as _usage_filelock
+            import usage_ledger as _usage_module
+            with tempfile.TemporaryDirectory(prefix="usage-atomic-") as usage_tmp:
+                usage_root = Path(usage_tmp)
+                concurrent = _usage_ledger_race_probe(usage_root)
+                read_only, recoverable = _usage_ledger_publish_probe(usage_root, _usage_module, _usage_filelock)
+            total += 1; passed += test("快道后台测试与前台评审同时记用量，命令账和用量账逐笔对应", concurrent)
+            total += 1; passed += test("读空用量账不创建目录或锁", read_only)
+            total += 1; passed += test("用量账发布失败保留旧账，释放锁且重试仍记未定价", recoverable)
+        except Exception as exc:  # noqa: BLE001
+            total += 3; FAILED_NAMES.append("用量账并发与发布用例不可用：%s" % exc)
 
         known, unknown = [], []
         if "--no-baseline" not in sys.argv:
