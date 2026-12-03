@@ -8032,6 +8032,52 @@ def main():
     except Exception as exc:  # noqa: BLE001
         total += 3; FAILED_NAMES.append("在航仓库身份判据不可用：%s" % exc)
 
+    # ps 回退同时核对仓库与完整任务 ID，并接受 ps 展示的含空格参数。
+    with tempfile.TemporaryDirectory(prefix="aurora-liveness-") as probe_root:
+        from unittest.mock import patch as patch_process
+
+        probe_repo = Path(probe_root).resolve() / "repo with spaces"
+        other_repo = Path(probe_root).resolve() / "other repo"
+
+        def reported_alive(args, pid=None, cwd=None):
+            pid = os.getpid() + 1 if pid is None else pid
+            process = subprocess.CompletedProcess([], 0, f"{pid} python3 scripts/aurora.py {args}\n")
+            with (patch_process.object(_cap_mod.subprocess, "run", return_value=process),
+                  patch_process.object(_cap_mod, "_process_cwd", return_value=cwd, create=True)):
+                return _cap_mod._run_process_alive(probe_repo, "same-card")
+
+        total += 1; passed += test(
+            "在航探活：同仓其他卡和任务号前缀都不占本卡航道",
+            not reported_alive(f'--repo "{probe_repo}" run --task other-card')
+            and not reported_alive(f'--repo "{probe_repo}" run --task same-card-extra')
+            and not reported_alive(f'--repo="{probe_repo}" run --task=same-card-extra')
+            and not reported_alive("run --task same-card-extra"),
+        )
+        total += 1; passed += test(
+            "在航探活：显式含空格仓库和完整任务号保持兼容",
+            reported_alive(f"--repo {probe_repo} --quiet run --task same-card")
+            and reported_alive(f"--repo={probe_repo} run --task=same-card --resume")
+            and reported_alive(f'--repo "{probe_repo}" run --task "same-card"')
+            and not reported_alive(f"--repo {other_repo} run --task=same-card"),
+        )
+        total += 1; passed += test(
+            "在航探活：本进程不占本卡航道，重复任务参数取实际生效的最后一个",
+            not reported_alive(f'--repo "{probe_repo}" run --task=same-card', os.getpid())
+            and not reported_alive("run --task same-card --task other-card")
+            and reported_alive("run --task=other-card --task=same-card"),
+        )
+        total += 1; passed += test(
+            "在航探活：相对仓库按被观察进程的目录解析，异仓同名卡不占航道",
+            reported_alive("--repo=. run --task=same-card", cwd=probe_repo) is True
+            and reported_alive("--repo . run --task same-card", cwd=other_repo) is False
+            and reported_alive("--repo '..' run --task same-card", cwd=probe_repo / "nested") is True,
+        )
+        total += 1; passed += test(
+            "在航探活：无法读取同名进程的相对仓库归属时保留未知",
+            reported_alive("--repo . run --task same-card") is None
+            and reported_alive("--repo . run --task other-card") is False,
+        )
+
     # (h27i) 回落链接受 landing_unverifiable（2026-11-28 用户令：水手探活失败改 gui）。
     #        hx 回执不带模型身份 ⇒ probe_role 返 ok=None + unverifiable；
     #        旧版 resolve_fallback 只认 ok is True，于是回落链永远判 no_channel。
