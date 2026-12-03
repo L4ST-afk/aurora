@@ -591,7 +591,8 @@ def _run_notify_channel(command, timeout, method):
     """
     started = time.monotonic()
     try:
-        proc = subprocess.run(command, timeout=timeout, capture_output=True, text=True)
+        proc = subprocess.run(command, timeout=timeout, capture_output=True,
+                              encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired as exc:
         elapsed = int((time.monotonic() - started) * 1000)
         err = _notify_err_summary(getattr(exc, "stderr", "") or "超时 %ss 未返回" % timeout)

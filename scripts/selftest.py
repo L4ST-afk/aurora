@@ -4253,6 +4253,24 @@ def main():
             and json.loads(notify_task_path.read_text(encoding="utf-8"))["state"] in aurora.TERMINAL_STATES,
         )
 
+        decode_channels = [
+            ("osascript", [sys.executable, "-c",
+                           r"import os; os.write(1, b'out\xff'); os.write(2, b'error \xfe\n'); raise SystemExit(7)"], 5),
+            ("hook", [sys.executable, "-c", "raise SystemExit(0)"], 5),
+        ]
+        with unittest.mock.patch.object(aurora, "_notify_channels", return_value=decode_channels):
+            decode_result = aurora.strait_notify(notify_repo, {"id": "notify-decode"}, "implementing",
+                                                  "stage_stalled", force=True, event="stage_stalled")
+        saved_decode = json.loads(notify_ledger.read_text(encoding="utf-8").splitlines()[-1])
+        total += 1; passed += test(
+            "通知子进程输出有坏字节时保留退出码、继续执行 hook 并记账",
+            decode_result["method"] == "hook" and decode_result["rc"] == 0
+            and [(channel["rc"], channel["err"]) for channel in decode_result["channels"]]
+            == [(7, "error \ufffd"), (0, "")]
+            and saved_decode["event"] == "stage_stalled"
+            and saved_decode["notify"] == decode_result,
+        )
+
         # 取件口：终态落 .aurora/inbox/<task_id>.json；重复终态幂等且保留 read。
         inbox_file = notify_repo / ".aurora" / "inbox" / "notify.json"
         inbox_before = json.loads(inbox_file.read_text(encoding="utf-8")) if inbox_file.is_file() else {}
