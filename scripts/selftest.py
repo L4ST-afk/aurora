@@ -242,6 +242,138 @@ def _git_init(repo):
     git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init")
 
 
+def _hold_cli_probe(root, aurora_script=AURORA):
+    def cli(repo, *options):
+        return subprocess.run([sys.executable, "-B", str(aurora_script),
+                               "--repo", str(repo), "--json", "hold", *options],
+                              capture_output=True, text=True, timeout=10)
+
+    def holds(repo):
+        result = cli(repo, "--list")
+        result.check_returncode()
+        return json.loads(result.stdout)["holds"]
+
+    # 甲暂停在写入或替换前，乙用非阻塞探针确认遇到真实文件锁，再正常排队。
+    # 旧版无锁，乙会先发布，甲才会恢复。两端执行的都是正式 hold CLI。
+    child = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import aurora
+
+repo, role, mode = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+def park():
+    (repo / "a-ready").touch()
+    deadline = time.monotonic() + 15
+    while not (repo / "a-release").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("hold fixture did not release the first writer")
+        time.sleep(0.01)
+if role == "a" and mode == "replace":
+    replace = aurora.os.replace
+    def replace_after_wait(source, target):
+        if Path(target) == repo / ".aurora" / "hold.json":
+            (repo / "temp-name").write_text(Path(source).name, encoding="utf-8")
+            park()
+        return replace(source, target)
+    aurora.os.replace = replace_after_wait
+elif role == "a":
+    write_hold = aurora.write_hold
+    def write_after_wait(repo, body):
+        park()
+        return write_hold(repo, body)
+    aurora.write_hold = write_after_wait
+else:
+    open_locked = aurora.filelock.open_locked
+    def lock_with_probe(path, blocking=True):
+        if path.name == "hold.lock":
+            try:
+                handle = open_locked(path, blocking=False)
+            except aurora.filelock.LockBusy:
+                (repo / "b-blocked").touch()
+            else:
+                aurora.filelock.release(handle)
+        return open_locked(path, blocking=blocking)
+    aurora.filelock.open_locked = lock_with_probe
+sys.argv = ["aurora", "--repo", str(repo), "hold", *sys.argv[5:]]
+sys.exit(aurora.main())
+"""
+
+    def race(mode):
+        repo = root / mode
+        repo.mkdir()
+        if mode == "release":
+            cli(repo, "--task", "old", "--reason", "old hold").check_returncode()
+        original = holds(repo)
+
+        def start(role, *options):
+            return subprocess.Popen(
+                [sys.executable, "-B", "-c", child, str(aurora_script.resolve().parent),
+                 str(repo.resolve()), role, mode, *options],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+
+        def wait_for(marker, process):
+            deadline = time.monotonic() + 5
+            while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return marker.exists()
+
+        first, second = start("a", "--task", "kept", "--reason", "first hold"), None
+        try:
+            if not wait_for(repo / "a-ready", first):
+                return False
+            next_action = ("--task", "old", "--release") if mode == "release" else (
+                "--task", "second", "--reason", "second hold")
+            second = start("b", *next_action)
+            blocked = wait_for(repo / "b-blocked", second)
+            unchanged_during_write = blocked and holds(repo) == original
+            (repo / "a-release").touch()
+            _, first_error = first.communicate(timeout=10)
+            second_output, second_error = second.communicate(timeout=10)
+        finally:
+            for process in (first, second):
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate()
+        expected = {"task:kept": "first hold"}
+        if mode != "release":
+            expected["task:second"] = "second hold"
+        final = {item["scope"]: item["reason"] for item in holds(repo)}
+        temp_ok = (mode != "replace"
+                   or ((repo / "temp-name").read_text(encoding="utf-8") != "hold.json.tmp"
+                       and not list((repo / ".aurora").glob("*hold.json.*"))))
+        return (unchanged_during_write and first.returncode == second.returncode == 0
+                and not first_error and not second_error and final == expected and temp_ok
+                and (mode != "release" or "撤掉 1 条" in second_output))
+
+    serial = root / "serial"
+    serial.mkdir()
+    list_read_only = holds(serial) == [] and not (serial / ".aurora").exists()
+    first = cli(serial, "--scope", "skill:fixture", "--reason", "before", "--until-hours", "1")
+    previous = holds(serial)
+    twice = [cli(serial, "--scope", "skill:fixture", "--reason", "after") for _ in range(2)]
+    current = holds(serial)
+    first_release = cli(serial, "--scope", "skill:fixture", "--release")
+    second_release = cli(serial, "--scope", "skill:fixture", "--release")
+    serial_ok = (first.returncode == 0 and len(previous) == 1
+                 and previous[0].get("until", 0) > time.time()
+                 and all(result.returncode == 0 for result in twice)
+                 and len(current) == 1 and current[0]["scope"] == "skill:fixture"
+                 and current[0]["reason"] == "after" and "until" not in current[0]
+                 and first_release.returncode == second_release.returncode == 0
+                 and "撤掉 1 条" in first_release.stdout
+                 and "没有这条停航" in second_release.stdout and holds(serial) == [])
+    return [
+        ("并发新增不同停航范围，第二写者等待且两条都保留", race("add")),
+        ("并发新增与解禁，已解禁的范围不会复活", race("release")),
+        ("并发停航发布使用独立临时文件，发布前仍可只读列单", race("replace")),
+        ("空仓停航列表不创建数据目录或写锁", list_read_only),
+        ("停航同范围更新、到期字段与重复解禁保持原行为", serial_ok),
+    ]
+
+
+
 def _sparse_worktree_probe(root):
     """B4 稀疏检出的机械探针（2026-11-27 晚加）。
 
@@ -1796,6 +1928,10 @@ def main():
                             hold={"holds": [{"scope": "skill:天明渡Aurora", "until": 100}]},
                             now=1000) is None,
         )
+        with tempfile.TemporaryDirectory(prefix="aurora-hold-cli-") as hold_tmp:
+            hold_checks = _hold_cli_probe(Path(hold_tmp))
+        for name, ok in hold_checks:
+            total += 1; passed += test(name, ok)
         total += 1; passed += test(
             "排队：验靶命令里出现 aurora.py 不算「写天明渡」（用装置≠改装置）",
             aurora.queue_tier({"id": "x", "goal_check": "python3 skills/天明渡Aurora/scripts/aurora.py status"}) == 1,
