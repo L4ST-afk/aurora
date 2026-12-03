@@ -119,6 +119,8 @@ aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + �
 
 全量细则（五段细节、船员闸三态、两级探活、随口说角色、多 harness、豆包 harness 两个硬伤、GUI 航海日志三件补救、探活缓存、评审时间预算）⇒ [references/first-run.md](references/first-run.md)。
 
+**Windows 开箱（2026-12-03）**：体检那一步会**报本机 bash 情况**；没有就说明后果（卡里命令是 bash 语法，`cmd`／`pwsh` 跑不通）并**主动问一句要不要下载**内置 bash（单文件 Rust 解释器，约 1.7 MB，MIT）。默认 No，`--yes` 不代答（要装给 `--with-bash`）；下载先核整包 sha256 再核 exe sha256，不符一个字节都不落盘，许可证与 `PROVENANCE.json` 随件落盘。装了之后 `aurora.py` 自动走 `bash -c`（`AURORA_SHELL=<路径>` 可指别处，`=0` 关掉回到 cmd/pwsh）。⛔ 默认仍 `shell=True`，其它平台行为不变。
+
 **实现席三态（1.29.0 · 用户令）**：`implement_command`（外部手，正常路径）／`implementer: "host"`（宿主代做：
 循环 ⛔ 不跑命令、不假装实现成功，等 `evidence/implement.done.json`（`files_changed`／`gates`／`why_host`；
 可选 `worktree_fingerprint`）到场再 `run --task <id> --resume` 续 build/test/评审；没交接单就停 `implementing`、退出码 3、`result.md` 写明缺什么）／
@@ -333,6 +335,14 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 - 只在真命中时挂（路径段命中／名字命中），⛔ 不猜产出物类型；`--no-chain` 一件不挂，人写的 `skills` 优先。
 - 细则、两种关系的判据、发布流程：[references/skill-chain.md](references/skill-chain.md)。
 
+## 同场联动（可选件，2026-12-03）
+
+`aurora run` 进 planning 之前读一次库根 `linkage.manifest.json` 的 `guides["aurora"]`：此刻同场的是谁、该按谁的口径做。读数写进 `loop.log` 一行与 `task.json.linkage`；**只读、不阻塞、不改裁决**，缺件照常开船并留 `degraded` 痕。
+
+- 清单由使用者自己的技能库生成，本仓不生产它，⛔ 不许把别处的规则表抄进来。
+- 单件环境（只有本仓、库根没有清单）自动跳过——读到「跳过」就是降级态，⛔ 当失败。
+- 阻塞式联动（等谁、等多久）**另开航卡**；本件只按口径做，⛔ 拿它卡住发船。
+
 ## 三方证据
 
 成功需要三类证据分别成立：
@@ -448,6 +458,8 @@ GUI 是常驻服务（`aurora.py view`），端口 8870–8889，无鉴权、只
 
 端口固定 **8870** 只归正本仓（⛔ 不因残留占着就漂到 8871）；临时仓／自检实例一律走 **8890 段**（`preferred_port_for()` 判 scratch）。
 地址三层：本机 `127.0.0.1:8870`、局域网 `<本机 IP>:8870`、**固定名 `<LocalHostName>.local:8870`**（要固定地址就收藏这只，需 mDNS）。
+
+**不替你开窗、临时页会自关（2026-12-03）**：自动弹浏览器只在「stdin 与 stdout 都是终端」时发生（`AURORA_VIEW_OPEN=1/0` 强制开关），agent 会话里只印地址。仓根在系统临时目录的页默认无人访问 **15 分钟**后自己退出（`AURORA_VIEW_IDLE` 可调、`--idle-timeout 0` 不限），且只绑 `127.0.0.1`（⛔ 抢 `*:8890`）；正本页不设寿命。
 查地址不问不猜：`aurora view --address` 只报当前地址与存活。细则见 [view-address.md](references/view-address.md)。
 
 ## DX 档（2026-11-24）

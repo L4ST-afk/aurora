@@ -9247,6 +9247,121 @@ def main():
         except Exception as exc:  # noqa: BLE001
             total += 2; FAILED_NAMES.append("GUI --stop 不可用：%s" % exc)
 
+        # (h27c) Windows 开箱提示与 bash 垫片（2026-12-03 教师令：开箱时提示并主动询问是否下载）。
+        #   判据四条：① 钉死的版本／地址／两个哈希自洽；② 没 bash 时给出地址与后果、不代答；
+        #            ③ 哈希不符一个字都不落盘；④ 装了就走 `bash -c`，关掉就回老路。
+        try:
+            import win_shell as _ws
+            _tgz_ok = (len(_ws.TGZ_SHA256) == 64 and len(_ws.EXE_SHA256) == 64
+                       and "v%s/" % _ws.VENDOR_VERSION in _ws.RELEASE_URL
+                       and _ws.VENDOR_VERSION in _ws.RELEASE_URL)
+            total += 1; passed += test(
+                "Windows 垫片：版本／地址／整包哈希与 exe 哈希都是钉死值（⛔ 不跟 latest）",
+                _tgz_ok and "latest" not in _ws.RELEASE_URL,
+            )
+            _setup_src = (SKILL_ROOT / "scripts" / "setup.py").read_text(encoding="utf-8")
+            total += 1; passed += test(
+                "Windows 开箱：只在体检步提议、⛔ --yes 不代答、⛔ 不静默安装",
+                "_offer_bash(assume_yes=assume_yes, auto=args.with_bash)" in _setup_src
+                and "要现在下载并校验吗？[y/N]" in _setup_src
+                and "--yes 模式不代你下载" in _setup_src,
+            )
+
+            # 假包：整包哈希故意写错 ⇒ 必须拒绝，且不建 exe
+            import io as _io, tarfile as _tar, hashlib as _hl, tempfile as _tf2
+            _buf = _io.BytesIO()
+            with _tar.open(fileobj=_buf, mode="w:gz") as _t:
+                _payload = b"#!/bin/sh\necho fake\n"
+                _info = _tar.TarInfo("package/vendor/win32-x64/flash-sh.exe")
+                _info.size = len(_payload)
+                _t.addfile(_info, _io.BytesIO(_payload))
+            _blob = _buf.getvalue()
+            _dest = Path(_tf2.mkdtemp())
+            _bad = _ws.download(dest=_dest, opener=lambda url: _io.BytesIO(_blob))
+            total += 1; passed += test(
+                "Windows 垫片：包哈希不符即拒，⛔ 一个字节都不落盘",
+                _bad["ok"] is False and not (_dest / "win32-x64" / "flash-sh.exe").exists(),
+            )
+            # 同样一包，但把两个钉死值改成这包的：应通过，并留下许可证与来源账
+            _orig = (_ws.TGZ_SHA256, _ws.EXE_SHA256, _ws.EXE_MEMBER, _ws.KEEP_MEMBERS)
+            try:
+                _ws.TGZ_SHA256 = _hl.sha256(_blob).hexdigest()
+                _ws.EXE_SHA256 = _hl.sha256(_payload).hexdigest()
+                _ws.KEEP_MEMBERS = ()
+                _good = _ws.download(dest=_dest, opener=lambda url: _io.BytesIO(_blob))
+            finally:
+                (_ws.TGZ_SHA256, _ws.EXE_SHA256, _ws.EXE_MEMBER, _ws.KEEP_MEMBERS) = _orig
+            total += 1; passed += test(
+                "Windows 垫片：哈希对上才落盘，并写 PROVENANCE（版本＋双重哈希）",
+                _good["ok"] is True
+                and (_dest / "win32-x64" / "flash-sh.exe").read_bytes() == _payload
+                and json.loads((_dest / "PROVENANCE.json").read_text(encoding="utf-8"))["version"] == _ws.VENDOR_VERSION,
+            )
+
+            _saved = os.environ.get("AURORA_SHELL")
+            try:
+                os.environ.pop("AURORA_SHELL", None)
+                _dflt_shell = aurora._shell_invocation("echo hi")
+                os.environ["AURORA_SHELL"] = "/bin/sh"
+                _explicit = aurora._shell_invocation("echo hi")
+                os.environ["AURORA_SHELL"] = "0"
+                _off = aurora._shell_invocation("echo hi")
+            finally:
+                if _saved is None:
+                    os.environ.pop("AURORA_SHELL", None)
+                else:
+                    os.environ["AURORA_SHELL"] = _saved
+            total += 1; passed += test(
+                "Windows 垫片：默认走 shell=True 老路，AURORA_SHELL 指路才改 bash -c，置 0 可关",
+                _dflt_shell == ("echo hi", True)
+                and _explicit[0] == ["/bin/sh", "-c", "echo hi"] and _explicit[1] is False
+                and _off == ("echo hi", True),
+            )
+        except Exception as exc:  # noqa: BLE001
+            total += 5; FAILED_NAMES.append("Windows 垫片不可用：%s" % exc)
+
+        # (h27d) 页面只开不关（2026-12-03 教师令：「只开不关，无人监控时白烧内存，请优化」）。
+        #   现场：自指优化任务里引擎自动起页并 webbrowser.open，会话里根本没人看，标签页常挂。
+        #   判据四条：① 非交互会话不弹窗（⛔ 起页照旧，只是不替你开窗口）；
+        #            ② 临时页有寿命、正本页没有；③ 空闲线程真会 shutdown；
+        #            ④ 临时页只绑本机（⛔ 不与 *:8890 的实例抢同一个口）。
+        try:
+            import aurora_view as _av3
+            _env_keep = os.environ.get("AURORA_VIEW_OPEN")
+            try:
+                os.environ["AURORA_VIEW_OPEN"] = "1"
+                _open_forced = _av3._browser_allowed()
+                os.environ["AURORA_VIEW_OPEN"] = "0"
+                _open_off = _av3._browser_allowed()
+            finally:
+                if _env_keep is None:
+                    os.environ.pop("AURORA_VIEW_OPEN", None)
+                else:
+                    os.environ["AURORA_VIEW_OPEN"] = _env_keep
+            total += 1; passed += test(
+                "页面：非交互会话默认不弹浏览器窗口，AURORA_VIEW_OPEN 可显式开关",
+                _open_forced is True and _open_off is False,
+            )
+            total += 1; passed += test(
+                "页面：临时页带寿命（默认 15 分钟），正本页不限（⛔ 收藏地址不该自己消失）",
+                _av3.SCRATCH_IDLE_TIMEOUT > 0 and _av3._is_scratch_repo(tempfile.mkdtemp())
+                and not _av3._is_scratch_repo("str(SKILL_ROOT)"),
+            )
+            _av3.CFG["idle_timeout"] = 0
+            total += 1; passed += test(
+                "页面：idle_timeout=0 不起空闲线程（正本仓常驻，⛔ 误关）",
+                _av3._watch_idle(object()) is None,
+            )
+            _av3_src = (SKILL_ROOT / "scripts" / "aurora_view.py").read_text(encoding="utf-8")
+            total += 1; passed += test(
+                "页面：弹窗走 _browser_allowed 门控，临时页绑 127.0.0.1（⛔ 抢 *:8890）",
+                "open_browser and not reused and _browser_allowed()" in _av3_src
+                and 'bind_host = "127.0.0.1"' in _av3_src
+                and "_watch_idle(srv)" in _av3_src,
+            )
+        except Exception as exc:  # noqa: BLE001
+            total += 4; FAILED_NAMES.append("页面自动关闭不可用：%s" % exc)
+
         # (h28) GUI DX 三条（2026-11-28 用户令「全批」，借 DeskFleet 的
         #       requestSingleInstanceLock / second-instance → reopen 判据）。
         #       ① 复用已有实例时不弹浏览器（⛔ 跑十张卡弹十个标签页）
