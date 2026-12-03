@@ -597,15 +597,17 @@ def _run_notify_channel(command, timeout, method):
 
 
 def _notify_channels(task, state, reason, text):
-    """按降级顺序给出要试的通道：osascript 先，AURORA_NOTIFY_CMD 后。
+    """按降级顺序给出启用的通道：osascript 先，AURORA_NOTIFY_CMD 后。
 
-    ⛔ 两条都试、都记账：hook 是用户自己挂的跨设备通道，osascript 失败不代表 hook 也失败。
+    ⛔ 启用的通道都试、都记账：桌面弹窗关闭或失败时，已配置的 hook 仍会执行。
     """
-    script_text = (text.replace("\\", "\\\\").replace('"', "'")
-                   .replace("\n", " ").replace("\r", " "))
-    channels = [("osascript", ["osascript", "-e",
-                              'display notification "%s" with title "天明渡航次" sound name "Glass"'
-                              % script_text], 5)]
+    channels = []
+    if os.environ.get("AURORA_DESKTOP_NOTIFY") != "0":
+        script_text = (text.replace("\\", "\\\\").replace('"', "'")
+                       .replace("\n", " ").replace("\r", " "))
+        channels.append(("osascript", ["osascript", "-e",
+                                       'display notification "%s" with title "天明渡航次" sound name "Glass"'
+                                       % script_text], 5))
     hook = os.environ.get("AURORA_NOTIFY_CMD")
     if hook:
         channels.append(("hook", [hook, task["id"], state, str(reason or "")], 10))

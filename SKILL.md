@@ -505,8 +505,8 @@ GUI 是常驻服务（`aurora.py view`），端口 8870–8889，无鉴权、只
 航次跑完必须看得见。三件各司其职，细节与字段表见 [references/notify.md](references/notify.md)：
 
 - **通知结果入账**：`.aurora/notifications.jsonl` 每条带 `notify`（`method`／`rc`／`err`／`ms`）。
-  `osascript` 与 `AURORA_NOTIFY_CMD` 两条都试、都记账；失败时 `rc≠0` 且 `err` 非空，
-  并往 stderr 打一行「提醒未送达」。⛔ 不再出现「异常被静默吞掉」。
+  启用的通道都执行并记账。命令前设置 `AURORA_DESKTOP_NOTIFY=0` 可关闭本机弹窗，
+  保留已配置的 `AURORA_NOTIFY_CMD`、通知账和取件口。通道失败时仍往 stderr 打一行「提醒未送达」。
 - **取件口**：终态写 `.aurora/inbox/<task_id>.json`（`state`／`ts`／`reason`／`name`／`attempts`），
   重复写幂等且保留 `read`。`aurora inbox` 列未读，`--read [--task <id>]` 清读。
 - **阻塞等待**：`aurora wait --task <id>` 阻塞到终态（已是终态立即 0，超时退 4）。只读。

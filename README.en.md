@@ -159,6 +159,8 @@ Resume a beached task with `run --task <id> --resume`. Running `init` again refr
 
 When the prior implementation/build/test passed and the worktree fingerprint is unchanged, or a valid host handoff exists and no implementer will run, `--resume` takes a **closing pass**: it does not reserve an implementer lane and logs `lane_skipped`. Build/test/goal, independent review, boundary checks, and captain signature still run normally. Runs that need an implementer still use the capacity gate. Lane shortages only add the `lane_unavailable` stop reason and preserve prior attempts, fingerprints, and gate evidence.
 
+Prefix a command with `AURORA_DESKTOP_NOTIFY=0` to silence desktop notifications for that command and its children, including a detached engine and watcher. The notification log, inbox, and any configured `AURORA_NOTIFY_CMD` still run. See [notifications and inbox](references/notify.md).
+
 ## Self-Check and Verification
 
 ```bash

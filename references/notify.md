@@ -28,16 +28,16 @@ except Exception:
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `notify.strong` | bool | 这一条是否触发了强提醒 |
+| `notify.strong` | bool | 事件是否属于强提醒类别，独立于启用通道数 |
 | `notify.channels[]` | list | 每条通道各一条读数，按降级顺序 |
 | `notify.channels[].method` | str | `osascript`（本机弹窗）／`hook`（`AURORA_NOTIFY_CMD`） |
 | `notify.channels[].rc` | int | 子进程退出码。**0 才算送达** |
 | `notify.channels[].err` | str | stderr 压成一行的摘要（≤200 字符）；空 stderr 就是空串 |
 | `notify.channels[].ms` | int | 这条通道耗时（毫秒） |
-| `notify.method` | str | 取第一条 `rc=0` 的通道；全失败时取最后一条 |
-| `notify.rc` | int | 与 `method` 同一通道的退出码 |
-| `notify.err` | str | 同上通道的 stderr 摘要 |
-| `notify.ms` | int | 同上通道的耗时 |
+| `notify.method` | str 或 null | 取第一条 `rc=0` 的通道；全失败时取最后一条 |
+| `notify.rc` | int 或 null | 与 `method` 同一通道的退出码 |
+| `notify.err` | str 或 null | 同上通道的 stderr 摘要 |
+| `notify.ms` | int 或 null | 同上通道的耗时 |
 
 `rc` 的两个约定值：**124** ＝ 超时未返回（coreutils 惯例）；**127** ＝ 命令起不来
 （`OSError`，例如机器上没有 `osascript`）。其余就是子进程自己的退出码。
@@ -47,8 +47,17 @@ except Exception:
 1. `osascript -e 'display notification ...'`（本机弹窗，超时 5s）
 2. `AURORA_NOTIFY_CMD <task_id> <state> <reason>`（用户自挂的跨设备通道，超时 10s）
 
-两条**都试、都记账**：`osascript` 失败不代表 hook 也失败。`AURORA_NOTIFY_CMD` 为空则只有一条。
-`method` 取第一条成功的；全失败取最后一条（最接近用户的那条），保留它的 `rc`／`err`。
+启用的通道都执行并记账。用 `AURORA_DESKTOP_NOTIFY=0` 跳过 `osascript`，已配置的
+`AURORA_NOTIFY_CMD` 照常执行。没有启用通道时，强提醒事件仍写入账本，`channels` 为空，
+四个结果字段为 `null`。终态仍落取件单。
+
+```sh
+AURORA_DESKTOP_NOTIFY=0 aurora run --task example --detach
+AURORA_DESKTOP_NOTIFY=0 aurora commit --task example --yes
+```
+
+设置只作用于本次命令的进程树，分离启动的引擎与监视器也会继承。另行发起的
+`watch`、`commit` 或 `run --resume` 可再次使用此前缀。
 
 ### 失败不阻断，但必须喊
 
