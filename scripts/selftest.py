@@ -504,6 +504,65 @@ def _clean_dry_run_probe(root):
     return checks
 
 
+def _clean_preview_signature_probe(root, aurora_script=AURORA):
+    repo = root / "repo"
+    _git_init(repo)
+    store = repo / ".aurora"
+    cards = store / "tasks"
+    for task_id, state in (("awaiting", "ready_to_commit"), ("signed", "committed")):
+        worktree = store / "worktrees" / task_id
+        branch = "aurora/" + task_id
+        git(repo, "worktree", "add", "-q", "-b", branch, str(worktree)).check_returncode()
+        if state == "committed":
+            write(worktree / "signed.txt", "signed\n")
+            git(worktree, "add", "signed.txt").check_returncode()
+            git(worktree, "-c", "user.email=a@b", "-c", "user.name=a",
+                "commit", "-qm", "signed fixture").check_returncode()
+        task_dir = cards / task_id
+        write(task_dir / "task.json", json.dumps({
+            "id": task_id, "state": state, "worktree": str(worktree), "branch": branch,
+        }))
+        write(task_dir / "loop.log", "original log\n")
+        write(task_dir / "evidence" / "receipt.json", json.dumps({"state": state}))
+
+    def clean(*options):
+        return subprocess.run(
+            [sys.executable, "-B", str(aurora_script), "--repo", str(repo), "clean", *options],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+
+    def snapshot():
+        files = {path.relative_to(cards): path.read_bytes()
+                 for path in cards.rglob("*") if path.is_file()}
+        return (files, git(repo, "worktree", "list", "--porcelain").stdout,
+                git(repo, "show-ref", "--heads").stdout)
+
+    before = snapshot()
+    pending = clean("--task", "awaiting", "--dry-run")
+    batch = clean("--all-clean")
+    signed = clean("--task", "signed", "--dry-run")
+    forced = clean("--task", "awaiting", "--dry-run", "--force")
+    after = snapshot()
+    real = clean("--task", "awaiting")
+    return [
+        ("待签字的干净 worktree 在单卡预演仍被跳过",
+         pending.returncode == 10 and "DRY 跳过 awaiting" in pending.stderr
+         and "还没签字" in pending.stderr),
+        ("批量预演仅将已提交的卡列为可收",
+         batch.returncode == 10 and batch.stdout.splitlines() == ["可收 1 张：signed"]
+         and "跳过 1 张（未通过回收检查，原样保留）：awaiting" in batch.stderr),
+        ("已提交卡的预演说明分支会保留",
+         signed.returncode == 0 and "保留分支" in signed.stderr),
+        ("显式强制预演仍按原条件放行待签字的干净 worktree",
+         forced.returncode == 0 and "DRY 可收 awaiting" in forced.stderr),
+        ("两种预演均不改日志、状态、凭据、分支或 worktree 登记", before == after),
+        ("正式回收仍拒绝待签字卡并保留工作树",
+         real.returncode == 10 and "还没签字" in real.stderr
+         and (store / "worktrees" / "awaiting").is_dir()
+         and git(repo, "show-ref", "--verify", "refs/heads/aurora/awaiting").returncode == 0),
+    ]
+
+
 def _land_probe(root):
     """`land`：提交的活要真进正本，三种「不硬来」的边界也要真守住（2026-11-30 加）。
 
@@ -1264,6 +1323,10 @@ def main():
             passed += test(name, ok)
         dryrun_checks = _clean_dry_run_probe(Path(tempfile.mkdtemp(prefix="aurora-dryrun-")))
         for name, cond in dryrun_checks:
+            total += 1; passed += test(name, cond)
+        with tempfile.TemporaryDirectory(prefix="aurora-clean-preview-") as preview_tmp:
+            preview_checks = _clean_preview_signature_probe(Path(preview_tmp))
+        for name, cond in preview_checks:
             total += 1; passed += test(name, cond)
 
         # quarantine（1.30.44）：被拦的改动只存档不删源，记录要带质量与恢复命令。
