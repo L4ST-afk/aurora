@@ -1134,17 +1134,7 @@ SEGMENT_WRITES_ROOT = ("aurora",)
 
 
 def segment_enabled(key):
-    """这一段本轮要不要跑。⛔ 只减「跑哪些段」，不减段内断言。
-
-    2026-12-02 降级：分段隔离实测有 **15 处跨段依赖**（段 A 用段 B 赋值的变量），
-    如 `card_base`（host→crew）、`crew_home`／`inbox`／`cards_dir`（parallel→host）。
-    靠补默认值修不完——它需要一层「共享夹具」，那是重构。
-
-    ⇒ 默认**关闭**：只有显式设 `AURORA_SELFTEST_SEGMENTS=1` 才生效。
-    默认行为与旧版一致（全量），⛔ 不把未验证的隔离当默认。
-    """
-    if os.environ.get("AURORA_SELFTEST_SEGMENTS") != "1":
-        return True
+    """使用入口确定的有效选段，只减「跑哪些段」，不减段内断言。"""
     return ACTIVE_SEGMENTS is None or key in ACTIVE_SEGMENTS
 
 
@@ -1176,41 +1166,56 @@ def segments_for(changes):
     return picked, "按改动选中 %d 段：%s" % (len(picked), "、".join(sorted(picked)))
 
 
+def _select_selftest_segments(argv, experimental):
+    """返回有效选段、提示原因和是否手动指定，供启动时共用。"""
+    if "--only-changed" not in argv and "--only" not in argv:
+        return None, None, False
+    # 分段仍是实验功能，例如 host 单段需要 parallel 的部分夹具。
+    if not experimental:
+        return None, "实验分段未启用 ⇒ 全量", False
+    if "--only-changed" in argv:
+        paths = []
+        for token in argv[argv.index("--only-changed") + 1:]:
+            if token.startswith("--"):
+                break
+            paths.append(token)
+        segments, reason = segments_for(paths)
+        return segments, reason, False
+    idx = argv.index("--only")
+    want = argv[idx + 1] if idx + 1 < len(argv) else ""
+    picked = {name.strip() for name in want.split(",") if name.strip()}
+    unknown = picked - set(SEGMENT_MAP)
+    if unknown:
+        return None, "未知段 %s ⇒ 全量" % ",".join(sorted(unknown)), False
+    return picked or None, "手动指定", True
+
+
+def _selftest_segment_selection_probe():
+    disabled, reason, disabled_manual = _select_selftest_segments(["--only", "host"], False)
+    manual, _, is_manual = _select_selftest_segments(["--only", "host"], True)
+    changed, _, changed_manual = _select_selftest_segments(
+        ["--only-changed", "scripts/host_seat.py"], True)
+    return (disabled is None and "实验分段未启用" in reason
+            and _segment_lock_path(disabled, manual=disabled_manual) == SELFTEST_LOCK
+            and manual == changed == {"host"}
+            and _segment_lock_path(manual, manual=is_manual)
+            == SELFTEST_LOCK.with_name(SELFTEST_LOCK.name + ".host")
+            and _segment_lock_path(changed, manual=changed_manual) == SELFTEST_LOCK)
+
+
 def main():
-    global CURRENT_VARIANT, ACTIVE_SEGMENTS
+    global CURRENT_VARIANT
     passed = 0
     total = 0
     # 分段（2026-12-02）：sparse 段可能被 --only 跳过，先给默认值，
     # 否则归集时 UnboundLocalError（实测：--only usage 直接崩）。
     sparse_total = 0
     sparse_passed = 0
-    # 分段（2026-12-02）：⛔ 不给参数 ⇒ 全量，默认行为不变。
-    _argv = sys.argv[1:]
-    if "--only-changed" in _argv:
-        _idx = _argv.index("--only-changed")
-        _paths = []
-        for _tok in _argv[_idx + 1:]:
-            if _tok.startswith("--"):
-                break
-            _paths.append(_tok)
-        ACTIVE_SEGMENTS, _seg_reason = segments_for(_paths)
-        print("SELFTEST_SEGMENTS " + ("full" if ACTIVE_SEGMENTS is None else ",".join(sorted(ACTIVE_SEGMENTS)))
-              + "  ← " + _seg_reason, flush=True)
-    elif "--only" in _argv:
-        _idx = _argv.index("--only")
-        _want = _argv[_idx + 1] if _idx + 1 < len(_argv) else ""
-        _picked = {x.strip() for x in _want.split(",") if x.strip()}
-        _unknown = _picked - set(SEGMENT_MAP)
-        if _unknown:
-            print("SELFTEST_SEGMENTS full  ← 未知段 %s ⇒ 全量" % ",".join(sorted(_unknown)), flush=True)
-            ACTIVE_SEGMENTS = None
-        else:
-            ACTIVE_SEGMENTS = _picked or None
-            print("SELFTEST_SEGMENTS " + (",".join(sorted(ACTIVE_SEGMENTS)) if ACTIVE_SEGMENTS else "full")
-                  + "  ← 手动指定", flush=True)
     started_fingerprint = source_fingerprint()
     print("SELFTEST_SOURCE " + started_fingerprint, flush=True)
     total += 1; passed += test("全量自检出源树单实例锁：第二实例拒入，释放后可再拿", selftest_lock_probe())
+    total += 1; passed += test("自检有效选段与写锁一致，未开启实验时走全量锁",
+                              _selftest_segment_selection_probe())
     # 2026-12-02：card_base 被 host 与 crew 两段共用 ⇒ 定义在段外、with 之前，
     # 否则 --only crew 时它未定义（实测 UnboundLocalError）。
     card_base = {
@@ -11294,50 +11299,26 @@ def main():
         return 0 if not unknown else 1
 
 
-def _parse_segments_from_argv():
-    """从 argv 预解析段（在拿锁之前就要知道跑哪段）。
-
-    为什么不能等 main()：`entrypoint()` 先拿锁再调 main()，而锁的粒度取决于段。
-    实测踩过：段锁逻辑写对了，但拿锁时 ACTIVE_SEGMENTS 还是 None ⇒ 全部拿全局锁，
-    `--only gate` 与 `--only usage` 照样互斥。
-    """
-    global ACTIVE_SEGMENTS
-    argv = sys.argv[1:]
-    if "--only" in argv:
-        idx = argv.index("--only")
-        want = argv[idx + 1] if idx + 1 < len(argv) else ""
-        picked = {x.strip() for x in want.split(",") if x.strip()}
-        if picked and not (picked - set(SEGMENT_MAP)):
-            ACTIVE_SEGMENTS = picked
-    return ACTIVE_SEGMENTS
-
-
-def _segment_lock_path():
-    """段锁路径（2026-12-02，第四层）。
-
-    为什么要段锁：全局一把锁会把「跑 host 段」与「跑 review 段」也互斥，
-    而这两段实测**零处写 SKILL_ROOT**（只读），并行安全。
-    但 `aurora` 段写 `judgments.md` 与 `zz-selftest-*` ⇒ 它必须拿**全局锁**，
-    与其他任何段互斥。
-
-    判据：
-      · `--only <单段>` 且该段不在 SEGMENT_WRITES_ROOT 里 ⇒ 段锁（可并行）
-      · 其余一切情况（全量、多段、aurora 段）⇒ 全局锁（行为与旧版一致）
-    """
-    segs = ACTIVE_SEGMENTS
-    if segs and len(segs) == 1:
-        only = next(iter(segs))
+def _segment_lock_path(segments, *, manual):
+    """手动选择单个只读段才使用段锁，其余走全量锁。"""
+    if manual and segments and len(segments) == 1:
+        only = next(iter(segments))
         if only not in SEGMENT_WRITES_ROOT:
-            return SELFTEST_LOCK.with_name(SELFTEST_LOCK.name + "." + only), only
-    return SELFTEST_LOCK, None
+            return SELFTEST_LOCK.with_name(SELFTEST_LOCK.name + "." + only)
+    return SELFTEST_LOCK
 
 
 def entrypoint():
     """单实例＋完整结束判据；异常／中断是 INCONCLUSIVE，不伪装成测试红或绿。"""
+    global ACTIVE_SEGMENTS
     sys.path.insert(0, str(SKILL_ROOT / "scripts"))
     import filelock
-    _parse_segments_from_argv()
-    lock_path, seg_name = _segment_lock_path()
+    ACTIVE_SEGMENTS, reason, manual = _select_selftest_segments(
+        sys.argv[1:], os.environ.get("AURORA_SELFTEST_SEGMENTS") == "1")
+    lock_path = _segment_lock_path(ACTIVE_SEGMENTS, manual=manual)
+    if reason is not None:
+        selected = ",".join(sorted(ACTIVE_SEGMENTS)) if ACTIVE_SEGMENTS else "full"
+        print("SELFTEST_SEGMENTS " + selected + "  ← " + reason, flush=True)
     try:
         lock = filelock.open_locked(lock_path, blocking=False)
     except filelock.LockBusy:

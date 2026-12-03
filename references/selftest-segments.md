@@ -11,16 +11,22 @@
 
 ## 二、怎么用
 
+分段默认关闭。仅当设置 `AURORA_SELFTEST_SEGMENTS=1`，`--only` 和 `--only-changed`
+才选择分段。未打开开关时，这两个参数会报告 `SELFTEST_SEGMENTS full`，并与普通全量自检共用同一把锁。
+
 ```sh
-# 按改动自动选段（引擎在 test 阶段调这个）
-python3 scripts/selftest.py --only-changed "skills/天明渡Aurora/scripts/aurora.py"
-
-# 手动指定段
-python3 scripts/selftest.py --only aurora,review
-
-# 不给参数 ⇒ 全量（默认行为不变）
+# 默认全量
 python3 scripts/selftest.py
+
+# 实验模式：按改动自动选段
+AURORA_SELFTEST_SEGMENTS=1 python3 scripts/selftest.py --only-changed scripts/aurora.py
+
+# 实验模式：手动指定段
+AURORA_SELFTEST_SEGMENTS=1 python3 scripts/selftest.py --only aurora,review
 ```
+
+实验模式仍有跨段夹具依赖。单独运行 `--only host` 会缺少 `parallel` 段定义的船员和收卡夹具，
+出现 `UnboundLocalError`。需要验证宿主席时可用默认全量自检。
 
 ## 三、判据（三条，缺一即升全量）
 
@@ -55,7 +61,7 @@ python3 scripts/selftest.py
 ```
 改动 → 快道判（risk:low + smoke + 白名单/惰性新增）
         ├─ 过 ⇒ 前台只跑 smoke，全量后台补跑
-        └─ 不过 ⇒ test 阶段跑 --only-changed 选出的段
+        └─ 不过 ⇒ test 阶段照常跑，启用实验分段时才按 --only-changed 选段
 ```
 
 快道管「要不要现在就跑全量」，本表管「跑全量时先跑哪几段」。
@@ -69,9 +75,9 @@ python3 scripts/selftest.py
 **做法**：不改 `selftest.py` 内部（`total`/`passed` 是 `main()` 局部变量，798/741 处引用，
 段函数化成本极高），改用**子进程 + 段锁**：每段一个独立进程，各建自己的临时世界。
 
-**前提已验**：段锁生效（`--only gate` 与 `--only usage` 同时跑，两段都 rc=0、都没被锁挡）。
-安全边界也验了：`host`／`review` 零处写 SKILL_ROOT（只读，可并行）；`aurora` 写
-`judgments.md` 与 `zz-selftest-*`（拿全局锁，独占）。
+**实验模式下已验**：段锁生效（`--only gate` 与 `--only usage` 同时跑，两段都 rc=0、都没被锁挡）。
+文件写入检查中，`host`／`review` 未写入 SKILL_ROOT，`aurora` 会写
+`judgments.md` 与 `zz-selftest-*`。这些检查只涉及文件写入，跨段夹具仍需单独验证。
 
 **为什么仍然判死**：
 
@@ -85,9 +91,8 @@ python3 scripts/selftest.py
 
 这与第二层「只省段内」是同一个根因：**段外前置开销是共享的，且无法通过分段消除**。
 
-**踩到的真 bug（已修，保留价值）**：段锁逻辑写对了，但 `entrypoint()` 先拿锁、
-`main()` 才解析参数 ⇒ 拿锁时 `ACTIVE_SEGMENTS` 还是 `None`，全部走全局锁，并行失效。
-修法：`_parse_segments_from_argv()` 把参数解析提到拿锁之前。
+入口在拿锁前确定实际选段。仅实验模式中手动指定单个只读段时使用该段自己的锁。
+按改动自动选段、手动选择多段、选择 `aurora` 段和全量自检沿用同一把全量锁。
 
 **结论**：`selftest_parallel.py` 保留（它记录了这条路怎么走、边界在哪），
 但**默认不要用**。要真提速，得先把 `main()` 的前置夹具与段解耦——那是重构，不是并行。
