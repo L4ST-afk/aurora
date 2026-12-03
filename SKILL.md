@@ -466,7 +466,8 @@ GUI 是常驻服务（`aurora.py view`），端口 8870–8889，无鉴权、只
 
 航次跑完必须看得见。三件各司其职：**通知结果入账**（`.aurora/notifications.jsonl`，每条带 `notify`）、**取件口**（终态写 `.aurora/inbox/<task_id>.json`，`aurora inbox` 列未读）、**阻塞等待**（`aurora wait --task <id>`）。GUI 顶栏与 `<title>` 显示未读数。
 
-字段表、失败语义与全部细节见 [notify.md](references/notify.md)。⛔ 不再出现「异常被静默吞掉」：两条通知路都试、都记账，失败时 `rc≠0` 且 `err` 非空。
+在命令前设置 `AURORA_DESKTOP_NOTIFY=0` 可关闭本次本机弹窗，保留已配置的 `AURORA_NOTIFY_CMD`、通知账和取件口。
+启用的通道照常执行并记账，送达失败时往 stderr 打印「提醒未送达」。字段表与失败语义见 [notify.md](references/notify.md)。
 
 ## 独立性与语气（2026-11-25，1.13.0）
 

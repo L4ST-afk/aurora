@@ -181,7 +181,8 @@ python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ### 长航次的主动播报与断点恢复
 
 - `run --detach` 用新 session 启动引擎和监视器，stdio 写入日志；启动器被杀后引擎继续运行。`evidence/launch.json` 保存 PID、命令、日志和起始 mtime，登记锁＋真实 PID／run 锁双重查重，终态也不覆盖仍存活的 watcher。健康核对只认本轮新写入；JSON 真源原子替换。需要续跑时使用 `run --resume --detach`。
-- 每次状态变化都追加 `.aurora/notifications.jsonl`；阻塞、终态、待签字、停滞和中断才发系统强提醒。`watch --follow` 输出同一事件流，可由主会话持续监听；默认 1800 秒无阶段心跳报 `stage_stalled`，可用 `AURORA_STALL_NOTIFY_SECONDS` 调整。监听只报告，不改状态或裁决。
+- 每次状态变化都追加 `.aurora/notifications.jsonl`；阻塞、终态、待签字、停滞和中断才发强提醒。`watch --follow` 输出同一事件流，可由主会话持续监听；默认 1800 秒无阶段心跳报 `stage_stalled`，可用 `AURORA_STALL_NOTIFY_SECONDS` 调整。监听只报告，不改状态或裁决。
+- 在命令前设置 `AURORA_DESKTOP_NOTIFY=0` 可关闭本次本机弹窗，保留通知账、取件单和已配置的 `AURORA_NOTIFY_CMD`。分离启动的引擎与监视器继承此设置。详见 [通知与取件](references/notify.md)。
 - 宿主首次进入待签字时，引擎立即把 build/test/goal、改动清单、现有票、缺口和签字／续跑／提交命令写入 `evidence/waiting.md`，同时输出到 stderr；`run --json` 的 stdout 仍是纯 JSON。
 - 外层杀掉引擎且尚无回执时，`--resume` 只从成功实现或修复、其后的成功 build/test 活账恢复：命令必须一致，build/test 的测试前后指纹都必须等于当前工作树，且无漂移。恢复件记 `evidence/resume_plan.json`，保留 task／episode／逻辑 run 并生成新 launch／attempt，只免重跑实现器，build/test/goal/评审/宿主签字仍重跑；证据不足或工作树被改过就重跑实现器。⛔ 不凭静默或退出码猜测成功，也不伪造成功 receipt。
 

@@ -3972,7 +3972,7 @@ def main():
         write(fake_bin / "osascript", "#!/bin/sh\necho 'boom: 通知被拒' >&2\nexit 7\n")
         os.chmod(fake_bin / "osascript", 0o755)
         notify_env = {"PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
-                      "AURORA_NOTIFY_CMD": ""}
+                      "AURORA_NOTIFY_CMD": "", "AURORA_DESKTOP_NOTIFY": "1"}
         notify_terminal = run(notify_repo, "run", "--task", "notify", "--no-view", env=notify_env)
         notify_ledger = notify_repo / ".aurora" / "notifications.jsonl"
         notify_entries = ([json.loads(line) for line in
@@ -4036,6 +4036,35 @@ def main():
             and inbox_after_again.get("reason") == "violations"
             and inbox_after_again.get("ts") != inbox_before.get("ts")
             and inbox_after_again.get("first_ts") == inbox_before.get("first_ts"),
+        )
+
+        quiet_task = {"id": "quiet-notify", "name": "安静靠岸"}
+        with unittest.mock.patch.object(aurora, "_run_notify_channel",
+                                        return_value=("hook", 0, "", 1)) as notify_channel:
+            with unittest.mock.patch.dict(os.environ, {"AURORA_DESKTOP_NOTIFY": "0",
+                                                       "AURORA_NOTIFY_CMD": "fixture-hook"}):
+                quiet_watch = aurora.strait_notify(notify_repo, quiet_task, "implementing",
+                                                   "stage_stalled", force=True, event="stage_stalled")
+            with unittest.mock.patch.dict(os.environ, {"AURORA_DESKTOP_NOTIFY": "0",
+                                                       "AURORA_NOTIFY_CMD": ""}):
+                aurora.save_task(notify_repo, quiet_task, "ready_to_commit")
+        total += 1; passed += test(
+            "关闭桌面通知时，watch 强提醒仍执行已配置的 hook",
+            quiet_watch["strong"] is True and quiet_watch["method"] == "hook"
+            and notify_channel.call_args_list == [
+                unittest.mock.call(["fixture-hook", "quiet-notify", "implementing", "stage_stalled"],
+                                   10, "hook")],
+        )
+        quiet_events = [json.loads(line) for line in notify_ledger.read_text(encoding="utf-8").splitlines()]
+        quiet_last = quiet_events[-1]
+        quiet_inbox = json.loads((notify_repo / ".aurora" / "inbox" / "quiet-notify.json")
+                                 .read_text(encoding="utf-8"))
+        total += 1; passed += test(
+            "关闭全部通道时，终态仍有强提醒记录和未读取件单",
+            quiet_last["task_id"] == "quiet-notify" and quiet_last["state"] == "ready_to_commit"
+            and quiet_last["notify"] == {"strong": True, "channels": [], "method": None,
+                                        "rc": None, "err": None, "ms": None}
+            and quiet_inbox["state"] == "ready_to_commit" and quiet_inbox["read"] is False,
         )
 
         # wait：已是终态立即返回 0；pending 在 --timeout 2 下退 4；⛔ 不写状态、不建 worktree。
