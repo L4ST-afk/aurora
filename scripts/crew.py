@@ -77,6 +77,45 @@ def default_captain() -> dict:
     }
 
 
+# 宿主代实现（2026-12-02 用户令「水手设为宿主」）：水手席可以不是一条命令。
+# 这一态下引擎 ⛔ 不跑任何实现器，等宿主（**当前运行这张航卡的 agent**）亲自改文件、落
+# `evidence/implement.done.json`，再 `run --resume` 续 build/test/评审。
+#
+# ⚠️ 「宿主」是相对概念，⛔ 不是某个固定的人／机器／模型：谁在跑这张卡，谁就是宿主。
+#    所以这一态只声明「不跑命令、由当前执行者动手」，不写死任何 agent 的名字。
+#
+# 表达方式：`"sailor": {"kind": "host", "command": "", "model": {"provider": "host", "model": "宿主"}}`
+# 为什么要有它：`implementer: "host"` 原先只能逐张卡写，换全局水手时得改 20+ 张卡；
+# 而外部通道反复零落盘（qoder 502／loomy 实测两次零落盘／perch auto 卡内不执行工具），
+# 「谁动手」这件事本来就有全局默认，⛔ 不该只藏在卡面。
+HOST_KIND = "host"
+
+
+def is_host(slot) -> bool:
+    """这一席是不是「宿主代做」态（没有命令，等交接单）。"""
+    return str((slot or {}).get("kind") or "").strip().lower() == HOST_KIND
+
+
+def host_sailor_slot(note: str = "") -> dict:
+    """宿主代实现的水手席：命令留空，模型二元组写 host/宿主（诚实标注谁在动手）。
+
+    ⚠️ 「宿主」是**相对概念**（2026-12-02 用户令）：谁在跑这张航卡，谁就是宿主——
+    不是某个固定的人、机器或模型。所以这里只声明「这一席不跑命令、由当前执行者动手」，
+    ⛔ 不写死任何具体 agent 的名字。换一个 agent 接手，宿主就换了人，判据不变。
+    """
+    slot = {
+        "kind": HOST_KIND,
+        "command": "",
+        "fix_command": "",
+        "model": {"provider": "host", "model": "宿主"},
+        "scope": "实现席＝宿主（当前运行这张航卡的 agent 亲自改文件）："
+                 "⛔ 不跑命令，等 evidence/implement.done.json 后 run --resume",
+    }
+    if note:
+        slot["note"] = note
+    return slot
+
+
 CREW_SCHEMA = {
     "version": 1,
     "sailor": {"command": "", "fix_command": "", "model": None},
@@ -149,8 +188,17 @@ def validate_card_crew(raw, where="crew"):
             continue
         if not isinstance(slot, dict):
             raise ValueError("{}.{} 必须是命令字符串或 {{command, model}}".format(where, role))
+        # 宿主态：命令必须为空（这一席不跑命令），kind 只认 host。
+        # ⛔ 别允许「kind=host 又带一条命令」——那会让「谁动手」变成两说。
+        kind = str(slot.get("kind") or "").strip().lower()
+        if kind and kind != HOST_KIND:
+            raise ValueError("{}.{}.kind 只认 \"host\"（宿主代实现），收到 {!r}".format(where, role, slot.get("kind")))
+        if kind == HOST_KIND and str(slot.get("command") or "").strip():
+            raise ValueError("{}.{} 声明了 kind=host 又写了 command：宿主态不跑命令，二选一".format(where, role))
         command = slot.get("command")
         if command is not None and (not isinstance(command, str) or not command.strip()):
+            if kind == HOST_KIND:
+                continue
             raise ValueError("{}.{}.command 必须是非空字符串".format(where, role))
         model = slot.get("model")
         if model is not None:
@@ -226,13 +274,22 @@ def missing_roles(crew: dict | None) -> list[str]:
     out = []
     for role in REQUIRED_ROLES:
         slot = crew.get(role) or {}
+        # 宿主态没有命令是**正常的**：这一席本来就不跑命令（等交接单）。
+        # ⛔ 别把它读成「必填角色未定」——那会让 crew 闸把整船拦在发船前。
+        if is_host(slot):
+            continue
         if not (slot.get("command") or "").strip():
             out.append(role)
     return out
 
 
 def _first_token(command: str) -> str:
-    """按 shell 引号和转义读取可执行文件名，略过前置的环境变量赋值。"""
+    """按 shell 引号和转义读取可执行文件名，略过前置的环境变量赋值。
+
+    2026-11-25 修：relay 命令形如 `AUR_PROMPT="含空格与 $PWD 的长串" python3 -c '...'`。
+    旧版 `cmd.split()` 会把引号串拆碎，`$PWD` 被当首词 ⇒ 判「找不到可执行文件」。
+    2026-12-03：改走 shlex，装到带空格的目录（`Application Support`）也能认出来。
+    """
     words = shlex.shlex(command or "", posix=True)
     words.whitespace_split = True
     words.commenters = ""
@@ -262,11 +319,31 @@ def probe_role(slot: dict) -> dict:
     「进程退出了」读成「评审通过了」。2026-11-25 实测：gemini 船长在 ask 模式下
     明确判 fail（「Ask mode 无读取与执行工具」），天明渡却记 review=pass。
     """
+    if is_host(slot):
+        # 宿主席：没有可执行文件可查，也没有模型可探——它不是一个进程。
+        # 判据只能是「这一席声明了谁动手」，⛔ 不假装跑通了一次命令。
+        #
+        # ⚠️ 四个角色的「宿主态」等的东西不一样（2026-12-02 语义扩到全席）：
+        #   实现席等 evidence/implement.done.json（交接单）；
+        #   评审席等 evidence/host-verdict.json（签字）——它必须有人投票，
+        #   所以命令不是空的，而是 host_seat.py；这里只负责说清「在等什么」。
+        declared = (slot or {}).get("model") if isinstance((slot or {}).get("model"), dict) else {}
+        _role = str((slot or {}).get("role") or "")
+        if _role in ("captain", "mate", "second_mate"):
+            _waiting = "等当前宿主在 evidence/host-verdict.json 签字（没签就 abstain）"
+        else:
+            _waiting = "等 evidence/implement.done.json 后 run --resume"
+        return {"ok": True, "exe": "host", "host": True,
+                "model": {"ok": True,
+                          "provider": str(declared.get("provider") or "host"),
+                          "model": str(declared.get("model") or "宿主")},
+                "reason": "宿主态：不跑外部命令，" + _waiting}
     command = (slot or {}).get("command") or ""
     exe = _first_token(command)
     if not exe:
         return {"ok": False, "reason": "命令为空",
-                "fix": "给这一席填一条命令：`aurora crew assign --say \"<角色> 用 <模型>\"`"}
+                "fix": "给这一席填一条命令：`aurora crew assign --say \"<角色> 用 <模型>\"`；"
+                       "要实现交给宿主就写 `--sailor-host`"}
     found = shutil.which(exe)
     if not found and not Path(exe).exists():
         reason = f"找不到可执行文件 {exe!r}（PATH 里没有）"
@@ -1284,6 +1361,15 @@ def probe(crew: dict | None, deep: bool = True) -> dict:
     pending = []
     for role in ("sailor", "captain", "mate", "second_mate"):
         slot = crew.get(role) or {}
+        if is_host(slot):
+            # 宿主态：没有命令要跑，也没有模型要探。⛔ 不报「必填角色未定」。
+            # 实现席等交接单，评审席等签字——两者等的东西不同，说清是哪个。
+            _waiting = ("等当前宿主在 evidence/host-verdict.json 签字"
+                        if role in ("captain", "mate", "second_mate")
+                        else "等 evidence/implement.done.json")
+            roles[role] = {"ok": True, "exe": "host", "host": True,
+                           "reason": "宿主态：不跑外部命令，" + _waiting}
+            continue
         if not (slot.get("command") or "").strip():
             if role in REQUIRED_ROLES:
                 roles[role] = {"ok": False, "reason": "必填角色未定"}
@@ -1295,6 +1381,10 @@ def probe(crew: dict | None, deep: bool = True) -> dict:
             pending.append((role, slot_with_role, True))
         else:
             # 浅探活：只查可执行文件，不跑模型
+            if is_host(slot):
+                roles[role] = {"ok": True, "exe": "host", "host": True,
+                               "reason": "宿主代实现：不跑命令"}
+                continue
             exe = _first_token(slot.get("command") or "")
             found = shutil.which(exe) if exe else None
             roles[role] = ({"ok": True, "exe": found or exe} if (found or (exe and Path(exe).exists()))
@@ -1351,14 +1441,44 @@ def needs_reassign(crew: dict | None, probe_result: dict | None = None) -> tuple
     return (bool(reasons), reasons + warnings)
 
 
+def host_seat_command(role: str, reviewer_id: str = "") -> str:
+    """把某一评审席落成「宿主亲自签字」的命令（host_seat.py 已支持任意 --role）。
+
+    为什么不是「不跑命令」：评审席与实现席不一样——实现席不跑命令就是「等人动手」，
+    但评审席**必须有人投票**，否则 reviews_pass 恒为 False、ready 永不成立。
+    所以「评审席＝宿主」的落地形态是：跑 host_seat.py，它不替人判，
+    只看 `evidence/host-verdict.json` 有没有当前宿主的签字；没签就 abstain。
+    """
+    rid = reviewer_id or (role + "-host")
+    return ("python3 " + str(Path(__file__).resolve().with_name("host_seat.py"))
+            + " --role " + role + " --reviewer-id " + rid)
+
+
 def apply_to_task(crew: dict, task: dict) -> dict:
     """把船员配置填进卡里**缺的**角色字段。卡上已有的⛔ 不覆盖。
 
     返回被填了哪些字段，供调用方打印。
+
+    ⚠️ 「宿主」是相对概念（2026-12-02 用户令，语义扩到全席）：任何角色被指定为宿主，
+    都是「由当前运行这张航卡的 agent 亲自做」，⛔ 不是某个固定的人／机器／模型。
+    但四个角色的「亲自做」落地形态不同，⛔ 不能一刀切：
+
+    | 角色 | 被指定为宿主时落成什么 | 为什么 |
+    |---|---|---|
+    | sailor（实现席） | 卡上 `implementer: "host"`，⛔ 不写 implement_command | 不跑命令＝等人动手，引擎停在 implementing 等交接单 |
+    | captain／mate／second_mate（评审席） | 跑 `host_seat.py --role <角色>` | 评审席**必须有人投票**，不跑命令会让 reviews_pass 恒 False |
     """
     filled = []
+    # 宿主态水手：把「谁动手」写进卡面的 implementer，⛔ 不写 implement_command。
+    # 两条边界：① 卡上已声明 implementer 的，尊重卡；② 卡上写死了自己的
+    # implement_command 的，也尊重卡（那是这张卡明确要用的实现器，⛔ 不静默夺走）。
+    sailor_slot = crew.get("sailor") or {}
+    if (is_host(sailor_slot) and "implementer" not in task
+            and not str(task.get("implement_command") or "").strip()):
+        task["implementer"] = "host"
+        filled.append("implementer")
     # 「没写」才继承；显式 ""／[] 是用户有意置空，⛔ 不拿默认值盖回。
-    sailor = (crew.get("sailor") or {}).get("command") or ""
+    sailor = "" if is_host(sailor_slot) else ((crew.get("sailor") or {}).get("command") or "")
     if sailor and "implement_command" not in task:
         task["implement_command"] = sailor
         filled.append("implement_command")
@@ -1369,21 +1489,37 @@ def apply_to_task(crew: dict, task: dict) -> dict:
 
     inherited_review_roles = []
     if "review_commands" not in task:
+        # 评审席的「宿主态」不是「没有命令」，而是「跑 host_seat 等当前宿主签字」——
+        # 所以这里判「这一席有没有东西可跑」，宿主席也算有。
+        def _review_ready(role):
+            slot = crew.get(role) or {}
+            return bool((slot.get("command") or "").strip()) or is_host(slot)
+
         if task.get("approval_policy") == "majority":
             inherited_review_roles = [
                 role for role in ("captain", "mate", "second_mate")
-                if (crew.get(role) or {}).get("command")
+                if _review_ready(role)
             ][:2]
-        elif (crew.get("captain") or {}).get("command"):
+        elif _review_ready("captain"):
             inherited_review_roles = ["captain"]
         if inherited_review_roles:
             task["review_commands"] = [
-                (crew.get(role) or {}).get("command") for role in inherited_review_roles
+                host_seat_command(role, (crew.get(role) or {}).get("reviewer_id") or "")
+                if is_host(crew.get(role) or {})
+                else (crew.get(role) or {}).get("command")
+                for role in inherited_review_roles
             ]
             if "reviewer_ids" not in task:
                 reviewer_ids = []
                 for role in inherited_review_roles:
                     slot = crew.get(role) or {}
+                    if is_host(slot):
+                        # 宿主席的 reviewer_id 就是「这一席的宿主」：用 <role>-host 作默认，
+                        # 与 host_seat.py 的缺省口径一致（captain-host）。
+                        declared = slot.get("reviewer_id")
+                        reviewer_ids.append(declared.strip() if isinstance(declared, str) and declared.strip()
+                                            else role + "-host")
+                        continue
                     declared = slot.get("reviewer_id")
                     reviewer_id = declared.strip() if isinstance(declared, str) else ""
                     if not reviewer_id:
@@ -1405,7 +1541,11 @@ def apply_to_task(crew: dict, task: dict) -> dict:
 
     panel = []
     for role in ("mate", "second_mate"):
-        cmd = (crew.get(role) or {}).get("command") or ""
+        slot = crew.get(role) or {}
+        if is_host(slot):
+            panel.append(host_seat_command(role, slot.get("reviewer_id") or ""))
+            continue
+        cmd = slot.get("command") or ""
         if cmd:
             panel.append(cmd)
     if panel and "panel_commands" not in task:
@@ -1454,6 +1594,15 @@ def describe_effective(crew: dict | None) -> str:
     for role in ("sailor", "captain", "mate", "second_mate"):
         slot = crew.get(role) or {}
         cmd = (slot.get("command") or "").strip()
+        if is_host(slot):
+            model = slot.get("model") if isinstance(slot.get("model"), dict) else {}
+            tag = "{}/{}".format(model.get("provider"), model.get("model")) if model else "host/宿主"
+            lines.append("  {:<12} {}（宿主）".format(role, tag))
+            _waiting = ("等当前宿主在 evidence/host-verdict.json 签字（没签就 abstain）"
+                        if role in ("captain", "mate", "second_mate")
+                        else "无命令：等 evidence/implement.done.json 后 run --resume")
+            lines.append("  {:<12} {}".format("", _waiting))
+            continue
         if not cmd:
             lines.append("  {:<12} （未定）".format(role))
             continue
@@ -1476,6 +1625,9 @@ def describe(crew: dict | None) -> str:
     for role in ("sailor", "captain", "mate", "second_mate"):
         slot = crew.get(role) or {}
         cmd = (slot.get("command") or "").strip()
+        if is_host(slot):
+            parts.append(f"{role}=宿主")
+            continue
         if cmd:
             short = cmd if len(cmd) <= 48 else cmd[:45] + "…"
             parts.append(f"{role}={short}")

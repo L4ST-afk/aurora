@@ -69,8 +69,8 @@ python3 scripts/pr_gate.py check --root . --base origin/main
 不升档。⛔ 逐条单跑全量自检不是默认——9 条 × 15 分钟不现实，组合末态才是真正要上线的树。
 
 **`--tmp-root` 决定临时工作树的位置。** 主自检按 `SKILL_ROOT.parents[1]` 推根的用例需要两级嵌套，
-推出来的根还要命中脱敏指纹（含 `/Users/`、库名或日期形状），否则「仓外路径」「脱敏指纹」用例会误判。
-可使用 `/tmp/prgate-<日期>/`。
+推出来的根还要命中脱敏指纹（含 `/Users/`、`dia-skills` 或日期形状），否则「仓外路径」「脱敏指纹」
+用例会误判。可使用 `/tmp/prgate-<日期>/`。
 
 产物落 `.aurora/pr-review/pr-<n>.json` 与同名 `.md`（人读版），`stack.json` 记堆叠结果。
 `.aurora/` 已进 `.gitignore`：裁决是过程件，不随仓发布。

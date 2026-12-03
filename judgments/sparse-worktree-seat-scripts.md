@@ -15,7 +15,7 @@ worktree 里存不存在**：存在才改写；不存在就保持主仓那份，
 
 2026-12-01 航次 61128VG 实测：卡改的是 `cli-anything/*`，worktree 稀疏检出只含那两个子树，
 `skills/` 整个不在里面；而 crew 的评审席命令写的是
-`python3 <库根>/skills/天明渡Aurora/scripts/review_bridge.py`——
+`python3 <技能根>/scripts/review_bridge.py`——
 无条件改写后指向不存在的路径，`python3` 0.025 秒 exit 2、输出 1 行，
 两席 verdict 全 `unknown`，引擎判 `reviewer_unavailable` **停船**。
 表象是「通道坏了」，真因是路径改写自杀：同一批 panel 席用主仓路径跑了 10.9 秒、正常出票。

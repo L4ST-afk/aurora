@@ -138,6 +138,11 @@ def load_policy(root: Path) -> dict:
             policy[key] = [str(v) for v in value]
         elif key in policy:
             policy[key] = value
+        else:
+            # 2026-12-02 修：旧版只认 DEFAULT_POLICY 里已有的键 ⇒ 策略文件里新增的段
+            # （如 `identities`）被静默丢掉，自检断言「身份白名单在位」永远红。
+            # 判据：策略文件是**人写的**，它比默认值新；未知键原样带过去，⛔ 静默丢弃。
+            policy[key] = value
     return policy
 
 

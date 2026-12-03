@@ -32,7 +32,7 @@
 | `fix_command` | 第 2 轮起接手修错。没配 ⇒ 只有 1 次机会 |
 | `build_command` | 硬门，非零退出本轮判红 |
 | `test_command` | 硬门，同上 |
-| `test_groups` | **可选，与 `test_command` 二选一**：测试组列表，由引擎并行编排（见下「测试编排」） |
+| `test_groups` | **可选，与 `test_command` 二选一**：测试组列表，由引擎并行编排（见下「测试编排」）。**给了它就不必再写 `test_command`**——引擎会把它拼成 `test_orchestrator.py --groups` 一条命令去跑 |
 | `review_commands` | 评审命令列表，各自退出码都要过（`legacy_all` 下）。默认留空并继承全局船长 |
 | `goal_check` | 目标验证，review 之后跑，进 `ready` 合取 |
 | `risk` | `high` | `low`＝想试快道（脚本另按改动实据判，不靠嘴说）；其它值/缺省＝全量 |
@@ -122,7 +122,7 @@
 | 码 | 类别 | 一句话 |
 |---|---|---|
 | `adapter_missing` | 拒 | 卡与全局默认都没有 `implement_command`，也没声明 `implementer: "host"` |
-| `acceptance_commands_missing` | 拒 | 缺 `build_command` 或 `test_command` |
+| `acceptance_commands_missing` | 拒 | 缺 `build_command`，或 `test_command` 与 `test_groups` 都没有 |
 | `reviews_never_pass` | 拒 | 卡与全局默认都没有 `review_commands` ⇒ `ready` 合取永不成立（真要免评审写 `approval_policy: "none"`） |
 | `review_quorum_invalid` | 拒 | `majority` 档要 2–3 条互不相同、且与 `reviewer_ids` 一一对应的评审命令 |
 | `reviewer_capability_missing` | 拒 | 评审命令被放进明确没有工具的档位（如 ask 模式），它会说「看不到不能判」而退出码 0 被读成通过 |
@@ -132,11 +132,16 @@
 | `slow_brain_timeout` | 警告 | 外部慢脑配 `timeout_seconds < 3600`，大概率钱花了零落盘 |
 | `attempts_without_fix` | 警告 | `max_attempts>1` 但没 `fix_command`，实际只跑一次 |
 | `reviews_ignored` | 警告 | `approval_policy: "none"`，卡上的 `review_commands` 不会被执行 |
-| `implement_command_shell_var` | 警告 | 命令里有 `$`：经 `/bin/sh -c` 展开会切坏紧邻的多字节字符 |
+| `shell_var_multibyte` | 拒 | `implement_command` 里 `$VAR` **后面紧跟中文**是必炸项：`/bin/sh -c` 会咬掉字符头几个字节，剩下的成孤立代理码位，CLI 抛 `surrogates not allowed`、实现器秒挂零落盘（2026-12-03 定位到字节层，实测 `读$VAR的卡` → `读\udc9a\udc84卡`）。fix 给 `${VAR}` 写法与 `aurora.py normalize`。命中即拒，⛔ 不降级成警告 |
+| `implement_command_shell_var` | 警告 | 命令里有 `$` 但没贴中文：这次不炸；变量后一旦紧跟中文就会崩，建议直接写 `${VAR}` |
+| `command_first_word_unresolved` | 警告 | 命令首词 `shutil.which` 解析不到 ⇒ 发船会以 **127** 直接退出、白跑一轮（2026-12-03 真事故：GUI 拉起的引擎 PATH 无 `/opt/homebrew/bin`，评审 CLI 找不到）。只查首词，复合命令不猜 |
 | `doubao_gui_needs_home` / `doubao_no_local_computer` | 警告 | 豆包两席的起手前提与「只回规划不落盘」，见 [doubao-mode.md](doubao-mode.md) |
 | `allowed_paths_outside_repo` | 警告 | 卡上 `allowed_paths` 有绝对路径落在 `--repo` 之外（改的是另一个仓）⇒ 那些改动永不进 worktree，**「只改了允许路径」与「被测指纹」两类证据对它全瞎**。不拦：`build`/`test`/`goal_check` 读绝对路径照样真验，但卡上要写清本卡由谁裁决 |
 | `acceptance_outside_allowlist` | 警告 | acceptance 里点名的落点不在本卡 `allowed_paths` 内 ⇒ 改到那儿会判 `outside_allowlist`，或这卡管了别人家的事（拆/并卡后最常见的残留）。只报不改：路径也可能写在命令里，机器判不准 |
 | `lineage_card_missing` / `lineage_card_not_pending` | 警告 | `lineage.split_from`／`split_into` 点的卡读不到，或已不是 `pending`（committed 的卡拆不动：验收项搬过去没人执行） |
+| `card_command_capture_output` | 警告 | 用了 `capture_output=True`：「在拼命跑」与「卡死」在父进程侧完全同形，静默看门狗只能判死（2026-12-02 加） |
+| `card_command_timeout_at_watchdog` | 警告 | `timeout=600` 与静默看门狗阈值撞在同一秒，分不清是「测试超时」还是「被掐死」 |
+| `card_command_serial_multiroot` | 警告 | 一条命令串扫多个根：总耗时是各组之和，任何一根慢就把整张卡拖死 |
 
 **为什么这两条是 1.30.40 加的**：同一张卡连着撞上。先是自带的测试命令括号配不上，跑到测试阶段必红；修好之后跑通了，回执却写「改动 0 个文件」——因为卡改的是仓外另一个目录。两条都不属于「实现难不难」，都属于「这卡能不能被监督」，所以都该在花钱之前说话。
 
@@ -188,3 +193,102 @@
 - 任一组 `rc≠0` 即整体 `rc=1`。⛔ 不做「多数通过」——测试是合取，不是投票。
 - 快档必须**秒级**。若某个「快档」组要跑几分钟，它就不是快档，该挪到 `slow`。
 - 慢档里若单组仍可能超过看门狗阈值（600s），把 `heartbeat_s` 压到 120s 以下。
+
+### 引擎真的会跑它（2026-12-02 补）
+
+⛔ 这条以前是假的：文档写「与 `test_command` 二选一」，但引擎**从来没读过** `test_groups`——
+它只在 `_engine_stamp` 里被记一笔，`run_stage_command` 拿的永远是 `task["test_command"]`，
+而预检又要求 `test_command` 必填。于是「文档里的好写法」在引擎里等于不存在，
+写卡 agent 只能退回内联 `python3 -c` 串扫多根——**那正是阻塞写法的来源**。
+
+现在两处都改了：
+
+| 位置 | 行为 |
+|---|---|
+| `preflight_refusals` | `test_command` **或** `test_groups` 有其一即过（`acceptance_commands_missing` 不再误杀） |
+| `run_task` | 没有 `test_command` 时用 `test_groups_command(task)` 拼成编排器命令去跑 |
+
+拼出来的形态（`shlex.quote` 过，JSON 里的引号不会把 shell 弄坏）：
+
+```
+<python> <skill>/scripts/test_orchestrator.py --groups '[{"name":"a","cmd":[...],"tier":"fast"}]'
+```
+
+### 三条阻塞写法（预检会警告，⛔ 不拦）
+
+下面三种写法在 83 张有 `test_command` 的卡里分别命中 27／22／31 张。
+文档早就写着「必看」，但**从来没人检查**——写卡 agent 每张卡都要自己重想一遍，
+想到了写对、没想到就埋一颗雷，炸的时候看起来像「测试失败」。
+
+| 码 | 写法 | 为什么它会把卡跑死 | 怎么改 |
+|---|---|---|---|
+| `card_command_capture_output` | `capture_output=True` | 子进程输出全被吞在内存里，「在拼命跑」与「卡死」在父进程侧**完全同形**，静默看门狗只能判死（61127LC 实测：9 分 04 秒零输出 → SIGTERM → 日志记 `test=-15`） | 去掉它，改逐行转发；多根／慢测试直接写 `test_groups` |
+| `card_command_timeout_at_watchdog` | `timeout=600` | 与静默看门狗阈值（`SILENCE_KILL=600s`）**撞在同一秒**，日志里分不清是「测试自己超时」还是「被看门狗掐死」 | 降到 300 以下，或改 `test_groups` 用 `heartbeat_s` 保心跳 |
+| `card_command_serial_multiroot` | 一条命令串扫多个根 | 总耗时是各组之和，任何一根慢就把整张卡拖死（实测 7 根扫 434s，其中一根占 428s） | 改 `test_groups`：每组一个根、标 `tier`，同档并行、快档先跑 |
+
+⛔ 不拦的理由：有些写法确实能跑通（快测试用 `capture_output` 也无所谓）。
+预检不替人判「你这测试快不快」，只把代价在花钱前说清。
+
+## 航卡自动升级（`card_schema`，2026-12-02）
+
+天明渡自己迭代快，写卡规范跟着变。规范一变，库里几十张老卡就落后了。
+但**开航时只关心这一张**——遍历全库改卡是拿开航的时间还历史债，而且会撞上
+「已入港卡改卡面无效」的规矩，白改。
+
+⇒ **只升级当前要开的那张卡**。其余卡等它自己被开航时再升。每张卡一生只升一次。
+
+### 版本号
+
+当前规范版本是 `scripts/card_upgrade.py` 的 `CARD_SCHEMA_VERSION`。
+改任何**会影响卡能不能跑**的约定时 +1（新增可选字段不算，改必填／改口径算）。
+
+卡上升级后写 `"card_schema": <版本>`。开航时比对：
+
+| 卡上状态 | 动作 |
+|---|---|
+| 没有 `card_schema` | 老卡，跑一次升级 |
+| `card_schema` < 当前版本 | 规范变过，跑一次升级 |
+| `card_schema` == 当前版本 | 跳过（零成本快路） |
+| `state: committed` | 不动（改卡面无效，要开 `-p2`） |
+
+### 三档处置
+
+| 档 | 判据 | 动作 |
+|---|---|---|
+| **安全** | 纯机械改写，语义不变 | 直接改，记 `auto_upgraded` |
+| **提示** | 需人判断 | 只警告，不改 |
+| **阻断** | 改不了又跑不了 | 交给 `preflight_refusals` 原有阻断 |
+
+安全档目前四条（都在 `card_upgrade.py` 里，各有自检钉住）：
+
+1. **旧名换现名**：历史卡里的旧称谓统一换成现行名（映射表随正本维护，镜像不列）
+   （路径形态换全名，散文形态换简称）
+2. **去掉 `capture_output=True`**：只影响输出去哪，判 rc 不受影响
+3. **`timeout=600` → 300**：与看门狗阈值错开
+4. **串多根扫 → `test_groups`**：只认 `roots=[...]` 字面量，认不出就原样留着并警告
+
+⛔ **不改** `acceptance`／`description`／`goal`／`name`——那是卡的意图，机器不该替人重写。
+⛔ **不改** 已入港的卡。
+
+### 开关
+
+| 环境变量 | 行为 |
+|---|---|
+| 不设（默认） | 开航时自动升级并落盘 |
+| `AURORA_CARD_AUTOUPGRADE=0` | 完全关闭 |
+| `AURORA_CARD_AUTOUPGRADE=dry` | 只报不改（不写戳） |
+
+### 落盘
+
+升级结果同时写两处，只写一处会让两边不一致（`run_task` 开头从盘上补字段，
+盘上旧值会把刚升好的盖回去）：
+
+- `.aurora/tasks.json`（索引，声明入口）
+- `.aurora/tasks/<id>/task.json`（盘上副本，推进类字段的真源）
+
+⛔ 只写升级碰过的字段 + `card_schema` 戳，不整张重写（那会把别人并发改的字段冲掉）。
+
+### 升级失败不拦开航
+
+`card_upgrade` 抛异常时只记一条 `card_upgrade_failed` 警告，**不阻断**。
+它是优化，不是闸——闸是 `preflight_refusals`。

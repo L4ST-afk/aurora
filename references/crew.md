@@ -138,6 +138,68 @@ references 拆分、判据归位、补自检闸、修死链字面、卡住时换
 | 宿主 | `implementer: "host"` | **不跑命令**。停在 `implementing`、退出码 3，等 `evidence/implement.done.json` 到场后 `run --resume` 续 build/test/评审 |
 | 都没有 | —— | 预检拒 `adapter_missing`（配 `fix:` 提示补哪个字段） |
 
+### 6.0 任何角色都可以是宿主（2026-12-02 用户令）
+
+上面那张表说的是**卡面**。同一件事还有一层**全局默认**：席位本身可以不是一条命令。
+
+⚠️ **「宿主」是相对概念**（用户 2026-12-02 明确纠正，且语义**扩到全席**）：
+谁在跑这张航卡，谁就是宿主——**不是某个固定的人、机器或模型**。
+所以这一态只声明「不跑外部命令、由当前执行者动手」，⛔ 不写死任何 agent 的名字。
+换一个 agent 接手，宿主就换了人；判据不变。
+
+```
+aurora crew assign --sailor-host          # 水手（实现席）＝宿主
+aurora crew assign --captain-host         # 船长（唯一通过权）＝宿主
+aurora crew assign --mate-host            # 大副（无通过权）＝宿主
+aurora crew assign --second-mate-host     # 二副（无通过权）＝宿主
+```
+
+#### 但四个角色的「亲自做」落地形态不同，⛔ 不能一刀切
+
+| 角色 | 被指定为宿主时落成什么 | 为什么 |
+|---|---|---|
+| sailor（实现席） | 卡上 `implementer: "host"`，⛔ 不写 `implement_command` | 不跑命令＝等人动手，引擎停在 `implementing` 等交接单 |
+| captain／mate／second_mate（评审席） | 跑 `host_seat.py --role <角色>` | 评审席**必须有人投票**，不跑命令会让 `reviews_pass` 恒 False、ready 永不成立 |
+
+这是最容易搞错的一处：把评审席也做成「空命令」看起来对称，实际会把整船卡死在
+`reviews_never_pass`。评审席的宿主态不是「不跑」，而是「跑 host_seat，它不替人判，
+只看 `evidence/host-verdict.json` 有没有当前宿主的签字；没签就 abstain」。
+
+写进 `~/.config/aurora/crew.json` 的形状：
+
+```json
+"sailor": {
+  "kind": "host",
+  "command": "",
+  "model": {"provider": "host", "model": "宿主"},
+  "scope": "实现席＝宿主（当前运行这张航卡的 agent 亲自改文件）：⛔ 不跑命令，等 evidence/implement.done.json 后 run --resume"
+}
+```
+
+评审席的宿主态则带命令（`host_seat.py`）与 `reviewer_id`（缺省 `<角色>-host`）。
+
+引擎在 `crew.apply_to_task` 里把这一态落成卡上的 `implementer: "host"`，⛔ 不写 `implement_command`。
+三条边界：
+
+| 情形 | 处置 |
+|---|---|
+| 卡上没写 `implementer`、也没写 `implement_command` | 继承全局 ⇒ `implementer: host`，等交接单 |
+| 卡上写死了自己的 `implement_command` | **尊重卡**：那张卡明确要用的实现器，⛔ 不静默夺走 |
+| 卡上已声明 `implementer` | 尊重卡 |
+
+配套三处同时认这一态，否则会自相矛盾：
+
+- `crew.missing_roles`：没有 command **不算**「必填角色未定」（否则 crew 闸把整船拦在发船前）。
+- `crew.probe_role`／`crew.probe`：放行并标 `host: true`，⛔ 不报「命令为空」；且**分角色说清在等什么**——实现席等 `implement.done.json`，评审席等 `host-verdict.json`。
+- `crew.validate_card_crew`：`kind=host` 又写 `command` 的卡级 `crew` 段**直接拒**——谁动手不能说两话。
+
+**为什么要有这一态**：外部通道反复零落盘。实测四类：缺凭据 502、两次 run 零落盘、
+perch auto 进卡会话后 implementing 约 22 分钟 worktree `git status` 全空、豆包 CLI 工作档一轮只回一句规划。
+而「谁动手」本来就有全局默认，⛔ 不该只藏在卡面——否则换一次水手要改 20+ 张卡。
+
+**代价照旧记账**：宿主代做的卡，评审照旧走外席，事实标签是「未由卡上实现器产出」；
+⛔ 不许写成 `implemented_by: <外部模型>`。交接单三字段（`files_changed`／`gates`／`why_host`）缺一不可，
+坏单记 `host_handoff_invalid` 并停 `stuck`。
 **为什么要宿主这一态**：`lescio-metrics-p0` 实测，水手席（GUI 通道 脑 ＋ oc 手）两次 run 都零落盘，第二次跑满
 1800s 被 `-9`。它每回合约 2 分钟，30 分钟走不到「写文件」那一步 ⇒ **慢脑当脑，宿主当手**。
 ⛔ 别用「把 timeout 加到 5400」来解决：那是拿钱赌它某回合恰好变快，账单是真的，结论仍不可复现。

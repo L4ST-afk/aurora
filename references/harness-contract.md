@@ -38,6 +38,12 @@
 
 ## 体检入口
 
-`aurora doctor`（只读）查四件：四席可用性（浅探活）、路径可写、演示卡可跑、当前 harness 日志通道。
+`aurora doctor`（只读）查五件：四席可用性（浅探活）、路径可写、演示卡可跑、**在航自洽**、当前 harness 日志通道。
+
+**在航自洽（2026-12-02 加，61201PC 实测）**：state 停在 `planning／implementing／testing／fixing／reviewing`，
+但 `run` 进程已退、回执已写终态 ⇒ 报「僵尸在航」并给归位命令。现场是 `implementer: host` 的交接单在循环内
+校验失败：旧版先 `save_task(..., "implementing")` 再裸 `return 3`，进程退了、`.lock` 释放了，state 却永久停在
+「正在跑实现器」，`status` 于是说「等这一轮跑完」——排船的人以为航道被占。容量层按进程判活早已不计航道，
+但**人读的状态**还在说谎，所以这条闸查三者自洽。⛔ 只报不改：归位是写操作，doctor 声明只读。
 每条问题都带 `fix:`；⛔ 不改配置、不收集凭据、不装包、不联网。`--quiet` 首屏只出 1 行状态＋≤3 个下一步选项，
 细节进 `.aurora/FIRST_RUN.md`；`--json` 无条件安静。

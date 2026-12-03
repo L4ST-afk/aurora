@@ -129,7 +129,7 @@ CLI 拿到孤立代理码位，落盘时抛：
 位置恒在 996 附近（＝ `fill_js` 前缀 980 字之后的第一个坏码位），**实现器秒挂、exit=2**，
 看起来像「模型没回话」，其实是命令文本在进 CLI 前就烂了。处置：
 
-- 命令里**一律写字面值**（绝对路径、卡号写死），不写 `$PWD`／`$AURORA_TASK_ID`。
-- 预检已加 `implement_command_shell_var`：命令里出现 `$` 就报，附这条修复法。
+- 变量**一律写花括号** `${AURORA_TASK_ID}`／`${AURORA_REPO}`（2026-12-03 定位：`$VAR` 后面紧跟中文必炸，sh 咬字节）。字面值也行，但花括号更通用；存量卡跑 `aurora.py normalize` 一次批改。
+- 预检两条：`shell_var_multibyte`（`$VAR` 紧贴中文 ⇒ **拒**，fix 带 `${VAR}` 写法）＋`implement_command_shell_var`（有 `$` 未贴中文 ⇒ 温和提醒）。
 - 真要传参就把值落进文件，让实现器自己读，别过 shell。
 

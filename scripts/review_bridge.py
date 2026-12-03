@@ -1147,10 +1147,24 @@ def auth_headers(auth: str) -> dict:
 
     模式与取值全在本机配置：`bearer_file` 读文件（可带 `path` 逐层取字段）、
     `key` 读环境变量或密钥库。文件路径、变量名都在 `~/.aurora/channels.json` 里。
+
+    2026-12-02 修（二副改 loomy GLM 时实测）：`ENDPOINTS` 存的是 **mode 字符串**
+    （`"bearer_file"`／`"key"`／`"none"`），而 `auth_spec()` 要的是**通道名**（`gui`／`gui2`）。
+    旧版把 mode 当通道名传进去，`auth_spec("bearer_file")` 查不到 ⇒ 回 `{'mode':'none'}`
+    ⇒ 空手发请求 ⇒ 网关回空 body、`model: ""`，桥却当成「模型没说话」。
+    现在两种入参都认：先当通道名查，查不到再看它本身是不是一个 mode 字符串。
     """
     if not auth or auth == "none":
         return {}
-    value = channels.read_secret(channels.auth_spec(auth))
+    spec = channels.auth_spec(auth)
+    if str(spec.get("mode") or "none") == "none" and auth in {"bearer_file", "key"}:
+        # 传进来的是 mode 字符串：找第一个用这个 mode 的通道，拿它的完整规格。
+        for cid in channels.channel_ids():
+            cand = channels.auth_spec(cid)
+            if str(cand.get("mode") or "none") == auth:
+                spec = cand
+                break
+    value = channels.read_secret(spec)
     return {"Authorization": "Bearer " + value} if value else {}
 
 

@@ -166,9 +166,10 @@ def system_sample(repo, processes=None):
     except Exception:
         cores = None
     try:
-        load1 = os.getloadavg()[0]
+        _la = os.getloadavg()
+        load1, load5 = _la[0], _la[1]
     except (OSError, AttributeError):
-        load1 = None
+        load1 = load5 = None
     memory, memory_src = _memory_mb()
     try:
         disk = shutil.disk_usage(str(repo))
@@ -184,7 +185,7 @@ def system_sample(repo, processes=None):
             unknown.append(label)
     if processes is None:
         unknown.append("进程表")
-    return {"schema": SCHEMA, "at": time.time(), "cores": cores, "load1": load1,
+    return {"schema": SCHEMA, "at": time.time(), "cores": cores, "load1": load1, "load5": load5,
             "mem_avail_mb": memory, "mem_avail_src": memory_src,
             "disk_free_mb": free_mb, "disk_total_mb": total_mb,
             "interaction": interaction_activity(),

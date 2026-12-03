@@ -103,7 +103,10 @@ MIN_LANE_DISK_MB = 512   # 整仓 worktree 实测约 330 MB；留约 55% 增长�
 DISK_HEADROOM = 0.85     # 只用空闲盘八成半；仍给日志、缓存与系统留一成半
 LOW_DISK_MB = 2048       # 空闲盘低于此数：只开 1 道，⛔ 不赌
 SYSTEM_MEM_RESERVE_MB = 512  # 可用内存已扣活跃占用；再留 512 MB 给系统峰值
-LANE_LOAD_CUT = 1.5      # 负载砍到 1 道的门槛＝核数×1.5：临界点（1.0～1.5 倍）仍按 2 道（2026-12-01 教师令）
+LANE_LOAD_CUT = 3.0      # 负载门槛（核数的倍数）：×3 起降到 2 道，×6 才降到 1 道。
+#                          2026-12-02 教师令「全批」：旧值是 1.5，等于把常驻 Electron 应用的
+#                          load 算成天明渡的账，8 核机器 load 常年 20～40 ⇒ 永远一条道。
+#                          现在负载只作提示，真占本地资源的是 build/test（已由测试闸串行化）。
 LANE_ROUND_SLACK = 0.45   # 容量算出来 1.5 档就按 2 档用，⛔ 卡在 .5 上下反复跳档
 SCAN_FILE_CAP = 4000     # 单个坞位最多的取样文件数；超了就标「≥」，⛔ 不假装算准
 # 成本与超时是预算，不是 CPU／内存需求；⛔ 不再据此判重卡独航。
@@ -690,21 +693,37 @@ def lanes_of(cap, tasks=None):
             reasons.append("核 {} ⇒ 总航道 ≤{} 条（一条航道按两核算）".format(cores, fit))
         lanes = min(lanes, fit)
 
+    # 负载只当**提示**，⛔ 不再当砍档主判据（2026-12-02 教师令「全批」）。
+    # 现场：本机 8 核、load1 常年 20～40，全部来自常开的 Electron 应用与后台 helper，
+    # 跟本件毫无关系；而本件的卡在「等远端模型回话」时**不耗本地 CPU**（引擎常驻百 MB 级）。
+    # 旧口径 load ≥ 12 就砍到 1 道 ⇒ 这台机器永远只有一条道。现在：
+    #   load5 ≥ 核数×5  ⇒ 1 道（真的被压垮了）
+    #   load5 ≥ 核数×3  ⇒ 2 道（很挤，留两条）
+    #   其余            ⇒ 不因负载砍档，交给内存/磁盘/在航数
+    # 用 load5 而不是 load1：1 分钟值被一次自检抖一下就翻倍，正是档位来回跳的来源。
     load1 = cap.get("load1")
-    if load1 is None:
+    load5 = cap.get("load5", load1)
+    try:
+        _cut = float(os.environ.get("AURORA_LANE_LOAD_CUT") or LANE_LOAD_CUT)
+    except (TypeError, ValueError):
+        _cut = LANE_LOAD_CUT
+    if load5 is None:
         reasons.append("负载读不出 ⇒ 总航道按保守档 2 条")
         lanes = min(lanes, 2)
-    elif cores and load1 >= cores * LANE_LOAD_CUT:
-        reasons.append("1 分钟负载 {:.1f} ≥ 核数 {} 的 {:.1f} 倍 ⇒ 总航道限 1 条（负载是运行队列长度，不是 CPU 百分比；机器已有大量任务排队）".format(
-            load1, cores, LANE_LOAD_CUT))
+    elif cores and load5 >= cores * (_cut * 2):
+        reasons.append("5 分钟负载 {:.1f} ≥ 核数 {} 的 {:.1f} 倍 ⇒ 总航道限 1 条"
+                       "（机器真的被压垮，不是本件造成的也要让路）"
+                       .format(load5, cores, _cut * 2))
         lanes = 1
-    elif cores and load1 >= cores:
-        reasons.append("1 分钟负载 {:.1f} 在核数 {} 的 1.0～{:.1f} 倍之间 ⇒ 临界按 2 道算（⛔ 在阈值上来回降档）".format(
-            load1, cores, LANE_LOAD_CUT))
+    elif cores and load5 >= cores * _cut:
+        reasons.append("5 分钟负载 {:.1f} ≥ 核数 {} 的 {:.1f} 倍 ⇒ 总航道 ≤2 条"
+                       "（负载含常驻应用，只降两层，⛔ 不再一刀砍到 1）"
+                       .format(load5, cores, _cut))
         lanes = min(lanes, 2)
-    elif cores and load1 >= cores * 0.6:
-        reasons.append("1 分钟负载 {:.1f} ≥ 核数 {} 的六成 ⇒ 总航道 ≤2 条".format(load1, cores))
-        lanes = min(lanes, 2)
+    elif load5 is not None:
+        reasons.append("5 分钟负载 {:.1f} 未触发砍档门槛（核数 {} × {:.1f}）；"
+                       "负载只作提示，真正占本地资源的是 build/test"
+                       .format(load5, cores or 0, _cut))
 
     mem = cap.get("mem_avail_mb")
     if mem is None:

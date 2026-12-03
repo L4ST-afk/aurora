@@ -23,9 +23,11 @@
    改完落 `evidence/implement.done.json`（`files_changed` / `gates` / `why_host`，可选 `notes`），
    再 `aurora run --resume` 接着跑 build/test/评审。没交接单 → 停在 `implementing`（退出码 3），
    ⛔ 不伪造实现成功。
-2. **命令文本只走字面值**：`implement_command` 经 `/bin/sh -c` 展开，**多字节字符紧贴 `$VAR` 会被切坏**，
-   CLI 侧表现为 `'utf-8' codec can't encode ... surrogates not allowed`（位置恒在填充前缀之后）。
-   绝对路径、卡号一律写死；要传参落进文件让实现器自己读。预检：`implement_command_shell_var`。
+2. **变量一律加花括号**：`implement_command` 经 `/bin/sh -c` 展开，**`$VAR` 后面紧跟中文必炸**——
+   sh 咬掉字符头几个字节，剩下的字节成孤立代理码位，CLI 侧表现为
+   `'utf-8' codec can't encode ... surrogates not allowed`（2026-12-03 定位到字节层）。
+   写法一律 `${AURORA_TASK_ID}`／`${AURORA_REPO}`；要传参落进文件让实现器自己读。
+   预检：`shell_var_multibyte`（拒）＋`implement_command_shell_var`（警告），存量用 `aurora.py normalize` 批改。
 3. **单轮规划句识别**：回话只有「下一步要……」、没有 diff／PROGRESS 行 ⇒ 记「未落盘」，
    别把这句话当完成回执。
 4. **静默判死**：子进程 10 分钟不吐一字即终止（`AURORA_SILENCE_KILL=600`，心跳 30 s 一行）；

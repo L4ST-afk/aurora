@@ -1,5 +1,22 @@
 # 变更记录
 
+## 未发版（2026-12-03）· 正本对齐：判据索引、用量账、分段自检
+
+- **本批是「正本 → 公开镜像」的一次人工快照搬运**（两仓无共同祖先，按语义逐件搬，不整片覆盖）。
+  上游 #20–#26 已在接收侧合入；本批搬的是回搬之后正本侧的定稿：`pr_gate.py` 重写、
+  `crew.py`／`patrol.py` 的依赖等待、`selftest.py` 的分段与整支用例面。
+- **新增工具**：`card_lint.py`（写卡四体检纯函数，`aurora.py` 直接引用）、`card_upgrade.py`
+  （开航时只升当前这张卡）、`usage_ledger.py`（用量账）、`fake_model.py`（确定性假实现器）、
+  `selftest_parallel.py`（并行段自检拆件）。
+- **新增文档**：`references/channel-fault.md`（通道故障≠实现失败）、`card-guard.md`（卡面判据）、
+  `exit-codes.md`、`handoff.md`、`improve.md`、`selftest-segments.md`、`usage-ledger.md`、
+  `view-address.md`、`voice-layer.md`；`references/card-fields.md`、`crew.md`、`pr-gate.md` 等同步定稿。
+- **公开面收口**：型号名、内部评审通道与内部项目名改成通用说法（外部评审通道／外部实现通道／
+  评审 CLI）；`card_upgrade.py` 的默认根目录从写死路径改成当前工作目录。
+- **未纳入镜像**：一次性内部迁移脚本（`card_stamp`／`card_sync`／`card_supersede_p2`／
+  `card_mixed_migrate`）只在正本使用，不上公开面。
+- **自检**：本仓 `scripts/selftest.py` 全量跑过（结果见提交正文）。
+
 ## 未发版（2026-12-02）· 身份闸：新面孔判人签，未登记的联署直接拦
 
 > 起因：Contributors 里反复出现陌生账号，清理三次都「删了又回来」。根因是清理只扫工作树，

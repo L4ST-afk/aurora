@@ -100,37 +100,12 @@ aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + �
 
 ## 受控递归改进（1.34.0）
 
-运行时可以把阻塞、返工和评审通道故障沉淀为改进候选，但**不能借“改进”之名直接改写上游源码**。候选住 `.aurora/improvements/`，事件账本 append-only 且带 hash-chain 与独立 head 锚；`improve verify` 可重放校验并拒绝截断、缺锚、硬链接与符号链接。
+运行时可以把阻塞、返工与评审通道故障沉淀为改进候选，但**不能借「改进」之名直接改写上游源码**。
+候选住 `.aurora/improvements/`，事件账本 append-only 带 hash-chain 与独立 head 锚；
+`improve verify` 可重放校验并拒绝截断、缺锚、硬链接与符号链接。
 
-```text
-observed → reproduced → proposed → approved → implementing
-→ shadow → canary → adopted / rejected / reverted
-```
-
-```sh
-aurora improve observe   --id imp-001 --payload observe.json
-aurora improve reproduce --id imp-001 --actor agent-b --payload reproduce.json
-aurora improve propose   --id imp-001 --actor agent-a --payload propose.json
-aurora improve approve   --id imp-001 --actor host --payload approve.json
-# 仅交互终端：核对候选后输入 APPROVE imp-001，完成宿主签字
-aurora improve implement --id imp-001 --actor agent-b --payload implement.json
-aurora improve shadow    --id imp-001 --actor agent-b --payload shadow.json
-aurora improve canary    --id imp-001 --actor release-bot --payload canary.json
-# 仅交互终端：核对金丝雀结果后输入 ADOPT imp-001，完成宿主采纳签字
-aurora improve adopt     --id imp-001 --actor host --payload adopt.json
-aurora improve list --state canary --json
-aurora improve show --id imp-001 --json
-aurora improve verify
-```
-
-- `approve` 必须显式传 `--actor host`，payload 必须且只能带 `host_signature_ref` 与 `approved_by: host`，并来自交互终端；命令先展示候选与来源指纹，再要求输入 `APPROVE <improvement_id>`。非交互执行、agent 自批或互批均拒绝。
-- `adopt` 是第二道宿主门：必须显式传 `--actor host`，payload 带 `result／evidence／host_signature_ref／approved_by: host`，运行时策略可另带 `release_policy_version`，`core_source` 可另带同一 `external_patch_ref`；交互终端输入 `ADOPT <improvement_id>` 才能采纳。已采纳候选只能 `revert`，不能改报 `rejected`。
-- `target_layer=runtime_policy／tool_runtime` 只记录运行策略与实现引用；`core_source` 只能记录 `external_patch_ref`，采纳时仍须引用同一补丁，**不写 release policy version、不 apply、不 commit、不 land**。
-- 影子／金丝雀报告、样本量、指标与回滚条件先落账，再由人决定采纳；`reject／revert` 保留原因与可选证据。金丝雀 `sample_size` 必须为正整数，`samples` 只能是非空数组／对象且数量与 `sample_size` 一致。
-- payload 是严格 JSON 对象：重复键、非有限数、疑似凭据字段（含 cookie／session）或字符串值中的 `JSESSIONID=…`、Bearer／Cookie 头、私钥与 URL 凭据、路径穿越、超过 1 MiB 或非法状态转换都拒绝。
-- 交互确认是**流程门**，不是抗同机恶意进程的密码学签名；需要对抗同用户级攻击时，由外部签字器核验 `host_signature_ref`。head 锚用于发现截断／缺锚，不承诺对抗能同时改写账本与锚的同用户攻击者。
-
-**开源边界**：这套机制不必然造成 fork 漂移。发布包仍由上游源码版本决定；用户运行产生的是本地配置、证据与外部补丁引用，不是隐藏的上游分支。只要 core 源码不自动改写、采纳经过 shadow／canary 与人工批准、发布构建可复现，运行时改进就不是源码 fork。
+状态机、九条命令、两道宿主门（`approve`／`adopt`）、payload 严格性与开源边界见
+[improve.md](references/improve.md)。
 
 ## 首次接入
 
@@ -202,9 +177,9 @@ aurora improve verify
 14. **反馈不裁决**：`feedback_command` 只收建议，产物落 `evidence/feedback.md`，退出码不计 `ready`；跑完必须做二次 diff 扫描，worktree 内任何新写入判 `feedback_side_effect` 并阻断。
 15. **并行只在 ready 之前**：同卡不可并行（`.lock` 单写者），异卡可并行（worktree／分支／任务目录各自独立）。并行入口是 `scripts/aurora_parallel.py`，它的产出只是「若干张卡各自跑完」，**不是**一个合并裁决；commit 仍然逐卡人工，⛔ 并行器不调 commit、不写 state。`git worktree add/remove` 由 `.aurora/git.lock` 串行化——那是唯一被共享的资源。
 16. **成本读数有边界**：`meter` 可从网关日志回填 `receipt.cost_observed`；没有按调用回报用量的适配器，就不能把 `cost_ceiling` 说成运行中硬闸。总额读数和提供方计费规则都要留来源，未知成本不伪装成零。
-17. **卡内自迭代（L0，2026-11-23 晚放宽）**：`max_attempts` 是真循环，且**评审与目标也在循环里**。第 1 次跑 `implement_command`，其后每次跑 `fix_command`（没给 `fix_command` 就只试一次，⛔ 不拿同一份代码空转）。每轮跑完 build＋test，**过了才跑 `goal_check`、生成评审前机器事实草案，再跑验收票决与代码评审**，然后判这一轮是否全绿；不全绿且还有剩余次数就进下一轮，但**只有有效实质 fail 才允许进修复**，abstain／unknown／invalid／reviewer_unavailable／waiting_host_signature 立即有界停修并保留停因，⛔ 拿通道状态烧实现器。逐轮记 `attempts[]`（attempt/stage/step/build/test/review/goal/ok，同时落 `receipt.attempts` 与 `result.md` 的 `Attempts: n/m`）。耗尽写 `reason: attempts_exhausted` ＋ `blocking_stage`（`tests_fail`／`reviews_vote`／`acceptance_vote`／`goal`／`violations`）后 `stuck`。等待宿主签字且实现/build/test 已过、工作树未变时，`--resume` 沿用 task/run/episode，生成新 launch/attempt，并重跑 build/test/goal/评审/宿主签字；这不增加实现或修复预算，工作树一变或出现实质 fail 仍按原上限处理。⛔ 放宽的是「评审与目标能靠重试自愈」，不是「实现器挂了也算过」——`step` 非零退出仍判这轮红。
+17. **卡内自迭代（L0，2026-11-23 晚放宽）**：`max_attempts` 是真循环，且**评审与目标也在循环里**。第 1 次跑 `implement_command`，其后每次跑 `fix_command`（没给 `fix_command` 就只试一次，⛔ 不拿同一份代码空转）。每轮跑完 build＋test，**过了才跑 `goal_check`、生成评审前机器事实草案，再跑验收票决与代码评审**，然后判这一轮是否全绿；不全绿且还有剩余次数就进下一轮，但**只有有效实质 fail 才允许进修复**，abstain／unknown／invalid／reviewer_unavailable／waiting_host_signature 立即有界停修并保留停因，⛔ 拿通道状态烧实现器。**2026-12-02 补：实现器「没进场」≠「实现失败」**（通道登录失效／额度封顶／缺 API key 都算没进场；宿主实现同适用——宿主自己也是实现席，通道坏了照样不算这张卡失败）：本轮 worktree 零改动 ＋ 输出命中签名表 ⇒ 回执 reason: channel_fault、resume_kind: awaiting_channel、`attempts[]` 记 budget_consumed: false，**不消耗 max_attempts**，同 attempt 号重跑；连续 3 次 ⇒ 停 channel_fault_persistent（退出码非 0）不再空转；任何一次真实推进（实现器跑通或真改了文件）把 streak 清零。**有实际改动一律判实现失败并消耗 attempt**，哪怕输出里同时出现签名——报错文本不是逃逸通道。判据、签名表、三处身份一致与 falsifier 见 [channel-fault.md](references/channel-fault.md)。逐轮记 `attempts[]`（attempt/stage/step/build/test/review/goal/ok，同时落 `receipt.attempts` 与 `result.md` 的 `Attempts: n/m`）。耗尽写 `reason: attempts_exhausted` ＋ `blocking_stage`（`tests_fail`／`reviews_vote`／`acceptance_vote`／`goal`／`violations`）后 `stuck`。等待宿主签字且实现/build/test 已过、工作树未变时，`--resume` 沿用 task/run/episode，生成新 launch/attempt，并重跑 build/test/goal/评审/宿主签字；这不增加实现或修复预算，工作树一变或出现实质 fail 仍按原上限处理。⛔ 放宽的是「评审与目标能靠重试自愈」，不是「实现器挂了也算过」——`step` 非零退出仍判这轮红。
 18. **分歧闸（L1）与评审席**：只有三种**可计算**情况升级——`flaky_evidence`（同一证据在 N 次内翻转，`flip_threshold` 默认 2；有 `fix_command` 时「先失败后通过」算自愈不算翻转）、`review_contradicts_tests`（测试全过但 review 没过）、`goal_contradicts_tests`。⛔ 不接受「模型觉得难」作为升级理由。升级后跑 `panel_commands`（2–3 席，最多 3，成本护栏），各席优先输出单行 JSON `{"verdict":"pass|fail|abstain|split"}`，旧 `verdict: pass` 文本仍兼容；非法 JSON／缺字段／非法枚举显式记 unknown／invalid，均不与 pass/fail 凑一致。多席实质票不一致或任一 split ⇒ `split`，落 `evidence/escalation.json`。**评审席有分歧检测权、没有通过权**：它不写 `state`、不进 `ready` 合取——`split` **不额外阻断**（卡本来就因评审没过而 stuck），只把诊断落 `evidence/escalation.json` 供人定夺，⛔ 不是通过。没配 `panel_commands` 时记 `no_panel`，不静默跳过。⚠️ 口径修正（2026-11-23 晚）：旧文档说「`split` 一律回到人手上，夜间等于该卡报废」，但代码里 `escalation` 从未进 `ready` 合取——真正让夜间报废的是「评审只在循环外跑一次」，已由规则 17 修掉。
-19. **前置预检（花钱前拒）**：`run` 在**建 worktree 与跑实现器之前**先过 `preflight_refusals`——`implement`/`build`/`test` 缺失（`implementer: "host"` 的卡豁免 `implement` 一项，见上「实现席三态」）、`review_commands` 为空（`reviews_pass` 恒 False，`ready` 永不成立）一律拒，写 `reason: preflight_refused` 与 `refusals[]` 后 `stuck`。**`goal` 无 `goal_check` 不拒**（2026-11-23 晚放宽）：goal 本来就不进裁决，缺验证手段只记 `goal_without_check` 警告并按 `ignored_no_check` 处理，⛔ 不补判通过。`approval_policy: "none"` 是显式豁免，不再要求 `review_commands`（卡上若仍写了，记 `reviews_ignored` 警告且不执行）。**每条 refusal 必带一句 `fix:`**（缺么补什么、补哪个字段），`result.md` 逐条打印 `- fix：…`——拒绝要给出路，别只丢一句「不合格」。⛔ 不预判实现难不难、⛔ 不预判测试会不会失败；`max_attempts>1` 但无 `fix_command` 只记警告（实际仍在卡内只跑一次）。**1.30.40 加两条**（都出自同一张卡连着撞的两处）：卡内 `python -c` 先编译——`card_command_syntax_error` 直接拒，只编译不执行、取不出代码形态的一律跳过；`allowed_paths` 有绝对路径落在 `--repo` 之外则警告 `allowed_paths_outside_repo`——那些改动永不进 worktree，「只改了允许路径」与「被测指纹」两类证据对它全瞎（不拦，build/test/goal 读绝对路径照样真验）。全码表（拒 7 条／警告 12 条：新增 `acceptance_outside_allowlist`、`lineage_*`）与「写卡四、五约定」（默认朦胧＋来源/元指令/血缘）见 [card-fields.md](references/card-fields.md)。
+19. **前置预检（花钱前拒）**：`run` 在**建 worktree 与跑实现器之前**先过 `preflight_refusals`——`implement`/`build`/`test` 缺失（`implementer: "host"` 的卡豁免 `implement` 一项，见上「实现席三态」）、`review_commands` 为空（`reviews_pass` 恒 False，`ready` 永不成立）一律拒，写 `reason: preflight_refused` 与 `refusals[]` 后 `stuck`。**`goal` 无 `goal_check` 不拒**（2026-11-23 晚放宽）：goal 本来就不进裁决，缺验证手段只记 `goal_without_check` 警告并按 `ignored_no_check` 处理，⛔ 不补判通过。`approval_policy: "none"` 是显式豁免，不再要求 `review_commands`（卡上若仍写了，记 `reviews_ignored` 警告且不执行）。**每条 refusal 必带一句 `fix:`**（缺么补什么、补哪个字段），`result.md` 逐条打印 `- fix：…`——拒绝要给出路，别只丢一句「不合格」。⛔ 不预判实现难不难、⛔ 不预判测试会不会失败；`max_attempts>1` 但无 `fix_command` 只记警告（实际仍在卡内只跑一次）。**1.30.40 加两条**（都出自同一张卡连着撞的两处）：卡内 `python -c` 先编译——`card_command_syntax_error` 直接拒，只编译不执行、取不出代码形态的一律跳过；`allowed_paths` 有绝对路径落在 `--repo` 之外则警告 `allowed_paths_outside_repo`——那些改动永不进 worktree，「只改了允许路径」与「被测指纹」两类证据对它全瞎（不拦，build/test/goal 读绝对路径照样真验）。全码表（拒 8 条／警告 13 条：新增 `acceptance_outside_allowlist`、`lineage_*`）与「写卡四、五约定」（默认朦胧＋来源/元指令/血缘）见 [card-fields.md](references/card-fields.md)。**2026-12-03 加 `shell_var_multibyte`**：`implement_command` 里 `$VAR` 后**紧跟中文**是必炸项（sh 咬掉字符头几个字节 → `surrogates not allowed` → 实现器秒挂零落盘），命中即拒；写卡一律 `${VAR}`，收卡自动改、存量用 `aurora.py normalize` 批改（盘上与索引一起写，否则 preflight 仍读索引旧值）。
 20. **评审席串行＋盲评**：一次只开一席，出现 `verdict: split` 立即停（`panel_stop: split_found`），两席一致即停（`agreement`），两席互斥即停（`disagreement`）。后席只拿 `AURORA_PANEL_SEAT` 与同一份证据，⛔ 不拿前席 verdict 喂它（否则「席位数＝独立意见来源」是假的）。可选 `panel_budget`（秒）为整组预算，超了停并记 `panel_stop: budget_exhausted`。**只有单席或唯一一席 unknown ⇒ `verdict: panel_incomplete`**，⛔ 不把单席当合议、⛔ 不把 incomplete 当 settled。
 21. **执行账本与被测指纹**：每条外部命令追加一行 `evidence/ledger.jsonl`（stage／command／exit／ok／timeout／elapsed／`source: live`／`counts_toward_ready`）；`receipt.fingerprint` 记 worktree 相对 HEAD 的改动＋未跟踪文件内容的 sha256 前缀——**这是被测内容指纹，⛔ 不是 commit hash**（实现器改的是未提交内容，同一 HEAD 会撞键）。build／test／goal／评审／panel／feedback 命令里的主仓绝对路径统一改指当前 worktree；实现器仍读主仓任务真源，不重写。账本只记事实，⛔ 不参与裁决。评审桥必须完整保留验收条款，优先附目标互学账全文；百万级逐份来源账可改为带 SHA-256、分区、读取状态、缺项与采纳 ID 的机器结构摘要，但须明写「不是逐行正文」，⛔ 用静默截断冒充已核验。
 22. **停因分级与人的答复（2026-11-23 加）**：停 `stuck` 不等于这活失败了。回执与 `task.json.evidence` 统一补 `resume_kind` 与 `waiting_on`；评审停因再分 `waiting_host_signature`／`reviewer_unavailable`／`review_invalid`／`substantive_fail`；`review_failure` 只保留真实实质 fail，`review_block` 承载全部阻塞事实。只有有效实质 fail 触发实现器修复，其余先补签字或修评审通道。回执与宿主签字都绑定 `task_id/run_id/episode`；同 episode 的普通或等待签字 `--resume` 保留逻辑 run／started_at，只刷新 launch／attempt。人要给话就 `reply --task <id> --text "…"`：答复落 `.aurora/tasks/<id>/reply.json`（`from`／`text`／`at`），⛔ 不写 `tasks.json`；`run --resume` 读到就注入 `$AURORA_REPLY`，`loop.log` 记明来源（没答复则记「裸续跑」）。
@@ -310,6 +285,12 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 
 `fix_command`、`goal_check`、`panel_commands`、`approval_policy`、`risk`、`smoke_command`、`falsifier` 这些是可选的，按需加（`falsifier`＝非空字符串数组，写「什么情况这张卡应判失败」的反向用例，只校验形状、⛔ 不进 `ready` 合取，进 `verdict.md` 缺口栏标「卡上判负条件」，旧卡兼容；**快道**：卡显式 `risk:low`＋`smoke_command` 且改动全在 docs/注释白名单、无 CI/构建/配置/Schema/安全红线、≤3 文件时，前台只跑 smoke 就放行，全量 test 后台补跑落 `evidence/deferred_test.json`；⛔ 判据链不变、smoke 红照旧重试；回执记 `risk`/`fast_lane`/`deferred_full_test`）。全部字段、默认值、容易踩的坑见[任务卡字段速查](#任务卡字段速查)。
 
+> **写测试命令：多根／慢测试写 `test_groups`，⛔ 不要写内联 `python3 -c` 串扫。**
+> 三条会把卡跑死的写法预检会警告：`capture_output=True`（「在拼命跑」与「卡死」同形）、
+> `timeout=600`（与静默看门狗阈值撞在同一秒）、一条命令串扫多个根（一根慢拖死整张卡）。
+> 实测 83 张有 `test_command` 的卡里，26／22／31 张分别踩这三条。
+> 编排细节与判据见 [card-fields.md](references/card-fields.md) 的「测试编排」与「三条阻塞写法」。
+
 ### 任务卡字段速查
 
 全部字段、默认值、五个容易踩的坑见 **[card-fields.md](references/card-fields.md)**。
@@ -323,7 +304,7 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 
 ## 收卡与批次门（1.30.9）
 
-`aurora.py intake --dir cards` 收 `cards/*.md｜*.json`（一张一卡，校验过才入库）；`aurora.py preflight` 发船前问清整批（只读）。
+`aurora.py intake --dir cards` 收 `cards/*.md｜*.json`（一张一卡，校验过才入库）；`aurora.py preflight` 发船前问清整批（只读）；`aurora.py normalize [--cards｜--task X] [--dry-run]` 批改存量卡命令字段——`$VAR` 紧贴中文一律改成 `${VAR}`（sh 会咬字节），盘上与索引一起写。
 
 - **收卡 = 有出处**：卡可来自你自己，也可来自另一个 agent 会话按天明渡格式拟的卡；`> 出处：…` 那行与文件 sha256 一起落 `origin`，事后能答「哪来的、改过没有」。
 - **收进来不等于收讫**：字段校验＋`preflight_refusals` 双检，永远到不了 `ready` 的卡当场拒；id 已在库也拒，只有「仍 pending ＋显式 `--force`」才替，跑过签过的卡不给替。
@@ -331,19 +312,14 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 
 ### 改卡前三条（2026-12-01，aurora-guard-p1）
 
-2026-12-01 两件事：宿主把**已入港**的 `mutual-learning-operations-p1` 当未竟卡改了卡面，改动只能整件回滚；
-同时两张卡撞同一个航次码 `61128VF`，而 `status` 照常显示、没人报错。两条都不是「不知道规矩」，
-是**规矩没落成闸**。所以动手改任何卡面之前，先过这三条：
+2026-12-01 两件事：宿主把**已入港**的卡当未竟卡改了卡面（只能整件回滚）；两张卡撞同一个航次码而 `status` 照常显示。
+两条都不是「不知道规矩」，是**规矩没落成闸**。动手改任何卡面前先过三条：
 
-1. **先查状态**：`aurora cardcheck --path cards/<卡面>.md`。
-   `rc=0` pending 可改；`rc=3` **已入港，改卡面无效**，走 supersede；`rc=4` 卡面本身不成立或库里没这张卡。
-2. **再查撞号**：`aurora codes`。`rc=2` 先修号（`codes --fix` 只动 pending 未发船的卡）再谈改卡。
-3. **committed 卡面只读**：改动以 `<id>-p2` 形式开新卡并引用旧卡（`origin` 里写清「supersede <旧 id>」），
-   ⛔ 不改旧卡卡面、⛔ 不改旧卡 `state`。
+1. **先查状态**：`aurora cardcheck --path cards/<卡面>.md`（`rc=0` 可改／`rc=3` 已入港走 supersede／`rc=4` 卡面不成立）。
+2. **再查撞号**：`aurora codes`（`rc=2` 先 `codes --fix`）。
+3. **committed 卡面只读**：以 `<id>-p2` 开新卡，⛔ 不改旧卡卡面与 `state`。
 
-`intake` 撞已存在非 pending id 时复述**同一套话术**（不再只说「已在库」），且 `--force` 对它无效。
-三状态写面表、supersede 命名、撞号处置四步（发现→`codes --fix`→`codes` 复扫→CHANGELOG 留痕）
-见 [references/card-lifecycle.md](references/card-lifecycle.md)。
+三状态写面表、supersede 命名、撞号处置四步见 [card-guard.md](references/card-guard.md) 与 [card-lifecycle.md](references/card-lifecycle.md)。
 
 ## 技能连锁（1.30.11）
 
@@ -405,15 +381,11 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 
 ## 交接与换 agent（2026-11-24）
 
-这条针对的是一个具体事故形态：agent 用久了，活都做成了，但换一个 agent／换一台机器就迁不过去——因为状态、用法、依赖全长在某个宿主的目录里。本件能保证的只有其中一件：**任务状态跟着仓库走**。
+针对一个具体事故形态：活都做成了，但换 agent／换机器就迁不过去——因为状态、用法、依赖全长在某个宿主的目录里。
+本件能保证的只有一件：**任务状态跟着仓库走**。`.aurora/` 是仓库内相对路径，换 agent／机器／模型先读 `status --json` 就能接着干；
+唯一例外是 `worktree`／`branch`（机器本地状态）。`status --portable` 扫绝对路径，是**审计不是门禁**。
 
-- **`.aurora/` 是仓库内的相对路径**，一张卡的卡集、回执、账本、证据都在 `.aurora/tasks/<id>/` 里。换 agent、换机器、换模型，先读 `status --json` 就能接着干；⛔ 不在 `~/.config`、`~/.local` 之类宿主目录留任何状态。
-- **唯一例外是 `worktree` 与 `branch` 字段**——那是机器本地状态（worktree 就在本机盘上），换机器后旧值失效是正常的：`clean` 会按清单回收，`--rework` 重新开。
-- **`status --portable`** 扫卡集（`.aurora/tasks.json` 与每张卡的 `task.json`），把卡里的绝对路径与 `~/` 点名出来。搬仓库前跑一次；⛔ 它是**审计不是门禁**，`run` 不会因为它拒跑（老仓库里带绝对路径的旧卡照常能用）。
-- **`status` 末尾给三行读数**：`.aurora` 占用、同 `resource_group` 的多卡、`ready_to_commit`／`stuck` 超过 `--stale-days`（默认 7）没动的「陈旧」标记。三行都只是显示，⛔ 不改 `state`、不进裁决。
-- **`run` 会在花钱前说一句「同组已有人在跑」**：`resource_group` 的串行原本只在同一个并行器进程内有效，两个并行器同开、或人手动 run 时彼此看不见；现在探一次 `.lock`，活着的同组卡会被点名。⛔ 只警告不拒（两张卡可能只是共享一个本地库，并非同一份资源）。
-
-**为什么不做「认领制」**：先查有没有同类任务、有就认领、没有就开工单，那套属于**调度器**（谁派活、谁排队）。本件是单机 `flock` 执行器，不是分布式调度；把它做成认领制，就要引入跨机注册表与租约，与「零依赖、拷过去就能跑」直接冲突。
+为什么不做「认领制」、`status` 三行读数、同组在跑提示的完整判据见 [handoff.md](references/handoff.md)。
 
 ## 来源游标与投递三态（2026-11-25）
 
@@ -472,6 +444,12 @@ commit 必须交互终端（`AURORA_MANUAL_COMMIT=1`）、默认提交后接入�
 GUI 是常驻服务（`aurora.py view`），端口 8870–8889，无鉴权、只读、不写 `.aurora`。启动／关闭／常驻边界、
 快照与成本两条读、三件读数件、显示层分层与动效封顶，全部见 [dx.md](references/dx.md#gui-只读航海日志2026-11-262026-12-01-从-skillmd-移入)。
 
+**固定地址规矩（2026-12-02 定：尽量固定 IP 与端口，方便固定地址访问）**
+
+端口固定 **8870** 只归正本仓（⛔ 不因残留占着就漂到 8871）；临时仓／自检实例一律走 **8890 段**（`preferred_port_for()` 判 scratch）。
+地址三层：本机 `127.0.0.1:8870`、局域网 `<本机 IP>:8870`、**固定名 `<LocalHostName>.local:8870`**（要固定地址就收藏这只，需 mDNS）。
+查地址不问不猜：`aurora view --address` 只报当前地址与存活。细则见 [view-address.md](references/view-address.md)。
+
 ## DX 档（2026-11-24）
 
 上一档解决「能不能跑完」，这一档解决「第一次用会不会撞墙」——十四处新手坑的逐条对照
@@ -481,39 +459,14 @@ GUI 是常驻服务（`aurora.py view`），端口 8870–8889，无鉴权、只
 
 ### 退出码
 
-| 码 | 含义 |
-|---|---|
-| `0` | 成功（`ready_to_commit`／`committed`／查询类命令正常返回） |
-| `2` | 通用失败（未细分的错误） |
-| `3` | 需人工签字（`commit` 缺 `--yes` 或非交互终端；`autocommit` 授权条件不满足） |
-| `4` | 预检拒（卡本身不成立，还没花钱）；`wait` 等到超时仍未到终态（`EXIT_WAIT_TIMEOUT`） |
-| `5` | 重试用尽（测试红／评审红／目标未达成） |
-| `6` | 越界（改动越过 `allowed_paths`／`protected_paths`） |
-| `7` | 并发冲突（同一张卡已有 run 在跑） |
-| `8` | 状态门拒（当前状态不允许这个动作） |
-| `9` | 验收标准变更（`--resume` 时标准被改过） |
-| `10` | 清理遇脏 worktree（原样保留，未删除） |
-| `11` | 交付未完成（commit 已成功，但 land 被阻断／跳过；分支已保留） |
-
-`codes` 与 `cardcheck` 复用既有码，⛔ 不新开数字：撞号／格式异常退 `2`（通用失败），
-`cardcheck` 遇已入港卡退 `3`（需人工签字＝人得开 supersede 新卡），卡面不成立／库里没这张卡退 `4`（入口就拒，还没花钱）。
-
-⛔ 不可逆边界一条没动（清单见「放宽档」末段）；实现器非零退出仍判红。
+`0` 成功｜`2` 通用失败｜`3` 需人工签字｜`4` 预检拒／wait 超时｜`5` 重试用尽｜`6` 越界｜`7` 并发冲突｜`8` 状态门拒｜`9` 验收标准变更｜`10` 清理遇脏 worktree｜`11` 交付未完成。
+`codes` 与 `cardcheck` 复用既有码，⛔ 不新开数字。完整含义与复用规则见 [exit-codes.md](references/exit-codes.md)。
 
 ### 靠岸通知与取件口
 
-航次跑完必须看得见。三件各司其职，细节与字段表见 [references/notify.md](references/notify.md)：
+航次跑完必须看得见。三件各司其职：**通知结果入账**（`.aurora/notifications.jsonl`，每条带 `notify`）、**取件口**（终态写 `.aurora/inbox/<task_id>.json`，`aurora inbox` 列未读）、**阻塞等待**（`aurora wait --task <id>`）。GUI 顶栏与 `<title>` 显示未读数。
 
-- **通知结果入账**：`.aurora/notifications.jsonl` 每条带 `notify`（`method`／`rc`／`err`／`ms`）。
-  `osascript` 与 `AURORA_NOTIFY_CMD` 两条都试、都记账；失败时 `rc≠0` 且 `err` 非空，
-  并往 stderr 打一行「提醒未送达」。⛔ 不再出现「异常被静默吞掉」。
-- **取件口**：终态写 `.aurora/inbox/<task_id>.json`（`state`／`ts`／`reason`／`name`／`attempts`），
-  重复写幂等且保留 `read`。`aurora inbox` 列未读，`--read [--task <id>]` 清读。
-- **阻塞等待**：`aurora wait --task <id>` 阻塞到终态（已是终态立即 0，超时退 4）。只读。
-
-GUI 顶栏与页面 `<title>` 显示未读数（如「天明渡 · 航海日志 · 1 未读」），靠岸后随现有轮询自动可见；
-未读为 0 时不显示计数。`run`（含 `--detach`）启动视图时打印本机与局域网地址，
-`--no-view` 时明确打一行说明未启动。
+字段表、失败语义与全部细节见 [notify.md](references/notify.md)。⛔ 不再出现「异常被静默吞掉」：两条通知路都试、都记账，失败时 `rc≠0` 且 `err` 非空。
 
 ## 独立性与语气（2026-11-25，1.13.0）
 
@@ -531,16 +484,10 @@ GUI 顶栏与页面 `<title>` 显示未读数（如「天明渡 · 航海日志 
 
 **「准隔离」还得卡上自己做到**：每席新进程、看不到前席产物、不同指令框架（一席看 diff、一席看验收清单，比同一问题问三遍有用）、随机种子或温度不同。本件只提供票面打标与判据，⛔ 不替你起会话。
 
-**语气层（展示层，细则见 [voice.md](references/voice.md)）**：`status` 摘要下、`run` 靠岸时多一块「航海日志」
-（1.25.1，标题标 `[status]`／`[run]`）——船位／星位／天光／呼号／来源账／投递账，借温州→上海这条真航段
-（`28.0°N`→`31.2°N` 就是航程）。每行末尾挂真值锚点（`[state=implementing]`、`[lat=31.2]`、
-`[sources=3 stale=1]`），看不懂隐喻照锚点读。另有克苏鲁异象（确定性掷骰）、风物旁白、时代带
-（1877–1999 五段，同一次任务内自洽）、浙南口气。**五个显示槽可现场写**
-（`atmosphere --slot place|star|light|flavor|anomaly|hail_echo --set '…'`，≤48 字）：船位／星位／天光／
-旁白／呼号回声交给 agent 演绎；⛔ 真值锚点（`state`／`lat`／`era`／呼号本身）仍由代码算、agent 碰不到——
-呼号回声与真值行分锚点（`[hail]`／`[hail_echo]`）。现场句按节奏（每 10 次心跳）复述进 `loop.log`。
-⛔ 不替换任何事实：状态名、数字、下一步命令仍原样单独成行，语气块里每个数字在上面的正经行里都有同一份；
-`--json`／`--plain`／回执／`result.md` 里一个字都没有，不参与裁决。关掉用 `status --plain`（或 `AURORA_VOICE=plain`）。
+**语气层（展示层）**：`status` 摘要下、`run` 靠岸时多一块「航海日志」——船位／星位／天光／呼号／来源账／投递账，
+每行末尾挂真值锚点（`[state=implementing]`、`[lat=31.2]`），看不懂隐喻照锚点读。五个显示槽可现场写（≤48 字），
+⛔ 真值锚点仍由代码算、agent 碰不到。⛔ 不替换任何事实：`--json`／`--plain`／回执／`result.md` 里一个字都没有，不参与裁决。
+关掉用 `status --plain`（或 `AURORA_VOICE=plain`）。细则见 [voice.md](references/voice.md) 与 [voice-layer.md](references/voice-layer.md)。
 
 ## 诚实缺口（2026-11-23）
 

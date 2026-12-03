@@ -692,6 +692,25 @@ def collect_notices(repo: Path, tasks, crew, now=None):
             "已花 {} / 上限 {}，下一轮会被挡（blocked_reason=cost_ceiling）。".format(spent, ceiling)))
 
     seats = [s for s in (crew or []) if isinstance(s, dict)]
+    # 用量账人话（2026-12-02，aurora-cost-proof-p1）：回答三件——哪条卡最贵、这一轮几笔、有没有未定价。
+    # ⛔ 只读派生：不改任何既有键语义、不进裁决语境。
+    _usage_rows = [t for t in (tasks or []) if isinstance(t, dict) and t.get("usage")]
+    if _usage_rows:
+        _ranked = sorted(_usage_rows, key=lambda t: -(float((t.get("usage") or {}).get("cost") or 0)))
+        _top = _ranked[0]
+        _top_usage = _top.get("usage") or {}
+        _calls = sum(int((t.get("usage") or {}).get("count") or 0) for t in _usage_rows)
+        _unpriced = sum(int((t.get("usage") or {}).get("unpriced") or 0) for t in _usage_rows)
+        _bits = ["最贵：{}（{} 笔，花 {}）".format(
+            _top.get("vessel") or _top.get("id"),
+            int(_top_usage.get("count") or 0),
+            _top_usage.get("cost"))]
+        _bits.append("本轮共 {} 笔模型调用".format(_calls))
+        if _unpriced:
+            _bits.append("其中 {} 笔未定价（当时没价目，⛔ 没拿 0 充数）".format(_unpriced))
+        else:
+            _bits.append("全部已定价")
+        out.append(_notice("usage", "info", "用量账 · 钱花在哪", "；".join(_bits) + "。"))
     states = [s.get("probe_state") for s in seats]
     if seats and all(st == "never" for st in states):
         out.append(_notice("crew", "info", "船员 · 还没探过活",
@@ -718,6 +737,11 @@ def collect_notices(repo: Path, tasks, crew, now=None):
 
 
 
+def _is_host_slot(slot) -> bool:
+    """这一席是不是「宿主代做」态。与 crew.is_host 同口径，但视图层不依赖 crew 模块已导入。"""
+    return str((slot or {}).get("kind") or "").strip().lower() == "host"
+
+
 def collect_crew(repo: Path) -> list:
     """船员只读展示数据：谁在什么席位、当前模型、职责与备注。⛔ 不探活、不写盘。"""
     crew = None
@@ -739,6 +763,21 @@ def collect_crew(repo: Path) -> list:
     out = []
     for key, cn, duty in _CREW_SLOTS:
         slot = crew.get(key)
+        # 宿主态（水手＝宿主，2026-12-02）：没有命令是正常的，⛔ 不显示成「待定」。
+        # 这一席的「模型」就是谁在动手：host/宿主。
+        if isinstance(slot, dict) and _is_host_slot(slot):
+            model = slot.get("model") if isinstance(slot.get("model"), dict) else {}
+            pr = cached.get(key) if isinstance(cached, dict) else None
+            out.append({
+                "key": key, "name": cn, "duty": duty,
+                "provider": str(model.get("provider") or "host"),
+                "model": str(model.get("model") or "宿主"),
+                "probe_ok": (pr or {}).get("ok") if isinstance(pr, dict) else True,
+                "probe_reason": "宿主代实现：不跑命令，等 evidence/implement.done.json",
+                "note": str(slot.get("scope") or slot.get("note") or ""),
+                "probe_pending": False, "unassigned": False, "host": True,
+            })
+            continue
         if not isinstance(slot, dict) or not (slot.get("command") or "").strip():
             # 2026-11-28 改（用户令）：**没配的席位也要显示「待定」**，⛔ 直接跳过。
             # 跳过等于「这席不存在」，用户看不出「还有三个角色要指定」。
@@ -2014,13 +2053,66 @@ html.crt-on #report::after{content:"";position:absolute;inset:0;z-index:9;pointe
 #report{width:min(980px,92vw);height:min(88vh,920px);max-width:none;max-height:none;margin:auto;padding:0;   /* 全局 *{margin:0} 会清掉 dialog 自带的居中，这里补回 */border:1px solid rgba(214,236,255,.22);border-radius:var(--radius);background:#070b11;color:var(--text-1);box-shadow:var(--shadow);overflow:hidden}
 #report[open]{display:flex;flex-direction:column}
 #report::backdrop{background:rgba(3,5,8,.74);backdrop-filter:blur(5px)}
-.rp-bar{display:flex;align-items:center;gap:1em;padding:.5em .6em .5em 1.1em;border-bottom:1px solid rgba(214,236,255,.12);font-size:.92em}
+/* 工具条（2026-12-02 水滴号）：行高必须容得下关闭钮的 44px 命中区——
+   首版实测按钮盒 46px 而条高只有 38px，上下各 4px 溢出到 dialog 上，
+   四角 elementFromPoint 全落到 #report（看着“热区很大”实际点不到）。
+   ⇒ 用 min-height 把条撑到 ≥ 命中区，而不是让热区溢出到条外。 */
+.rp-bar{display:flex;align-items:center;gap:1em;padding:.4em .6em .4em 1.1em;border-bottom:1px solid rgba(214,236,255,.12);font-size:.92em;min-height:calc(1.6em + 22px)}
 #rp-title{flex:1;min-width:0;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rp-links{display:flex;align-items:center;gap:.7em}
-.rp-links a{color:var(--accent-3);text-decoration:none;font-size:.86em}
+/* 工具条右侧（2026-12-02 水滴号）：
+   ① 关闭钮的**可点判定区**要 ≥44px，但视觉仍是 1.6em 小圆；
+   ② 加宽后的热区 ⛔ 不得盖住 md／新开页两条链接；
+   ③ 窄屏不换行、不横向溢出。
+   做法：命中区就是按钮**本体**的盒（44×44），视觉小圆交给 ::after 画——
+   ⛔ 不用溢出到父盒外的伪元素（`#report` 是 `overflow:hidden`，溢出去的会被裁掉、点不到）；
+   ⛔ 也不用 padding 撑盒（盒会高过 .rp-bar，四角落到 dialog 上）。 */
+.rp-links{display:flex;align-items:center;gap:.7em;flex:0 0 auto;min-width:0}
+.rp-links a{color:var(--accent-3);text-decoration:none;font-size:.86em;flex:0 0 auto;white-space:nowrap}
 .rp-links a:hover{text-decoration:underline;text-underline-offset:2px}
-#rp-close{font-family:var(--font);background:none;border:1px solid rgba(226,244,255,.22);color:var(--text-3);border-radius:999px;width:1.6em;height:1.6em;line-height:1;cursor:pointer;font-size:1em}
-#rp-close:hover{color:var(--text-1);border-color:rgba(226,244,255,.45)}
+/* 关闭钮（2026-12-02 水滴号，第四版定稿）：
+   前三版实测教训（逐条都有读数）：
+     ① 伪元素溢出到 #report 外 ⇒ 被 overflow:hidden 裁掉，点不到；
+     ② padding 撑大按钮盒 ⇒ 盒比 .rp-bar 高，四角落到 dialog 上；
+     ③ 绝对定位伪元素 ⇒ 伪元素不参与命中测试（elementFromPoint 仍返回 BUTTON 本体）。
+   结论：**命中区必须就是按钮本体的盒**。做法＝按钮 44×44，
+   视觉上的小圆用 ::after 画（画在盒中央、不参与命中），⛔ 不靠溢出。 */
+#rp-close{font-family:var(--font);background:none;border:0;color:var(--text-3);
+  line-height:1;cursor:pointer;font-size:1em;flex:0 0 auto;
+  width:44px;height:44px;padding:0;box-sizing:border-box;
+  display:inline-flex;align-items:center;justify-content:center;
+  position:relative;z-index:2}
+/* 视觉小圆：只画外观，不抢命中 */
+#rp-close::after{content:"";position:absolute;top:50%;left:50%;
+  width:1.6em;height:1.6em;transform:translate(-50%,-50%);
+  border:1px solid rgba(226,244,255,.22);border-radius:999px;pointer-events:none}
+#rp-close:hover::after{border-color:rgba(226,244,255,.45)}
+#rp-close:hover{color:var(--text-1)}
+/* 链接与热区之间留出 ≥ 热区外扩量（11px），⛔ 不让热区压住链接 */
+.rp-links{gap:calc(.7em + 11px);position:relative;z-index:1}
+/* 键盘焦点环（2026-12-02 水滴号，浮龟 interaction-feel §4「焦点必须看得见」）。
+   实测：`#rp-close` 与两条链接原先**没有任何 :focus-visible 规则**——
+   全局那条 `button:focus-visible{outline:2px solid var(--state-hi)}` 只覆盖 <button>，
+   两条 <a> 完全落在外面，走浏览器默认 `outline:auto` + rgb(0,95,204)，
+   在近黑弹窗上是一道刺眼的系统蓝，与本页其余控件（#crt-toggle／#coord-open／#voyage
+   统一 rgba(120,170,255,.75)）不成一套。
+   ⇒ 三个控件统一补同色环（不依赖 --state-* 变量，避免再被变量作用域绊一次）。
+   ⚠️ 验证方式记一笔：`el.focus()` **不触发** :focus-visible，`getComputedStyle` 会读到
+   `outline:none`——那是测法不对，不是环没画。正确测法是 CDP `CSS.forcePseudoState`
+   强制 `focus-visible`，实测三控件均得 `solid rgba(120,170,255,.75)`。 */
+#rp-close:focus-visible{outline:1px solid rgba(120,170,255,.75);outline-offset:2px}
+/* 两条链接原先**没有任何 CSS 选择器**（只在 HTML 里作 id、在脚本里作 $('rp-md')），
+   焦点环因此落到浏览器默认的 `outline:auto` + rgb(0,95,204)——在近黑弹窗上是一道刺眼的系统蓝，
+   与本页其余控件（#crt-toggle／#coord-open／#voyage 统一 rgba(120,170,255,.75)）不成一套。
+   实测读数：Tab 到 #rp-md 时 outlineStyle=auto、outlineColor=rgb(0,95,204)。
+   ⇒ 补上同色环；链接是行内小字，环贴一点（offset:2px）才不飘。 */
+#rp-md:focus-visible,#rp-open:focus-visible{outline:1px solid rgba(120,170,255,.75);outline-offset:2px;border-radius:2px}
+/* 窄屏：收紧字号与间距，保证三项完整可见且不溢出 */
+@media (max-width:960px){
+  .rp-bar{gap:.5em;padding:.4em .45em .4em .7em}
+  .rp-links{gap:calc(.45em + 11px)}
+  .rp-links a{font-size:.8em}
+  #rp-close{width:44px;height:44px}
+}
 #rp-frame{display:block;flex:1;width:100%;border:0;background:var(--bg)}
 /* 报告与协图共用同一弹窗骨架；iframe 内页只保留内容，不再嵌一套页头／返回按钮。 */
 #report[data-kind="coordination"] .rp-links a{display:none}
@@ -2034,7 +2126,9 @@ html.crt-on #report::after{content:"";position:absolute;inset:0;z-index:9;pointe
 .dots .d.na{background:transparent;border:1px dashed var(--text-3);opacity:.8}
 .dots .slot{width:.62em;height:.62em;border-radius:2px;border:1px dashed rgba(139,152,166,.45)}
 .dots .none{font-size:.72em;color:var(--text-3)}
-.dots .cnt{margin-left:auto;font-size:.72em;color:var(--text-3);white-space:nowrap}
+/* 读数只出现一次（1.30.47）：方块画得出就由方块说，方块画不出（total>10）才由数字说。
+   ⛔ 不再 margin-left:auto——那会把同一句读数推到行尾，与方块隔一整行，看着像两条信息。 */
+.dots .cnt{font-size:.72em;color:var(--text-3);white-space:nowrap;font-variant-numeric:tabular-nums}
 .crew .seat .probe{grid-column:1/-1;margin-top:.15em;font-size:.7em;color:var(--text-3)}
 .crew .seat .probe.bad{color:var(--bad)}
 .crew .seat .probe.never{color:var(--accent-2)}
@@ -2837,7 +2931,9 @@ void main(){gl_FragColor=vec4(texture2D(uScene,vUv).rgb+texture2D(uB1,vUv).rgb*u
   var rzTimer=0;
   function resizeSettled(){
     /* 工具栏伸缩不是转屏：滚动页面时 iOS 会连发 resize，若照单全收，就是滚一下重排三次 canvas（闪），
-       还顺手把 --stage-h 改成新的可视高度（左栏跟着呼吸）。拦在这里，见 makePanGuard 的判据。 */
+       还顺手把 --stage-h 改成新的可视高度（左栏跟着呼吸）。拦在这里，见 makePanGuard 的判据。
+       双指放大同理且更快：pinch 期间 scale>1，可视高度一路缩，这里必须整体让路（2026-12-02）。 */
+    if(zooming())return;
     if(panCanvas())return;
     resize();
     clearTimeout(rzTimer);
@@ -2861,6 +2957,24 @@ void main(){gl_FragColor=vec4(texture2D(uScene,vUv).rgb+texture2D(uB1,vUv).rgb*u
    （iOS 工具栏+地址栏合计 ≤110px；转屏必改宽度，分屏也改宽度），触摸设备才启用——
    桌面上拖窗口边缘是真变化，照常重算。
    ⚠ 两个使用者各持一份 last：共用一份的话，先判的那个把 last 更新掉，后判的就把同一件事认成真变化。 */
+/* ── 缩放守卫（2026-12-02 用户报：移动端双指放大后 GUI 闪跳、容器闪缩、右上角露黑）──
+   病根：pinch zoom 时 `visualViewport.height` = 布局高度 ÷ scale，放大两倍就少一半（远超 150px），
+   于是被上一段判成「真尺寸变化」——① `--stage-h` 被写成缩放后的可视高度，fixed 舞台当场缩成
+   layout 左上角一小块，舞台之外露出 body 黑底；② 背景 canvas 每发一次 resize 就重分配一次 FBO
+   （闪跳）；③ #ui 的 1fr 行跟着重算，左栏闪缩。三件事同一个根：把「人在放大」当成「设备在换尺寸」。
+   判据：`visualViewport.scale > 1.005` 或双指还没收 —— 就是在缩放；此时一律不动，也不记 last
+   （记了 last 会在退出缩放那一下把新尺寸认成旧的，反而漏掉一次真重算）。
+   ⚠ 触摸设备之外不禁：桌面 pinch／Ctrl+滚轮走的是 CSS zoom 或浏览器整页缩放，不该被这里管。 */
+var _fingers=0,_pinchHold=0;
+addEventListener('touchstart',function(e){_fingers=e.touches?e.touches.length:0;if(_fingers>1)_pinchHold=1e15;},{passive:true});
+addEventListener('touchend',function(e){_fingers=(e.touches&&e.touches.length)||0;if(_fingers<=1&&_pinchHold)_pinchHold=performance.now()+500;},{passive:true});
+addEventListener('touchcancel',function(){_fingers=0;if(_pinchHold)_pinchHold=performance.now()+500;},{passive:true});
+function zooming(){
+  var vv=window.visualViewport;
+  if(vv&&vv.scale>1.005)return true;
+  return performance.now()<_pinchHold;
+}
+
 function makePanGuard(){
   var coarse=(navigator.maxTouchPoints||0)>0;
   var lastW=0,lastH=0;
@@ -2869,6 +2983,7 @@ function makePanGuard(){
     var vv=window.visualViewport;
     var h=Math.round((vv&&vv.height)||window.innerHeight||0);
     if(!h||!w)return false;
+    if(coarse&&zooming())return true;   /* 缩放中：当成「不该动」，且不写 last */
     if(!lastH){lastW=w;lastH=h;return false;}
     var pan=coarse&&w===lastW&&Math.abs(h-lastH)<150;
     if(!pan){lastW=w;lastH=h;}
@@ -2881,9 +2996,11 @@ var panCanvas=makePanGuard(),panStage=makePanGuard();
    visualViewport 在 iOS 上才是「人真正看见的那块」；没有它就退回 innerHeight。
    ⛔ 不写 document.documentElement.clientHeight：独立应用里它停在首次布局的高度。
    ⛔ 也不挂 visualViewport.scroll：滚动只改偏移，不改可见区高度，跟着它只会把工具条伸缩算成尺寸变化。 */
-(function syncStageH(){
+var stageSet=(function syncStageH(){
   var root=document.documentElement;
   function set(){
+    /* 缩放期间不写 --stage-h：见上方「缩放守卫」。放大时写进去就是把舞台缩成左上角一块。 */
+    if(zooming())return;
     if(panStage())return;
     var vv=window.visualViewport;
     var h=Math.round((vv&&vv.height)||window.innerHeight||0);
@@ -2893,7 +3010,12 @@ var panCanvas=makePanGuard(),panStage=makePanGuard();
   addEventListener('resize',set);
   addEventListener('orientationchange',function(){setTimeout(set,120);});
   if(window.visualViewport)visualViewport.addEventListener('resize',set);
+  return set;
 })();
+/* 收手后补一拍：放大期间 set 被拦住，退出那一下若没有新的 resize 事件（iOS 有时不给），
+   舞台就停在放大前的值——平时正好是对的，但「缩放中途转屏」这类会差一截，补一次。 */
+addEventListener('touchend',function(){setTimeout(function(){if(!zooming())stageSet();},560);},{passive:true});
+addEventListener('touchcancel',function(){setTimeout(function(){if(!zooming())stageSet();},560);},{passive:true});
 
 var BUILD='__BUILD__';
 var S={tasks:[],sel:new URLSearchParams(location.search).get('task')||(function(){try{return localStorage.getItem('aurora.lastTask')||null}catch(e){return null}})(),offset:0,lastLine:Date.now(),voiceKey:'',voiceDraftSig:'',lat:null,pin:true,logMode:'keeper',evidence:[],rawLog:[],tabMore:false,lastVessel:null,lastCode:null};
@@ -3104,16 +3226,18 @@ document.addEventListener('click',function(ev){
   alignNotices();
 },true);
 
-/* 航迹：一趟一个点。点数来自 /api/state 的 dots（判据在 Python，这里只上色）。 */
+/* 航迹：一趟一个点。点数来自 /api/state 的 dots（判据在 Python，这里只上色）。
+   1.30.47：max>10 时不铺点，只写数字（点多了数不清，铺满一行只会挤成一条虚线）。 */
 function dotsHTML(t){
   var d=t.dots||{used:0,slots:[]},max=d.max||t.max_attempts||0,body='',pad='';
-  if(!d.slots.length){for(var i=0;i<(max||1);i++)body+='<span class="slot" title="第 '+(i+1)+' 趟 · 还没跑"></span>';}
+  if(max>10)body='<span class="cnt">'+d.used+' / '+max+'</span>';
+  else if(!d.slots.length){for(var i=0;i<(max||1);i++)body+='<span class="slot" title="第 '+(i+1)+' 趟 · 还没跑"></span>';}
   else{
     body=d.slots.map(function(s){return '<span class="d '+esc(s.tone)+'" title="第 '+s.n+' 埭'+(s.stage?'（'+s.stage+'）':'')+'：'+(s.why||'通过')+'"></span>';}).join('');
     for(var j=d.used;j<max;j++)pad+='<span class="slot" title="第 '+(j+1)+' 趟 · 还没跑"></span>';
   }
   var title=d.slots.length?'':'一趟还没跑 · ⛔ 空白不等于一次过';
-  return '<div class="dots"'+(title?' title="'+title+'"':'')+'><span class="lab">航迹</span>'+body+pad+(max?'<span class="cnt">'+d.used+' / '+max+'</span>':'')+'</div>';
+  return '<div class="dots"'+(title?' title="'+title+'"':'')+'><span class="lab">航迹</span>'+body+pad+'</div>';
 }
 
 
@@ -3590,12 +3714,13 @@ function renderState(d){
   paintHTML('stats',[['轮次',currentAttempts+' / '+(t.max_attempts||'—')],['改动',t.changes+' 文件']].map(function(kv){return '<div class="stat"><span class="k">'+esc(kv[0])+'</span><span class="v">'+esc(kv[1])+'</span></div>';}).join('')+costCell);
   /* 票与尝试都是「n / m」的离散计数（1.30.28）：⛔ 不画进度条——条暗示连续比例，和航迹用同一种方块。
      票：绿块＝通过，虚框＝其余；尝试：中性实块＝已用，⛔ 不染绿（用掉不等于通过）。
-     m>10 时只留数字不画方块（⛔ 画一半的方块等于说谎）。 */
+     m>10 时只留数字不画方块（⛔ 画一半的方块等于说谎）；数字顶在方块原位，一个读数只说一次（1.30.47）。 */
   function bar(lab,used,total,tone){
     var u=Math.max(0,Math.min(used||0,total||0)),t=total||0,body='';
-    if(t&&t<=10){for(var i=0;i<t;i++)body+='<span class="d '+(i<u?(tone||''):'slot')+'" title="'+lab+'：'+u+' / '+t+'"></span>';}
     if(!t)body='<span class="none">—</span>';
-    return '<div class="dots" title="'+lab+'：'+(t?u+' / '+t:'还没有票')+'"><span class="lab">'+esc(lab)+'</span>'+body+(t?'<span class="cnt">'+u+' / '+t+'</span>':'')+'</div>';
+    else if(t<=10){for(var i=0;i<t;i++)body+='<span class="d '+(i<u?(tone||''):'slot')+'" title="'+lab+'：'+u+' / '+t+'"></span>';}
+    else body='<span class="cnt">'+u+' / '+t+'</span>';
+    return '<div class="dots" title="'+lab+'：'+(t?u+' / '+t:'还没有票')+'"><span class="lab">'+esc(lab)+'</span>'+body+'</div>';
   }
   $('cond-title').textContent=t.evidence_stale?'航 况 · 历史回执':'航 况';
   paintHTML('votes',bar('验收票',t.acc_pass,t.acc_total,'ok')+bar('评审票',t.reviews_pass,t.reviews_total,'ok')+dotsHTML(t));
@@ -4174,6 +4299,32 @@ PORT_RANGE = range(8870, 8890)
 # 2026-11-28 加（用户令「全批」）：优先固定口。地址稳定是 DX 硬要求——
 # 收藏的链接不该因为「上次的残留还占着 8870」就漂到 8871。
 PREFERRED_PORT = 8870
+# 2026-12-02 加（教师令「规定尽量固定 IP 和端口，方便固定地址访问」）：
+# 固定地址要成立，先得保证**固定口只归正本仓**。实测 8870 被
+# /private/var/folders/…/aurora-selftest-…/repo 这种临时仓实例占住，正本反而打不开。
+# 于是：仓根落在系统临时目录的一律走 8890 段（自检、回归夹具、临时试玩），
+# ⛔ 不许碰 8870——它们是短命页，口不该与「人收藏的地址」争。
+SCRATCH_PORT_RANGE = range(8890, 8900)
+
+
+def _is_scratch_repo(repo) -> bool:
+    """仓根在系统临时目录下（自检／回归夹具／临时试玩）。"""
+    try:
+        root = str(Path(repo).expanduser().resolve())
+        tmp = str(Path(tempfile.gettempdir()).resolve())
+    except (OSError, ValueError):
+        return False
+    return root == tmp or root.startswith(tmp + os.sep)
+
+
+def preferred_port_for(repo, configured=None) -> tuple[int, list[int]]:
+    """(首选口, 候选口序)。固定口只给正本仓；临时仓从 8890 起找。"""
+    if configured not in (None, ""):
+        port = int(configured)
+        return port, [port]
+    if _is_scratch_repo(repo):
+        return SCRATCH_PORT_RANGE[0], list(SCRATCH_PORT_RANGE)
+    return PREFERRED_PORT, list(PORT_RANGE)
 
 
 def _process_snapshot():
@@ -4365,8 +4516,7 @@ def ensure_view(repo, tid: str | None = None, enabled: bool = True, open_browser
         return None
     repo = Path(repo).expanduser().resolve()
     configured_port = port if port is not None else os.environ.get("AURORA_VIEW_PORT", "").strip()
-    requested_port = int(configured_port) if configured_port else PREFERRED_PORT
-    candidates = [requested_port] if configured_port else PORT_RANGE
+    requested_port, candidates = preferred_port_for(repo, configured_port)
     bind_host = host or os.environ.get("AURORA_VIEW_HOST", "").strip() or "0.0.0.0"
     port = None
     for candidate in candidates:
@@ -4523,9 +4673,8 @@ def stop_views(repo=None, port=None, quiet=False):
 def main():
     ap = argparse.ArgumentParser(description="天明渡 网页航海日志（只读）")
     ap.add_argument("--repo", help="仓库根（含 .aurora）")
-    ap.add_argument("--port", type=int,
-                    default=int(os.environ.get("AURORA_VIEW_PORT", PREFERRED_PORT)),
-                    help="默认固定 8870；显式改口需同时接受网页应用地址变化")
+    ap.add_argument("--port", type=int, default=None,
+                    help="默认固定 8870（临时仓从 8890 起，⛔ 不占固定口）；显式改口需同时接受网页应用地址变化")
     # 默认绑 0.0.0.0：页面是只读的，同事在同一个局域网里能直接看航海日志。
     # 只要本机能看就 --host 127.0.0.1，或设环境变量 AURA_VIEW_HOST=127.0.0.1。
     ap.add_argument("--host", default=os.environ.get("AURORA_VIEW_HOST", "").strip() or "0.0.0.0")
@@ -4540,11 +4689,13 @@ def main():
 
     if args.stop:
         repo_arg = None if args.all else (args.repo or os.getcwd())
-        port_arg = args.port if (args.port and args.port != 8870) else None
+        port_arg = args.port if args.port else None
         killed = stop_views(repo=repo_arg, port=port_arg)
         return 0
 
     CFG["repo"] = find_repo(args.repo)
+    if args.port is None:
+        args.port, _ = preferred_port_for(CFG["repo"], os.environ.get("AURORA_VIEW_PORT", "").strip())
     CFG["font"] = args.font.expanduser()
     CFG["floor"] = args.floor.expanduser()
     CFG["favicon"] = DEFAULT_FAVICON
@@ -4554,7 +4705,11 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     lan, local = _urls(args.port, None, args.host)
     print(f"天明渡航海日志 → {lan}")
-    print(f"　repo={CFG['repo']}，只读；绑在 {args.host}")
+    print(f"　repo={CFG['repo']}，只读；绑在 {args.host}；端口 {args.port}"
+          f"{'（固定口）' if args.port == PREFERRED_PORT else ''}")
+    mdns = _local_hostname()
+    if mdns and lan != local:
+        print(f"　固定名 {_view_url(args.port, None, mdns)}（换网不变，需 mDNS）")
     if lan != local:
         print(f"　本机直达 {local}（只想本机可见：--host 127.0.0.1）")
     else:

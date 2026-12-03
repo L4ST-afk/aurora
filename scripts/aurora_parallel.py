@@ -98,25 +98,113 @@ def _berth(raw):
     return text.rstrip("/") or None
 
 
+# ── 只追加账本（2026-12-02 教师令「反哺报账导致无法并发」）────────────────────
+# 现场：31 张卡把 `反哺报账台账.md` 写进 allowed_paths（它是《反哺联动》要求的
+# 「报账四件」落盘位，只追加、不改历史行）。于是 35 张卡被**一个文件**串成同一簇，
+# 全库只剩 1 个聚簇——并发被一份共享账本堵死。
+#
+# 判据：这类文件是**共享追加账**，不是「同一处地盘」。两张卡都往同一本账里各写一行，
+# 不构成「改同一批业务文件」的冲突；而把它们排成串行，代价是整批船全等。
+# ⇒ 它们**不算坞位**（不参与撞坞聚簇），但**仍必须在 allowed_paths 里**
+#    （白名单照旧逐路径查，⛔ 不是放开边界）。
+#
+# 怎么认：文件名以这些后缀结尾，且位于仓根（共享账本都在根上，不在某个业务目录里）。
+# ⛔ 不用「路径里有『台账』二字」这种模糊判据——那会把业务目录里的真账本也豁免掉。
+SHARED_APPEND_LEDGERS = ("反哺报账台账.md",)
+
+# ── 只追加的变更记录（2026-12-02 同批）──────────────────────────────────
+# `CHANGELOG.md` 与台账同构：**只在顶部加一节，不改历史行**。实测 8 张卡都声明
+# `skills/天明渡Aurora/CHANGELOG.md`（171 个 `##` 段），它们是「各自记一笔自己的变更」，
+# 不是「同时改同一段正文」。旧口径把它们排成一队，并发又被堵一层。
+# ⇒ 同样不算坞位；仍在 allowed_paths 里，白名单照旧查。
+# ⚠️ 只豁免**变更记录类**文件名：`README.md`／`SKILL.md` 不在此列——那两份是正本，
+#    两张卡同时改同一段会真冲突，必须串行。
+SHARED_APPEND_NAMES = ("CHANGELOG.md", "CHANGELOG.en.md")
+
+
+def is_shared_append_ledger(path):
+    """这条声明路径是不是「只追加共享账」（不占坞位，但仍受白名单约束）。"""
+    text = str(path or "").strip().replace("\\", "/")
+    if not text:
+        return False
+    name = text.rsplit("/", 1)[-1]
+    return name in SHARED_APPEND_LEDGERS or name in SHARED_APPEND_NAMES
+
+
 def berths_of(task):
-    """这张卡声明要动的坞位（就是它自己的 `allowed_paths`）。
+    """这张卡声明要动的坞位（就是它自己的 `allowed_paths`，去掉只追加共享账本）。
 
     ⛔ 不从标题／描述里抽词猜路径：那类分词判冲突误报率不可控，而且卡上没那句话时
        它会静默返回空——空又被读成「没冲突」（禅院塔 §2.341 缺席式断言在空域上恒真）。
        只认卡上已经声明的字段；读不出来就返回 None（说不清），⛔ 不回落到「空」。
+
+    2026-12-02：`反哺报账台账.md` 这类**只追加共享账本**不算坞位——31 张卡都写它，
+    旧口径把 35 张卡串成一簇，并发被一份账本堵死。它们仍在 allowed_paths 里，
+    白名单照旧逐路径查（见 `is_shared_append_ledger`）。
     """
     paths = task.get("allowed_paths")
     if not isinstance(paths, list):
         return None
-    berths = [b for b in (_berth(item) for item in paths) if b]
+    berths = [b for b in (_berth(item) for item in paths)
+              if b and not is_shared_append_ledger(b)]
     return berths or None
 
 
 def _same_berth(left, right):
-    """同一坞位，或一方套在另一方里（`src/` 与 `src/search/` 算撞：后者的改动落在前者下）。"""
+    """同一坞位，或一方套在另一方里（`src/` 与 `src/search/` 算撞：后者的改动落在前者下）。
+
+    2026-12-02 改（教师令「反哺报账导致无法并发」）：**目录级坞位不再与目录下的具体文件算撞**。
+
+    现场：35 张反哺卡都写 `skills/禅院塔Zojuta/references/`（整目录），而另一些卡写
+    `references/某个文件.md`。旧口径下「目录裹住文件」一律算撞 ⇒ 35 张卡被串成一簇，
+    全库只剩 1 个聚簇，并发被堵死。
+
+    为什么旧口径在这里是错的：**写整目录 ≠ 要改目录里每一个文件**。反哺卡的意思是
+    「我可能往这个目录里添／改某几份」，两张卡往同一个目录里各加自己的文件，
+    并不冲突；真正冲突的是**同一份文件**被两张卡改。
+
+    新口径（三档）：
+      ① 完全相同 ⇒ 撞（两边都点名同一个文件／同一个目录）
+      ② 两边都是目录，且一方套在另一方里 ⇒ 撞（`references/` 与 `references/sub/`）
+      ③ 一边是目录、一边是目录里的文件 ⇒ **不算撞**（写整目录不占目录下每份文件）
+    ⛔ 不把 ③ 读成「没冲突」：它仍是「可能撞」，由 `berth_overlaps` 单独归一类预警。
+    """
     if left == right:
         return True
-    return left.startswith(right + "/") or right.startswith(left + "/")
+    left_nested = left.startswith(right + "/")
+    right_nested = right.startswith(left + "/")
+    if not (left_nested or right_nested):
+        return False
+    # 嵌套时：只有「两边都是目录」才算撞；目录 vs 文件不算
+    # ⚠️ 子目录也算目录（`references/` 与 `references/sub/` 必须撞——后者整块落在前者里）
+    return _is_dir_berth(left) and _is_dir_berth(right)
+
+
+def _is_dir_berth(berth):
+    """这条坞位是不是一个**目录**（而不是具体文件）。
+
+    三把尺，任一成立即算目录：
+      ① 声明形态以 `/` 结尾（卡上写 `references/` 就是「整目录」意图）；
+      ② 磁盘上确实是目录；
+      ③ 路径最后一段**没有文件后缀**（`references/sub` 这种）。
+
+    为什么要 ③：子目录可能尚未创建（新目录还没种 `.gitkeep`），
+    只看磁盘会把「目录 vs 子目录」误判成「目录 vs 文件」⇒ 该撞的不撞。
+    ⛔ 不靠猜内容：只看最后一段有没有 `.xxx` 形态的后缀。
+    """
+    text = str(berth or "").strip()
+    if not text:
+        return False
+    if text.endswith("/"):
+        return True
+    try:
+        if Path(text).is_dir():
+            return True
+    except OSError:
+        pass
+    last = text.rsplit("/", 1)[-1]
+    # 有后缀（`.` 后面还有字符）⇒ 当文件；无后缀 ⇒ 当目录
+    return "." not in last.lstrip(".")
 
 
 def _nests(xs, ys):
@@ -201,7 +289,7 @@ def _acceptance_fp(task):
         return None, "指纹算不出来：{}".format(exc)
 
 
-def berth_clusters(selected, overlaps=None):
+def berth_clusters(selected, overlaps=None, file_level_only=False):
     """把撞坞按「处」聚成簇（1.30.7）。
 
     为什么：13 张卡里 12 张都声明同一个文件时，两两清单是 66 行——同一个问题被报 66 次，
@@ -210,14 +298,52 @@ def berth_clusters(selected, overlaps=None):
       group  —— 可粘贴的 `resource_group`（同簇各卡写同一段字符串 ⇒ 运行时串行）
       merges —— 「疑似同一件事」候选：同簇内 acceptance 指纹相同且真撞同一处（并卡由人定）
     单卡簇不出现（没有撞坞就没有簇）；unknown 仍单列，⛔ 不当「没冲突」。
+
+    `file_level_only=True`（2026-12-02 加）：**只按文件级坞位建冲突图**。
+    为什么要这个模式：整簇是「目录级坞位」连出来的，而目录级只是「可能碰」——
+    18 张反哺卡都写同一个 `references/`，它们被串成一簇；但簇里真正会改同一份文件的
+    只有 8 张（`SKILL.md` 5 张、`README.md` 3 张）。按整簇串行 ⇒ 39 张全排一队；
+    按文件级串行 ⇒ 只有那 8 张需要排队，其余 31 张可并行。
     """
     hit = overlaps if overlaps is not None else berth_overlaps(selected)
     conflicts = hit.get("conflicts") or []
     by_id = {task.get("id"): task for task in selected}
+    if file_level_only:
+        # 只保留「文件级坞位」的冲突边；目录级边全丢掉（它们只预警）。
+        #
+        # ⚠️ 2026-12-02 实测踩到：`berth_overlaps` 每对卡**只记首个命中**，而它按
+        # `allowed_paths` 顺序扫——若卡先写目录、后写文件，记下的就是目录边，
+        # 文件级边被盖住 ⇒ `file_level_only` 把真冲突也剔了（12 张同文件被拆成 0 簇）。
+        # 修法：不靠那份「首个命中」的边，**自己按文件级坞位重建**。
+        file_paths = {}
+        for task in selected:
+            paths = berths_of(task)
+            if paths is None:
+                continue
+            file_paths[task.get("id")] = [b for b in paths
+                                          if not _is_dir_berth(b)
+                                          and not is_shared_append_ledger(b)]
+        conflicts = []
+        ids = list(file_paths)
+        for index, left in enumerate(ids):
+            for right in ids[index + 1:]:
+                hit_path = next((a if len(a) >= len(b) else b
+                                 for a in file_paths[left] for b in file_paths[right]
+                                 if _same_berth(a, b)), None)
+                if hit_path:
+                    conflicts.append((left, right, hit_path))
     components = _union_find_components(list(by_id), [(a, b) for a, b, _ in conflicts])
     clusters = []
     for members in components:
-        path_lists = [berths_of(by_id[item]) or [] for item in members]
+        # 2026-12-02：`file_level_only` 下簇标签也必须取**文件级**坞位——
+        # 否则标签会印成 `references/`（目录），而实际串行理由是 `SKILL.md`，
+        # 读的人会以为「又因为目录排队了」。
+        if file_level_only:
+            path_lists = [[b for b in (berths_of(by_id[item]) or [])
+                           if not _is_dir_berth(b) and not is_shared_append_ledger(b)]
+                          for item in members]
+        else:
+            path_lists = [berths_of(by_id[item]) or [] for item in members]
         candidates = sorted({berth for paths in path_lists for berth in paths})
         # 覆盖数相同就取更长的那一处：12 张卡既声明了目录也声明了目录里的那个文件时，
         # 「那个文件」才是人真正要看的名字（`src/` 与 `src/search/` 同覆盖时也取更具体的一处）。
@@ -429,7 +555,10 @@ def main():
                     used_resources["memory_mb"], used_resources["disk_mb"], resource_fit)]
         # --no-auto-serial 就是「别替我把撞坞的卡排成一队」，批次展示也要跟着诚实：
         # 否则计划栏印「队内串行」而实际并着跑，读的人会以为自己没关掉。
-        clusters_for_plan = {"clusters": []} if args.no_auto_serial else berth_clusters(selected)
+        # 2026-12-02：计划与执行用**同一个粒度**（文件级）——否则计划栏把 39 张排一队，
+        # 实际只串 5 张，读的人同样会被骗。
+        clusters_for_plan = ({"clusters": []} if args.no_auto_serial
+                             else berth_clusters(selected, file_level_only=True))
         # 额度轴（1.30.39）：只影响「先跑哪张」。读不到就当场说出来，⛔ 不静默当成有分。
         quota_scores, quota_note = {}, ""
         try:
@@ -558,11 +687,18 @@ def main():
     # 自动串行（1.30.9，用户令）：撞同一处的卡默认**串着发**，⛔ 不并卡、⛔ 不写回卡。
     # 分组只活在本进程的 task 字典里：`resource_group` 是运行时锁，写进卡等于替人改了边界，
     # 而串行只是排个队——同一批货换个顺序，证据、指纹、签字范围一个字都不动。
+    #
+    # 2026-12-02（教师令「反哺报账导致无法并发」）：**串行粒度降到「同一份文件」**。
+    # 旧版按整簇串行 ⇒ 39 张卡被一个 `references/` 目录串成一队；实际只有 8 张会改同一份文件。
+    # 现在用 `file_level_only=True` 重建冲突图：只有「同一份文件被两张卡声明」才排队，
+    # 目录级坞位只预警。⛔ 不是关掉串行，是把它从「可能碰」收紧到「确实撞」。
     serialled = []
+    dir_only_warned = []
     if not args.no_auto_serial:
         selected = [dict(task) for task in selected]
         by_id = {task.get("id"): task for task in selected}
-        for cluster in berths["clusters"]:
+        file_clusters = berth_clusters(selected, file_level_only=True)["clusters"]
+        for cluster in file_clusters:
             free = [by_id[card] for card in cluster["cards"]
                     if not (by_id[card].get("resource_group"))]
             if len(free) < 2:
@@ -570,9 +706,19 @@ def main():
             for task in free:
                 task["resource_group"] = cluster["group"]
             serialled.append((cluster["berth"], cluster["group"], [t["id"] for t in free]))
+        # 目录级簇（整簇只靠目录连成）只预警
+        file_card_ids = {cid for c in file_clusters for cid in c["cards"]}
+        for cluster in berths["clusters"]:
+            rest = [cid for cid in cluster["cards"] if cid not in file_card_ids]
+            if len(rest) >= 2:
+                dir_only_warned.append((cluster["berth"], rest))
         for berth, group, cards in serialled:
             emit(f"[同坞] 自动串行：{berth} 上的 " + "、".join(cards)
                  + f" 排成一队（本进程内 resource_group={group}，⛔ 不写回卡）")
+        for berth, cards in dir_only_warned:
+            emit(f"[同坞] 只预警不串行：{berth} 上的 " + "、".join(cards)
+                 + " 都写这个**目录**（不是同一份文件）⇒ 不排队；"
+                 "真撞同一份文件时它们会各自被白名单与指纹拦下")
 
     if berths["unknown"]:
         emit("[同坞] allowed_paths 读不出，⛔ 不当「没冲突」："

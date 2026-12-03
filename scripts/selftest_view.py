@@ -12,6 +12,32 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.request import urlopen
 
+# ── 通道夹具（2026-12-02）：与 selftest.py 同一套中性 id ────────────────────────
+# 为什么必须有：`aurora_view._command_identity` 现在只从**本机通道表**认执行器名
+# （2026-12-01 引擎级中性化，仓里不再写厂商名）。测试若读作者本机那份
+# `~/.aurora/channels.json`，夹具里的 `sx` 不在表里 ⇒ harness 落到兜底的
+# `card_command` ⇒ 断言 `sx/auto` 必红。这不是产品缺陷，是测试没隔离环境。
+# `channels.CONFIG_PATH` 认 `AURORA_CHANNELS_HOME`，这里指到临时目录。
+_CHANNEL_HOME = Path(tempfile.mkdtemp(prefix="aurora-view-channels-"))
+(_CHANNEL_HOME / "channels.json").write_text(json.dumps({
+    "channels": {
+        "ide": {"endpoint": "http://127.0.0.1:9/v1/chat/completions", "auth": {"mode": "none"}},
+        "gui": {"endpoint": "http://127.0.0.1:9/v1/chat/completions", "auth": {"mode": "none"}},
+        "gui2": {"endpoint": "http://127.0.0.1:9/v1/chat/completions", "auth": {"mode": "none"}},
+        "cli": {"endpoint": "http://127.0.0.1:9/messages", "auth": {"mode": "none"}},
+    },
+    "harnesses": {
+        # `sx` 是 view 用例里用的夹具执行器名（`sx run ... --model auto`）。
+        "sx": {"kind": "json_snapshot", "name": "夹具·快照型",
+               "tiers": ["standard", "standard 1m", "pro", "pro 1m", "auto"],
+               "capability": {"flag": "--mode", "allow": ["agents", "plan"], "deny": ["ask"]}},
+        "hx": {"kind": "json_cli", "name": "夹具·结构化流"},
+        "hy": {"kind": "plain", "name": "夹具·纯正文"},
+        "hz": {"kind": "marked", "name": "夹具·标记型"},
+    },
+}, ensure_ascii=False), encoding="utf-8")
+os.environ["AURORA_CHANNELS_HOME"] = str(_CHANNEL_HOME)
+
 import aurora_view
 
 
@@ -529,13 +555,17 @@ class ViewLogicTest(unittest.TestCase):
 
     def test_auto_open_reuses_repo_without_opening_again(self):
         out = io.StringIO()
+        # 2026-12-02 改口径：临时仓（本测试的 self.repo 就在 tempdir 下）走 8890 段，
+        # ⛔ 不再固定 8870——固定口只归正本仓，短命页不与人收藏的地址争。
+        # 所以期望值要跟 `preferred_port_for()` 现算，⛔ 写死 PORT_RANGE.start。
+        expect_port, _ = aurora_view.preferred_port_for(self.repo, None)
         with patch.dict(os.environ, {"AURORA_VIEW": ""}, clear=False), \
                 patch.object(aurora_view, "_probe_view", return_value={"repo": str(self.repo)}), \
                 patch.object(aurora_view.webbrowser, "open", return_value=True) as opened, \
                 patch.object(aurora_view.sys, "stdout", out):
             url = aurora_view.ensure_view(self.repo, "demo")
-        self.assertEqual(url, "http://127.0.0.1:%d/?task=demo" % aurora_view.PORT_RANGE.start)
-        self.assertIn("本机：http://127.0.0.1:%d/?task=demo" % aurora_view.PORT_RANGE.start,
+        self.assertEqual(url, "http://127.0.0.1:%d/?task=demo" % expect_port)
+        self.assertIn("本机：http://127.0.0.1:%d/?task=demo" % expect_port,
                       out.getvalue().splitlines())
         opened.assert_not_called()
 
@@ -861,6 +891,35 @@ class ViewReaperTest(unittest.TestCase):
         self.assertIn('(l[0]+r[0])/2', html)                          # 左右边色并成一个，宽屏两侧不再一深一浅
         self.assertIn('deepCol', html)                                # 补色区向外沉到四边均色（1.30.16）
 
+
+    def test_pinch_zoom_does_not_resize_stage(self):
+        """1.30.46（2026-12-02）：移动端双指放大不许改舞台高度、不许重排背景位图。
+
+        用户报「放大后画面闪跳、容器闪缩、右上角露黑」。根因是判据：pinch 时
+        visualViewport.height = 布局高度 ÷ scale，一放大就掉出 150px 的「工具栏伸缩」窗口，
+        被当成真尺寸变化，--stage-h 与 canvas 位图跟着重写。修法是加一条 scale 判据，
+        三处（舞台高度、canvas 重排、pan 守卫）都让路。这条只锁住「别把让路删掉」。"""
+        html = aurora_view.HTML
+        self.assertIn("function zooming()", html)
+        self.assertIn("if(vv&&vv.scale>1.005)return true;", html)
+        self.assertIn("_pinchHold=performance.now()+500", html)   # 收手后留 500ms 等 scale 归位
+        self.assertIn("if(zooming())return;", html)              # 舞台 set 与 resizeSettled 各一处
+        self.assertEqual(html.count("if(zooming())return;"), 2)
+        self.assertIn("if(coarse&&zooming())return true;", html)  # pan 守卫：缩放中也不写 last
+        self.assertIn("if(!zooming())stageSet()", html)           # 收手后补一拍
+
+    def test_dots_reading_appears_once(self):
+        """1.30.47（2026-12-03）：同一行读数只说一次。
+
+        用户报「验收票 ▣▣□ 2 / 3」里那个 span 与前面的方块是同一件事。判据不是删，
+        而是「方块画得出就由方块说，画不出（total>10）才由数字说」：.cnt 不再 margin-left:auto
+        推到行尾，bar()/dotsHTML() 也不再在行尾追加数字。⛔ 删掉数字会让 >10 的卡没有读数。"""
+        html = aurora_view.HTML
+        self.assertNotIn('.dots .cnt{margin-left:auto', html)                            # 数字不再被推到行尾
+        self.assertIn("else body='<span class=\"cnt\">'+u+' / '+t+'</span>';", html)     # >10 才由数字说
+        self.assertIn("if(max>10)body='<span class=\"cnt\">'+d.used+' / '+max+'</span>';", html)
+        self.assertNotIn("+body+(t?'<span class=\"cnt\">'", html)                        # 行尾复述已删
+        self.assertNotIn("+body+pad+(max?'<span class=\"cnt\">'", html)
 
     def test_ultrawide_side_panel_is_capped(self):
         """1.30.15：2560 下侧栏原本按 34% 长到 870px、卡内一半是空，改 clamp 封顶 460px。"""
