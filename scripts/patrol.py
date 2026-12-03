@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -90,12 +91,18 @@ def _cpu_seconds(value):
 def _memory_mb():
     """返回 (available_mb, source)；不可读就是 None，不补零。"""
     if sys.platform == "darwin":
-        page_raw = _run(["sysctl", "-n", "hw.pagesize"])
-        vm = _run(["vm_stat"])
+        lines = (_run(["vm_stat"]) or "").splitlines()
+        if not lines:
+            return None, "unreadable"
+        # vm_stat already reports the page size used for its counters. Some
+        # sandboxes permit vm_stat while denying the separate sysctl query.
+        page_match = re.fullmatch(r"Mach Virtual Memory Statistics: \(page size of ([1-9][0-9]*) bytes\)",
+                                  lines[0].strip())
+        page_raw = page_match[1] if page_match else _run(["sysctl", "-n", "hw.pagesize"])
         try:
             page = int((page_raw or "").strip())
             pages = {}
-            for line in (vm or "").splitlines():
+            for line in lines:
                 key, sep, value = line.partition(":")
                 if sep and value.strip().rstrip(".").isdigit():
                     pages[key.strip()] = int(value.strip().rstrip("."))
