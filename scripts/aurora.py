@@ -1627,11 +1627,10 @@ def queue_order(tasks):
 def hold_cli(repo, scope=None, task_id=None, reason="", release=False, list_only=False,
              until_hours=None, as_json=False):
     """临时停航的记账口：设／解／列。⛔ 只改停航簿，⛔ 不动任何卡 state。"""
-    body = read_hold(repo)
     if task_id and not scope:
         scope = "task:" + str(task_id)
     if list_only or (not scope and not release):
-        rows = body.get("holds") or []
+        rows = read_hold(repo)["holds"]
         if as_json:
             print(json.dumps({"holds": rows}, ensure_ascii=False))
             return 0
@@ -1644,27 +1643,33 @@ def hold_cli(repo, scope=None, task_id=None, reason="", release=False, list_only
                 item.get("scope"), item.get("at") or "-", item.get("by") or "未记",
                 item.get("reason") or ""))
         return 0
+    if not release and not reason.strip():
+        raise AuroraError("停航必须写理由", fix='加 --reason "为什么停、等什么再开"')
+    try:
+        handle = filelock.open_locked(hold_path(repo).with_suffix(".lock"))
+    except filelock.LockBusy as exc:
+        raise AuroraError("停航簿暂时无法锁定",
+                          fix="等当前停航操作完成后重试", code=EXIT_LOCKED) from exc
+    try:
+        rows = read_hold(repo)["holds"]
+        keep = [item for item in rows if str(item.get("scope") or "") != str(scope)]
+        dropped = len(rows) - len(keep)
+        if not release:
+            entry = {"scope": str(scope), "reason": str(reason).strip(), "by": "宿主（人 / 主 agent）",
+                     "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+            if until_hours:
+                entry["until"] = time.time() + float(until_hours) * 3600
+                entry["until_human"] = time.strftime("%Y-%m-%dT%H:%M:%S%z",
+                                                    time.localtime(entry["until"]))
+            keep.append(entry)
+        path = write_hold(repo, {"holds": keep})
+    finally:
+        filelock.release(handle)
     if release:
-        keep = [item for item in (body.get("holds") or [])
-                if str(item.get("scope") or "") != str(scope)]
-        dropped = len(body.get("holds") or []) - len(keep)
-        body["holds"] = keep
-        write_hold(repo, body)
         print("已解禁 {}：撤掉 {} 条".format(scope, dropped) if dropped
               else "没有这条停航：{}".format(scope))
-        return 0
-    if not reason.strip():
-        raise AuroraError("停航必须写理由", fix='加 --reason "为什么停、等什么再开"')
-    entry = {"scope": str(scope), "reason": str(reason).strip(), "by": "宿主（人 / 主 agent）",
-             "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-    if until_hours:
-        entry["until"] = time.time() + float(until_hours) * 3600
-        entry["until_human"] = time.strftime("%Y-%m-%dT%H:%M:%S%z",
-                                            time.localtime(entry["until"]))
-    body["holds"] = [item for item in (body.get("holds") or [])
-                     if str(item.get("scope") or "") != str(scope)] + [entry]
-    path = write_hold(repo, body)
-    print("已停航 {}：{}（簿：{}）".format(scope, entry["reason"], path))
+    else:
+        print("已停航 {}：{}（簿：{}）".format(scope, entry["reason"], path))
     return 0
 
 
@@ -4593,10 +4598,7 @@ def read_hold(repo):
 
 def write_hold(repo, body):
     path = hold_path(repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    write_json(path, body)
     return path
 
 
