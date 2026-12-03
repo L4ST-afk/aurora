@@ -878,23 +878,25 @@ def _mutate(root, improvement_id, event_type, actor, payload):
             "to_state": TRANSITIONS[event_type][1],
             "payload": copy.deepcopy(payload),
         }
+        # Replay validates the whole JSONL record, including its envelope.
+        _validate_json_value(event)
         event["event_hash"] = _event_hash(event)
         _verify_event(event, len(events) + 1, head_hash)
         try:
             candidate = _project_event(candidates, event)
         except ImprovementError as exc:
             raise ImprovementError(str(exc)) from exc
-        _ensure_size(candidate)
+        projection = {
+            "event_seq": event["event_seq"],
+            "event_hash": event["event_hash"],
+            "candidate": candidate,
+        }
+        # Check the exact record before touching any of the three ledger files.
+        _validate_json_value(projection)
+        _ensure_size(projection)
         _repair_projection(paths, history, loaded_count)
         _append_jsonl(paths["events"], event)
-        _append_jsonl(
-            paths["candidates"],
-            {
-                "event_seq": event["event_seq"],
-                "event_hash": event["event_hash"],
-                "candidate": candidate,
-            },
-        )
+        _append_jsonl(paths["candidates"], projection)
         _write_head(paths, len(events) + 1, event["event_hash"])
         return copy.deepcopy(candidate)
 
@@ -1516,6 +1518,56 @@ def _self_test():
             })
         assert get("imp-host-gate-002", root=root)["state"] == "canary"
         checks.append("host_gates_and_canary_contract")
+
+    with tempfile.TemporaryDirectory(prefix="aurora-improvement-record-size-") as tmp:
+        root = Path(tmp)
+        improvement_id = "imp-record-size"
+        base = _base_candidate(improvement_id)
+        base["evidence"] = ["日志" * 80000]
+        candidate = observe(root=root, **base)
+        paths = _store_paths(root)
+        files = [paths[name] for name in ("events", "candidates", "head")]
+        before = [path.read_bytes() for path in files]
+
+        # The candidate alone fits; the event sequence and hash push its record over the cap.
+        candidate.update(state="reproduced", reproduction_evidence=[""])
+        spare_bytes = MAX_JSON_BYTES - len(_canonical(candidate).encode("utf-8"))
+        evidence = ["x" * (spare_bytes - 24)]
+        with _raises(ImprovementError, "1 MiB"):
+            reproduce(improvement_id, evidence, "agent-b", root=root)
+        assert [path.read_bytes() for path in files] == before, "oversized projection changed the ledger"
+        assert replay_verify(root=root)["ok"] is True
+        retried = reproduce(improvement_id, ["short evidence"], "agent-b", root=root)
+        assert retried["state"] == "reproduced"
+        assert replay_verify(root=root)["ok"] is True
+        checks.append("oversized_projection_refused_before_write")
+
+    with tempfile.TemporaryDirectory(prefix="aurora-improvement-record-depth-") as tmp:
+        root = Path(tmp)
+        event_id = "imp-event-depth"
+        projection_id = "imp-projection-depth"
+        observe(root=root, **_base_candidate(event_id))
+        _to_proposed(root, projection_id)
+        _host_approve(projection_id, "host-signature://approval/depth", root)
+        start_implementation(projection_id, "agent-b", root=root)
+        paths = _store_paths(root)
+        files = [paths[name] for name in ("events", "candidates", "head")]
+        before = [path.read_bytes() for path in files]
+
+        nested = "proof"
+        for _ in range(MAX_DEPTH - 3):
+            nested = {"check": nested}
+        with _raises(ImprovementError, "nesting"):
+            reproduce(event_id, [{"proof": nested}], "agent-b", root=root)
+        # This report fits in the event, but the projection nests it one level deeper.
+        with _raises(ImprovementError, "nesting"):
+            shadow(projection_id, {"proof": nested}, "agent-b", root=root)
+        assert [path.read_bytes() for path in files] == before, "overdeep record changed the ledger"
+        assert replay_verify(root=root)["ok"] is True
+        retried = shadow(projection_id, {"proof": "short"}, "agent-b", root=root)
+        assert retried["state"] == "shadow"
+        assert replay_verify(root=root)["ok"] is True
+        checks.append("overdeep_records_refused_before_write")
 
     with tempfile.TemporaryDirectory(prefix="aurora-improvement-store-") as tmp:
         root = Path(tmp)
