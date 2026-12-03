@@ -146,6 +146,25 @@ def run_git(repo, *args, timeout=30, text=True):
     )
 
 
+def _library_manifest():
+    """找同场清单：`AURORA_LIBRARY` 显式指定 > 从本文件所在目录逐级向上找。
+
+    **为什么不按目录深度硬退两级**（2026-12-03 改）：`parents[2]` 只在正本的
+    `skills/<skill>/scripts/` 布局下才等于 `skills/`；镜像仓是 `<repo>/scripts/`，
+    退两级落到仓的父目录——轻则恒返 None（降级没错，但一直在降），重则读到隔壁库
+    的清单，把别人家的规则当成自己的。库根是**声明**，不是靠深度猜出来的。
+    """
+    env = os.environ.get("AURORA_LIBRARY")
+    if env:
+        return Path(env).expanduser() / "linkage.manifest.json"
+    here = Path(__file__).resolve().parent
+    for parent in [here, *here.parents]:
+        cand = parent / "linkage.manifest.json"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def linkage_guide():
     """连读变调（同场规则互相影响，可选件）：读库根 `linkage.manifest.json` 里的指导口径。
 
@@ -154,7 +173,9 @@ def linkage_guide():
     ⛔ 凭这份读数改裁决、改验收线或拦住开船——它只决定「按谁的口径做」，
     邻居不在就退回卡面自带的判据，并在 loop.log 留一行降级痕。
     """
-    path = Path(__file__).resolve().parents[2] / "linkage.manifest.json"
+    path = _library_manifest()
+    if path is None:
+        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

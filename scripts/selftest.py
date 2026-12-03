@@ -242,6 +242,89 @@ def _git_init(repo):
     git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init")
 
 
+def _library_manifest_probe(root):
+    """连读变调清单定位：显式声明优先 > 逐级向上找，⛔ 按目录深度猜库根。
+
+    旧实现取 `parents[2]`，只在正本 `skills/<skill>/scripts/` 布局下成立；镜像仓
+    `<repo>/scripts/` 退两级落到仓的父目录，恒返 None，重则把隔壁库的清单当自己的。
+    """
+    checks = []
+
+    def stage(dest):
+        """把 scripts 下的 .py 全搬一份：aurora 顶层 import channels 等兄弟模块，
+        只 copy 单个文件会 ImportError，测不出布局差异。"""
+        dest.mkdir(parents=True, exist_ok=True)
+        src = Path(AURORA).parent
+        for item in sorted(src.iterdir()):
+            if item.is_file() and item.suffix in (".py", ".txt", ".json"):
+                shutil.copyfile(str(item), str(dest / item.name))
+        return dest
+
+    def child_manifest(script, cwd, env_extra=None):
+        code = ("import sys, json\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import aurora\n"
+                "p = aurora._library_manifest()\n"
+                "print(json.dumps(None if p is None else str(p)))\n")
+        env = dict(os.environ)
+        env.pop("AURORA_LIBRARY", None)
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run([sys.executable, "-B", "-c", code, str(script.parent)],
+                              capture_output=True, text=True, timeout=60,
+                              cwd=str(cwd), env=env)
+        if proc.returncode != 0:
+            return ("ERR:" + (proc.stderr or "").strip()[-160:])
+        return json.loads((proc.stdout or "").strip() or "null")
+
+    def same(got, want):
+        return isinstance(got, str) and os.path.realpath(got) == os.path.realpath(str(want))
+
+    # 甲：镜像布局（<repo>/scripts/），清单在仓根 —— 旧实现永远找不到。
+    mirror = root / "mirror"
+    stage(mirror / "scripts")
+    (mirror / "linkage.manifest.json").write_text("{}", encoding="utf-8")
+    checks.append(("清单定位 甲：镜像布局 <repo>/scripts/ 也认仓根清单（⛔ 按深度硬退两级）",
+                   same(child_manifest(mirror / "scripts" / "aurora.py", mirror), mirror / "linkage.manifest.json")))
+
+    # 乙：正本布局（skills/<skill>/scripts/），清单在 skills/ —— 旧实现唯一对的那种。
+    lib = root / "lib"
+    canon = stage(lib / "skills" / "天明渡Aurora" / "scripts")
+    (lib / "skills" / "linkage.manifest.json").write_text("{}", encoding="utf-8")
+    checks.append(("清单定位 乙：正本布局仍命中 skills/ 下的清单（改动不破旧路径）",
+                   same(child_manifest(canon / "aurora.py", canon), lib / "skills" / "linkage.manifest.json")))
+
+    # 丙：哪都没有 -> None（降级靠返回空，不靠抛异常）。
+    bare = root / "bare"
+    stage(bare / "scripts")
+    checks.append(("清单定位 丙：四周无清单返 None（降级不是崩）",
+                   child_manifest(bare / "scripts" / "aurora.py", bare) is None))
+
+    # 丁：AURORA_LIBRARY 显式声明优先于身边的清单（防止读隔壁库）。
+    other = root / "other-lib"
+    other.mkdir(parents=True, exist_ok=True)
+    (other / "linkage.manifest.json").write_text("{}", encoding="utf-8")
+    checks.append(("清单定位 丁：AURORA_LIBRARY 指哪读哪，身边有清单也不抢",
+                   same(child_manifest(mirror / "scripts" / "aurora.py", mirror,
+                                       {"AURORA_LIBRARY": str(other)}),
+                        other / "linkage.manifest.json")))
+
+    # 戊：显式声明指向空处 -> linkage_guide() 返 None，且不回落去猜邻居。
+    empty_lib = root / "empty-lib"
+    empty_lib.mkdir(parents=True, exist_ok=True)
+    code = ("import sys, json\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import aurora\n"
+            "print(json.dumps(aurora.linkage_guide()))\n")
+    env = dict(os.environ)
+    env["AURORA_LIBRARY"] = str(empty_lib)
+    proc = subprocess.run([sys.executable, "-B", "-c", code, str(mirror / "scripts")],
+                          capture_output=True, text=True, timeout=60, cwd=str(mirror), env=env)
+    checks.append(("清单定位 戊：显式声明落空即降级返 None（⛔ 回落去猜别的库）",
+                   proc.returncode == 0 and json.loads((proc.stdout or "").strip() or "null") is None))
+    return checks
+
+
 def _hold_cli_probe(root, aurora_script=AURORA):
     def cli(repo, *options):
         return subprocess.run([sys.executable, "-B", str(aurora_script),
@@ -2229,6 +2312,10 @@ def main():
         with tempfile.TemporaryDirectory(prefix="aurora-hold-cli-") as hold_tmp:
             hold_checks = _hold_cli_probe(Path(hold_tmp))
         for name, ok in hold_checks:
+            total += 1; passed += test(name, ok)
+        with tempfile.TemporaryDirectory(prefix="aurora-manifest-") as manifest_tmp:
+            manifest_checks = _library_manifest_probe(Path(manifest_tmp))
+        for name, ok in manifest_checks:
             total += 1; passed += test(name, ok)
         total += 1; passed += test(
             "排队：验靶命令里出现 aurora.py 不算「写天明渡」（用装置≠改装置）",
