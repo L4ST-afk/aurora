@@ -889,6 +889,60 @@ def _filelock_roundtrip(repo):
         return False
 
 
+def _inbox_write_order(aurora, repo, read_first):
+    task = {"id": "receipt"}
+    path = aurora.inbox_path(repo, task["id"])
+    before = aurora.write_inbox(repo, task, "ready_to_commit")
+    read_json = aurora.read_json
+    probe = None
+    # 第一个写者读到旧回执时，在另一个进程尝试相反的写入。探针不等待锁，
+    # 因此能固定交错顺序，不靠 sleep 猜另一个进程有没有跑到。
+    competing_write = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import aurora
+
+repo, mark_read = Path(sys.argv[2]), sys.argv[3] == "read"
+open_locked = aurora.filelock.open_locked
+aurora.filelock.open_locked = lambda path, blocking=True: open_locked(path, blocking=False)
+try:
+    if mark_read:
+        aurora.mark_inbox_read(repo, "receipt")
+    else:
+        aurora.write_inbox(repo, {"id": "receipt"}, "committed", reason="delivered")
+except aurora.filelock.LockBusy:
+    sys.exit(aurora.EXIT_LOCKED)
+"""
+
+    def read_with_competition(candidate):
+        nonlocal probe
+        item = read_json(candidate)
+        if candidate == path and probe is None:
+            probe = subprocess.run(
+                [sys.executable, "-B", "-c", competing_write,
+                 str(Path(aurora.__file__).resolve().parent), str(repo),
+                 "write" if read_first else "read"],
+                capture_output=True, text=True, timeout=10,
+            )
+        return item
+
+    with unittest.mock.patch.object(aurora, "read_json", side_effect=read_with_competition):
+        if read_first:
+            aurora.mark_inbox_read(repo, task["id"])
+        else:
+            aurora.write_inbox(repo, task, "committed", reason="delivered")
+    if read_first:
+        aurora.write_inbox(repo, task, "committed", reason="delivered")
+    else:
+        aurora.mark_inbox_read(repo, task["id"])
+    after = read_json(path)
+    return (probe is not None and probe.returncode == aurora.EXIT_LOCKED
+            and after["state"] == "committed" and after["reason"] == "delivered"
+            and after["read"] is True and bool(after["read_at"])
+            and after["first_ts"] == before["first_ts"])
+
+
 def verdict_fixture_command(name, exit_code=0):
     """真实输出夹具经 shell 原样打印，不用 mock 代替评审契约。"""
     path = SKILL_ROOT / "tests" / "fixtures" / "review_verdict" / name
@@ -4175,6 +4229,23 @@ def main():
             wait_task_path.read_bytes() == wait_before_bytes
             and not (wait_repo / ".aurora" / "worktrees" / "waiting").exists()
             and not (wait_repo / ".aurora" / "tasks" / "waiting" / "evidence" / "launch.json").exists(),
+        )
+
+        total += 1; passed += test(
+            "清读持锁时靠岸更新等待，随后终态和已读都保留",
+            _inbox_write_order(aurora, repo / "inbox-read-first", read_first=True),
+        )
+        total += 1; passed += test(
+            "靠岸更新持锁时清读等待，随后终态和已读都保留",
+            _inbox_write_order(aurora, repo / "inbox-write-first", read_first=False),
+        )
+        empty_inbox_repo = repo / "empty-inbox"
+        empty_inbox_repo.mkdir()
+        total += 1; passed += test(
+            "列取件单或清读不存在的取件单不建账也不建锁",
+            aurora.read_inbox(empty_inbox_repo) == []
+            and aurora.mark_inbox_read(empty_inbox_repo, "absent") == []
+            and not aurora.inbox_dir(empty_inbox_repo).exists(),
         )
 
         # 开船打印地址：--no-view 必须明说一行，⛔ 静默略过。

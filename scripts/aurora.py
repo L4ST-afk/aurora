@@ -14,6 +14,7 @@ import threading
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -692,6 +693,16 @@ def inbox_path(repo, task_id):
     return inbox_dir(repo) / (task_id + ".json")
 
 
+@contextmanager
+def _inbox_receipt_lock(path):
+    # JSON 用原子替换写入，锁单独的文件才能在替换前后保护同一张取件单。
+    handle = filelock.open_locked(path.with_suffix(".lock"))
+    try:
+        yield
+    finally:
+        filelock.release(handle)
+
+
 def write_inbox(repo, task, state, reason=None, detail=None):
     """终态落一份取件单；非终态不写。返回写下的记录（没写就返回 None）。
 
@@ -703,35 +714,36 @@ def write_inbox(repo, task, state, reason=None, detail=None):
     if state not in TERMINAL_STATES:
         return None
     path = inbox_path(repo, task.get("id"))
-    prior = {}
-    try:
-        if path.is_file():
-            loaded = read_json(path)
-            if isinstance(loaded, dict):
-                prior = loaded
-    except (OSError, ValueError):
+    with _inbox_receipt_lock(path):
         prior = {}
-    attempts = None
-    evidence = task.get("evidence") if isinstance(task.get("evidence"), dict) else {}
-    if isinstance(evidence.get("attempts"), list):
-        attempts = len(evidence["attempts"])
-    elif isinstance(task.get("attempts"), list):
-        attempts = len(task["attempts"])
-    record = {
-        "task_id": task.get("id"),
-        "name": task.get("name") or prior.get("name"),
-        "state": state,
-        "ts": utc_now(),
-        "reason": reason if reason is not None else (evidence.get("reason") or prior.get("reason")),
-        "detail": detail if detail is not None else prior.get("detail"),
-        "attempts": attempts if attempts is not None else prior.get("attempts"),
-        "voyage_code": task.get("voyage_code") or prior.get("voyage_code"),
-        "read": bool(prior.get("read")),
-        "read_at": prior.get("read_at"),
-        "first_ts": prior.get("first_ts") or utc_now(),
-    }
-    write_json(path, record)
-    return record
+        try:
+            if path.is_file():
+                loaded = read_json(path)
+                if isinstance(loaded, dict):
+                    prior = loaded
+        except (OSError, ValueError):
+            pass
+        attempts = None
+        evidence = task.get("evidence") if isinstance(task.get("evidence"), dict) else {}
+        if isinstance(evidence.get("attempts"), list):
+            attempts = len(evidence["attempts"])
+        elif isinstance(task.get("attempts"), list):
+            attempts = len(task["attempts"])
+        record = {
+            "task_id": task.get("id"),
+            "name": task.get("name") or prior.get("name"),
+            "state": state,
+            "ts": utc_now(),
+            "reason": reason if reason is not None else (evidence.get("reason") or prior.get("reason")),
+            "detail": detail if detail is not None else prior.get("detail"),
+            "attempts": attempts if attempts is not None else prior.get("attempts"),
+            "voyage_code": task.get("voyage_code") or prior.get("voyage_code"),
+            "read": bool(prior.get("read")),
+            "read_at": prior.get("read_at"),
+            "first_ts": prior.get("first_ts") or utc_now(),
+        }
+        write_json(path, record)
+        return record
 
 
 def read_inbox(repo):
@@ -757,18 +769,21 @@ def mark_inbox_read(repo, task_id=None):
     targets = [inbox_path(repo, task_id)] if task_id else sorted(inbox_dir(repo).glob("*.json"))
     marked = []
     for path in targets:
-        try:
-            item = read_json(path)
-        except (OSError, ValueError):
+        if not path.is_file():
             continue
-        if not isinstance(item, dict) or not item.get("task_id"):
-            continue
-        if item.get("read"):
-            continue
-        item["read"] = True
-        item["read_at"] = utc_now()
-        write_json(path, item)
-        marked.append(item["task_id"])
+        with _inbox_receipt_lock(path):
+            try:
+                item = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(item, dict) or not item.get("task_id"):
+                continue
+            if item.get("read"):
+                continue
+            item["read"] = True
+            item["read_at"] = utc_now()
+            write_json(path, item)
+            marked.append(item["task_id"])
     return marked
 
 
