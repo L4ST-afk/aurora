@@ -38,6 +38,7 @@ STATE_STATES = {
     "pending", "planning", "implementing", "testing", "fixing",
     "reviewing", "stuck", "ready_to_commit", "committed", "cancelled"
 }
+RESUMABLE_INTERRUPTED_STATES = {"fixing", "implementing", "reviewing", "testing", "building"}
 
 # 退出码表（2026-11-24 加，DX 批）：以前只有 0/2/3 三个值，脚本想区分「预检拒」和「测试红」
 # 只能去 grep 中文日志。现在按停因细分，⛔ 不改任何裁决——码只是把既有结论翻译成机器可读的形式。
@@ -8062,15 +8063,33 @@ def _persist_card_upgrade(repo, task, changed):
             pass
 
 
+def _run_state_allowed(task_id, state, resume, rework):
+    if (state == "pending" or (state == "ready_to_commit" and rework)
+            or ((resume or rework) and (state == "stuck" or state in RESUMABLE_INTERRUPTED_STATES))):
+        return True
+    print(f"state_gate: {task_id} 当前 {state}，只有 pending 可进 run", file=sys.stderr)
+    if state == "stuck":
+        print(f"  fix：这张卡停住了，要续跑用 `run --task {task_id} --resume`"
+              f"（标准改过它会自己重来；想强制丢掉旧 worktree 再加 --rework）", file=sys.stderr)
+    elif state == "ready_to_commit":
+        print(f"  fix：这张卡已经跑完在等你签字，用 `commit --task {task_id} --yes`", file=sys.stderr)
+    elif state == "committed":
+        print(f"  fix：已经提交过了；要重跑就换一张新卡（⛔ 别改 task.json 的 state）", file=sys.stderr)
+    elif state in RESUMABLE_INTERRUPTED_STATES:
+        print(f"  fix：这张卡上一轮在 {state} 中断，用 `run --task {task_id} --resume` 接着跑",
+              file=sys.stderr)
+    else:
+        print("  fix：`init --file <卡集.json>` 换卡集会重置成 pending（⛔ 会丢 worktree 字段）",
+              file=sys.stderr)
+    return False
+
+
 def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False):
-    # 按阶段续跑（2026-11-24 加）：默认 False＝老实重跑实现器。只有 resume 分支会置 True。
-    skip_implement = False
     _, tasks = load_tasks(repo)
     task = next((item for item in tasks if item["id"] == task_id), None)
-    if task is None:
+    from_disk = task is None
+    if from_disk:
         task = card_from_disk(repo, task_id)  # 索引缺这张卡 ⇒ 按盘上补，⛔ 不谎报「没这张卡」
-        if task is not None:
-            log(task_dir(repo, task_id), "card resolved from disk (index lacks it)")
     else:
         # 2026-11-28 修（§2.421 同族）：索引是**声明入口**，但推进类字段（max_attempts、
         # worktree、branch）盘上才是真源。旧版只读索引，于是人把 max_attempts 改到 4，
@@ -8096,13 +8115,35 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             f"航卡 {task_id!r} 定义无效：{task['_card_error']}",
             fix="只修这张卡的字段；其它卡不受影响。修完后重新 run，⛔ 不必重建整库")
     directory = task_dir(repo, task_id)
-    directory.mkdir(parents=True, exist_ok=True)
+    # 先取得现有单写者锁，再读取叶卡；升卡和所有拒绝回执都在状态准入之后。
+    try:
+        lock_handle = filelock.open_locked(directory / ".lock", blocking=False)
+    except filelock.LockBusy:
+        print(f"run_locked: {task_id} 已被另一个 run 持有", file=sys.stderr)
+        return EXIT_LOCKED
+    try:
+        return _run_task_locked(repo, task, from_disk, cost, resume, rework, as_json)
+    finally:
+        filelock.release(lock_handle)
+
+
+def _run_task_locked(repo, task, from_disk, cost, resume, rework, as_json):
+    # 按阶段续跑（2026-11-24 加）：默认 False＝老实重跑实现器。只有 resume 分支会置 True。
+    skip_implement = False
+    task_id = task["id"]
+    directory = task_dir(repo, task_id)
+    # 用户规则读不到就停（2026-11-25 加，E 批）：卡内副本坏了不等于「按默认跑」。
+    rule_warnings = verify_rules_readable(repo, task, directory)
+    record_path = directory / "task.json"
+    prior_record = read_json(record_path) if record_path.exists() else {}
+    if not _run_state_allowed(task_id, prior_record.get("state", "pending"), resume, rework):
+        return EXIT_STATE_GATE
+    if from_disk:
+        log(directory, "card resolved from disk (index lacks it)")
     directory.joinpath("evidence").mkdir(parents=True, exist_ok=True)
     if not as_json:
         section("发船", "run")
 
-    # 用户规则读不到就停（2026-11-25 加，E 批）：卡内副本坏了不等于「按默认跑」。
-    rule_warnings = verify_rules_readable(repo, task, directory)
     # 航卡自动升级（2026-12-02 用户令）：开航前把**这一张**卡升到当前写卡规范。
     # ⛔ 不遍历全库——只升当前要开的这张，其余卡等它自己被开航时再升。
     # 每张卡升一次就打 `card_schema` 戳，下次开航零成本跳过。
@@ -8345,14 +8386,6 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return EXIT_PREFLIGHT
 
-    # 单写者锁（2026-11-23 加）：同一 task 同时只允许一个 run。拿不到锁立即退出，
-    # ⛔ 不改状态——并发下写 task.json 本身就是事故。
-    try:
-        lock_handle = filelock.open_locked(directory / ".lock", blocking=False)
-    except filelock.LockBusy:
-        print(f"run_locked: {task_id} 已被另一个 run 持有", file=sys.stderr)
-        return EXIT_LOCKED
-
     # 2026-11-29 修自锁：--resume 的孤儿态归一化必须先于航道占位。
     # 旧顺序是「先占位，后把 testing→stuck」；占位看见这张卡自己的 testing 状态，
     # 就判「已有在航状态，⛔ 不重复占位」，永远走不到后面的 resume 分支。
@@ -8363,7 +8396,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         _prior_state_for_lane = _prior_for_lane.get("state", task.get("state", "pending"))
         # task 可能来自索引（state 还是 ready_to_commit），视图必须以盘上推进态为底。
         _resume_state_view["state"] = _prior_state_for_lane
-        if _prior_state_for_lane in {"fixing", "implementing", "reviewing", "testing", "building"}:
+        if _prior_state_for_lane in RESUMABLE_INTERRUPTED_STATES:
             _resume_state_view["state"] = "stuck"
         elif _prior_state_for_lane == "ready_to_commit" and rework:
             _resume_state_view["state"] = "stuck"
@@ -8410,7 +8443,6 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                     write_receipt(prior_path, receipt)
                     save_task(repo, task, "stuck", evidence=receipt)
                     log(directory, "STOP lane_unavailable: " + exc.detail)
-                    filelock.release(lock_handle)
                     if as_json:
                         print(json.dumps(receipt, ensure_ascii=False, indent=2))
                     return EXIT_PREFLIGHT
@@ -8546,7 +8578,6 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
         # 而 `--resume` 只认 `stuck`，于是这张卡**永久卡死**：run 说「只有 pending 可进」，
         # resume 说「不是 stuck」。人只能去改 task.json，那正是本件明令禁止的绕过。
         # 现在：`--resume` 也接受中间态，并明说这是「被中断的卡」而不是「停住的卡」。
-        ORPHAN_STATES = {"fixing", "implementing", "reviewing", "testing", "building"}
         # `ready_to_commit` 不是孤儿态（船跑完了在等签字），但 `--rework` 的语义就是
         # 「丢掉旧 worktree 重来」——人明确要求重来，⛔ 不该被「你还没签字」拦住。
         # 裸 `--resume` 仍然拒（那会让人以为续跑能改已验收的货）。
@@ -8554,7 +8585,7 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
             log(directory, "rework over ready_to_commit：旧货作废，按你的要求重跑一遍")
             old_record["state"] = "stuck"
             prior_state = "stuck"
-        if prior_state in ORPHAN_STATES and (resume or rework):
+        if prior_state in RESUMABLE_INTERRUPTED_STATES and (resume or rework):
             log(directory, f"resume from interrupted（上一轮在 {prior_state} 被中断，不是 stuck）："
                            f"沿用 worktree，尝试次数不归零")
             resume = True
@@ -8692,22 +8723,6 @@ def run_task(repo, task_id, cost=None, resume=False, rework=False, as_json=False
                 log(directory, f"reply from {reply_info.get('from')} at {reply_info.get('at')}（已注入 $AURORA_REPLY）")
             else:
                 log(directory, "resume without reply（没有 reply.json：这次是裸续跑）")
-        elif prior_state != "pending":
-            print(f"state_gate: {task_id} 当前 {prior_state}，只有 pending 可进 run", file=sys.stderr)
-            if prior_state == "stuck":
-                print(f"  fix：这张卡停住了，要续跑用 `run --task {task_id} --resume`"
-                      f"（标准改过它会自己重来；想强制丢掉旧 worktree 再加 --rework）", file=sys.stderr)
-            elif prior_state == "ready_to_commit":
-                print(f"  fix：这张卡已经跑完在等你签字，用 `commit --task {task_id} --yes`", file=sys.stderr)
-            elif prior_state == "committed":
-                print(f"  fix：已经提交过了；要重跑就换一张新卡（⛔ 别改 task.json 的 state）", file=sys.stderr)
-            elif prior_state in {"fixing", "implementing", "reviewing", "testing", "building"}:
-                print(f"  fix：这张卡上一轮在 {prior_state} 被中断（进程被杀），"
-                      f"用 `run --task {task_id} --resume` 接着跑", file=sys.stderr)
-            else:
-                print(f"  fix：`init --file <卡集.json>` 换卡集会重置成 pending（⛔ 会丢 worktree 字段）", file=sys.stderr)
-            return EXIT_STATE_GATE
-
         # ── 预算闸（D2）：pending 这条路是新开的一段（换卡集重开／首次跑）──────────
         # 换段只有三种来由，每一种都留痕（`ledger.episodes`）：换卡集重开／人改了验收标准／人明确 --rework。
         # ⛔ 裸 `--resume` **不**换段——它不是重置按钮。以前每次 resume 都把 attempts 归零，
@@ -11093,7 +11108,7 @@ def clean_task(repo, task_id, force=False, interactive=None, dry_run=False, quie
     # `committed` 的卡本来就要保留分支，「有提交」是正常态，⛔ 不当脏。
     # 其余状态用**分叉点**当基线：worktree 里已提交但未合入的改动也算脏（B4b）。
     #
-    # 2026-11-28 补：`run --cost` 会把已 `committed` 的卡改回 `stuck`（成本闸停卡），
+    # 旧版 `run --cost` 曾把已 `committed` 的卡改回 `stuck`（成本闸停卡），
     # 于是 base 被算上，而 worktree 里那 1 个 commit 是**已交付的活**，不是半成品。
     # 判据不能用回执（`run --cost` 会把 receipt 整个重写成 {state,reason}，fingerprint 与
     # changes 都丢），改用**分支本身**：分支上已有提交 ⇒ 活已落盘，ahead 不算脏。
