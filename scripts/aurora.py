@@ -11149,16 +11149,16 @@ def clean_task(repo, task_id, force=False, interactive=None, dry_run=False, quie
                 log(directory, f"clean skipped: worktree dirty ({len(dirty)} files)",
                     event="clean_skipped", reason="worktree_dirty", files=len(dirty))
                 return EXIT_CLEAN_DIRTY
-        if dry_run:
-            if not quiet:
-                print(f"DRY 可收 {task_id}：worktree 干净，将回收目录与分支", file=sys.stderr)
-            return 0
         # 2026-11-29 补（防呆闸）：`ready_to_commit` 的卡，若分支上还没有提交
         #（活只躺在 worktree 未暂存区），clean 会把它连活一起清掉并把 state 写成
         # `cancelled`（假记录）——61128SA 实踩。闸只拦这种「真会丢活」的形态；
         # 分支上已有提交的卡（活已落盘，只差 state 归位）仍按原路径回收。
         # autoclean 名单故意不含 `ready_to_commit`（见 AUTOCLEAN_STATES 注释），本闸同口径。
         if state == "ready_to_commit" and not _branch_has_commits and not force:
+            if dry_run:
+                if not quiet:
+                    print(f"DRY 跳过 {task_id}：改动还没签字（commit），原样保留", file=sys.stderr)
+                return EXIT_CLEAN_DIRTY
             print(f"clean 拒收 {task_id}：state=ready_to_commit，改动还没签字（commit）。",
                   file=sys.stderr)
             print(f"  正路：aurora commit --task {task_id} --yes（进 committed 后再收）", file=sys.stderr)
@@ -11167,6 +11167,13 @@ def clean_task(repo, task_id, force=False, interactive=None, dry_run=False, quie
             log(directory, "clean blocked: ready_to_commit needs commit signature",
                 event="clean_blocked", reason="awaiting_commit")
             return EXIT_CLEAN_DIRTY
+        if dry_run:
+            if not quiet:
+                target = "目录"
+                if branch:
+                    target += "（保留分支）" if state == "committed" else "与分支"
+                print(f"DRY 可收 {task_id}：worktree 干净，将回收{target}", file=sys.stderr)
+            return 0
         lock = repo_lock(repo)
         try:
             result = run_git(repo, "worktree", "remove", str(worktree))
@@ -11279,11 +11286,11 @@ def autoclean_task(repo, task_id, enabled=None):
 
 
 def clean_all(repo, dry_run=True, interactive=None):
-    """批量回收：逐条走现有脏保护（B3，2026-11-27 加）。
+    """批量回收：逐条走现有回收检查（B3，2026-11-27 加）。
 
     规矩：
       - **必须先干跑**：`dry_run=True` 时只列不动盘（CLI 默认就是干跑）。
-      - 干净的收，脏的跳过并列出——脏保护原样不动，⛔ 不因为「批量」就放宽确认。
+      - 通过回收检查的收，未通过的跳过并列出。
       - 真删仍只在交互终端下进行（沿用 D3 的 interactive 判定）。
     ⛔ evidence 一件不删：每条都走 `clean_task`，它只碰 worktree 目录与分支。
     """
@@ -11315,7 +11322,7 @@ def clean_all(repo, dry_run=True, interactive=None):
     verb = "可收" if dry_run else "已收"
     print("{} {} 张：{}".format(verb, len(cleaned), "、".join(cleaned) if cleaned else "（无）"))
     if skipped:
-        print("跳过 {} 张（worktree 脏，原样保留）：{}".format(len(skipped), "、".join(skipped)),
+        print("跳过 {} 张（未通过回收检查，原样保留）：{}".format(len(skipped), "、".join(skipped)),
               file=sys.stderr)
     if empty:
         print("无 worktree {} 张：{}".format(len(empty), "、".join(empty)))
