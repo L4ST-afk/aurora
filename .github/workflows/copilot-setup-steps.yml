@@ -1,0 +1,34 @@
+name: Copilot Setup Steps
+
+# GitHub Copilot coding agent 的环境准备步骤。
+# 规范：文件名与 job 名都必须叫 copilot-setup-steps，Copilot 才会在开工前跑这一份。
+# 这里只保证「装好运行时、跑得动入口」，全量回归仍由 selftest.yml 负责。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 运行时自报
+        run: |
+          python3 -V
+          node -v || true
+
+      - name: 冒烟自检（离线，免凭据）
+        run: |
+          python3 scripts/check_version.py
+          python3 scripts/aurora.py --help >/dev/null
