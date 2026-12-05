@@ -174,7 +174,7 @@
 
 - **17 张 stuck 里 10 张不是失败**（2026-12-04 实测）：3 张等泊位、5 张等宿主签字、1 张等合议、1 张等交接单格式。旧列表把它们与 7 张真失败印成同一堆「17 张抛锚待援」——人得一张张点开，才看得出哪 10 张根本不用返工。
 - **列表页分诊**：stuck 行尾加 `[等泊位／等签字／等通道／等宿主／等合议／待返工／待修]`；汇总行拆成「N 张抛锚待援、N 张在等（泊位／签字／通道）」；`status` 末尾新增「搁浅分诊」小节，按分诊分组，每组一句能直接敲的下一步。⛔ 只读：不动 state、不进 ready 合取、不参与裁决。
-- **停因是事实、分诊是派生**：`stuck_kind_of()` 在停因已登记于 `STUCK_META` 时以表为准，⛔ 不沿用旧卡 evidence 里过期的 `resume_kind`——实测 两张卡 被旧值印成「等宿主」，实际都在等泊位。
+- **停因是事实、分诊是派生**：`stuck_kind_of()` 在停因已登记于 `STUCK_META` 时以表为准，⛔ 不沿用旧卡 evidence 里过期的 `resume_kind`——实测两张卡被旧值印成「等宿主」，实际都在等泊位。
 - **补两条停因登记**：`lane_unavailable → awaiting_lane`、`review_identity_mismatch → awaiting_panel`。此前只有 `lane_unavailable_receipt` 自己手写了 kind，别的入口按 reason 推不出来。
 - **交接单格式错给最小修正单**：`note_handoff_invalid()` 落 `evidence/handoff_fix.json`（`files_changed` 占位／`gates: {}`／`why_host` 占位 ＋ streak 计数），回执与 `result.md` 都指过去；`gates` 只给空对象，⛔ 不猜具体键（键由卡自己的闸门定义），⛔ 不改状态机（仍落 stuck 等宿主）。
 - 自检 788/788；新增 2 条用例（分诊按停因重算／最小修正单照抄即过 schema）。
