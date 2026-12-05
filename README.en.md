@@ -1,4 +1,4 @@
-# Tianmingdu Aurora
+# Aurora (天明渡)
 
 > 🔴 **Beta | 1.35.5-beta | Known bugs — do not treat as stable.**
 > This release folds the "sailing discipline" into the engine and is being validated on the author's own machines first. The main chain (worktree → implement → build/test → dual review → stop at `ready_to_commit`) works,
