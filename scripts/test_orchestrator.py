@@ -41,8 +41,133 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 DEFAULT_HEARTBEAT_S = 120
+
+
+# ── 选段降级（2026-12-05 加，现场：航次 61202QC 的 test 阶段 482s）────────────
+# 实测账：天明渡自检 808 例／482s，平均 0.72s/例；逐条采样没有单点热点
+# （最贵的探针 _land_probe 才 11.3s），时间散在几百条各起子进程的用例里。
+# 也就是说：**单点优化没用，唯一的结构性提速是按改动选段**。
+#
+# 判据（与 selftest.py 的 SEGMENT_CORE 同源，⛔ 不另立一套）：
+#   改动落在 SEGMENT_CORE（selftest.py／runtime_policy.py／review_policy.py／
+#   crew_harness.py／crew_resolve.py／filelock.py）⇒ 改的是尺子本身 ⇒ 必须全量。
+#   其余改动 ⇒ 按 SEGMENT_MAP 选段，省掉无关段。
+# ⛔ 不猜：选不出来（算不出改动、或没有 git）就全量，宁可慢不可漏。
+_SEGMENT_CORE_FILES = (
+    "scripts/selftest.py", "scripts/runtime_policy.py", "scripts/review_policy.py",
+    "scripts/crew_harness.py", "scripts/crew_resolve.py", "scripts/filelock.py",
+)
+_SEGMENT_MAP = {
+    "aurora": ("scripts/aurora.py",),
+    "capacity": ("scripts/aurora_capacity.py",),
+    "parallel": ("scripts/aurora_parallel.py",),
+    "view": ("scripts/aurora_view.py",),
+    "review": ("scripts/review_bridge.py", "scripts/review_policy.py"),
+    "crew": ("scripts/crew",),
+    "host": ("scripts/host_seat.py",),
+    "gate": ("scripts/pr_gate.py", "pr-policy.json"),
+    "usage": ("scripts/usage_ledger.py", "scripts/fake_model.py"),
+    "patrol": ("scripts/patrol.py",),
+    "docs": (".md", "references/", "judgments/"),
+}
+
+
+def _changed_paths(cwd):
+    """改动路径，一律**相对仓根**（含未跟踪）。拿不到返回 None。
+
+    2026-12-05 修：`git status --porcelain` 在子目录里跑时，输出的路径是
+    **相对仓根**的，不是相对 cwd（这台机器的 git 还不认 `--relative`）。
+    原先拿 cwd 的名字去当路径前缀，于是每一条改动都判成「本组目录下没有改动」，
+    选段恒不生效——五例实测全走全量，正是这个原因。
+    """
+    try:
+        out = subprocess.run(["git", "status", "--porcelain"], cwd=str(cwd),
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    paths = []
+    for line in (out.stdout or "").splitlines():
+        token = line[3:].strip()
+        if not token:
+            continue
+        if " -> " in token:
+            token = token.split(" -> ")[-1]
+        paths.append(token)
+    return paths or None
+
+
+def _segments_for(paths, cwd):
+    """按改动路径选段。返回 (段集合或 None, 原因)。None＝全量。
+
+    `cwd` 是这一组的执行目录（绝对路径）。前缀取「cwd 相对仓根」那一段——
+    ⛔ 不能用目录名硬拼：技能目录名可能与仓内路径不一致（副本、镜像、软链）。
+    """
+    cwd = Path(str(cwd)).resolve()
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(cwd),
+                             capture_output=True, text=True, timeout=20)
+        root = Path((top.stdout or "").strip()).resolve() if top.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        root = None
+    if root is None:
+        return None, "算不出仓根 ⇒ 全量（⛔ 不猜）"
+    try:
+        prefix = str(cwd.relative_to(root)) + "/"
+    except ValueError:
+        return None, "本组目录不在仓内 ⇒ 全量"
+    rel = [p[len(prefix):] for p in paths if p.startswith(prefix)]
+    if not rel:
+        return None, "本组目录下没有改动 ⇒ 全量（⛔ 不猜）"
+    for core in _SEGMENT_CORE_FILES:
+        if core in rel:
+            return None, "改了尺子本身（%s）⇒ 必须全量" % core
+    picked = set()
+    for seg, prefixes in _SEGMENT_MAP.items():
+        for pre in prefixes:
+            if any(r.startswith(pre) for r in rel):
+                picked.add(seg)
+                break
+    if not picked:
+        return None, "改动没落进任何段 ⇒ 全量"
+    return picked, "按改动选中 %d 段" % len(picked)
+
+
+def _maybe_narrow(group):
+    """能选段就给这条组的命令加 --only-changed；不能就原样返回。
+
+    ⛔ 只对**认这个参数**的自检脚本加：脚本不认时会把它当未知参数报错，
+    那就从「慢」变成「红」。所以先问一句它认不认。
+    """
+    cmd = group.get("cmd") or []
+    if not cmd or "--only-changed" in cmd:
+        return group
+    cwd = group.get("cwd")
+    if not cwd:
+        return group
+    paths = _changed_paths(cwd)
+    if not paths:
+        return group
+    picked, why = _segments_for(paths, cwd)
+    if not picked:
+        print("[test] %s 不选段：%s" % (group.get("name") or cwd, why), flush=True)
+        return group
+    # 脚本认不认 --only-changed？问一次，⛔ 不猜。
+    probe = subprocess.run(list(cmd) + ["--only-changed"], cwd=str(cwd),
+                           capture_output=True, text=True, timeout=60)
+    if probe.returncode != 0 and "unrecognized" in (probe.stderr or "").lower():
+        print("[test] %s 的自检不认 --only-changed ⇒ 全量" % (group.get("name") or cwd),
+              flush=True)
+        return group
+    new = dict(group)
+    new["cmd"] = list(cmd) + ["--only-changed"] + sorted(picked)
+    print("[test] %s 选段：%s" % (group.get("name") or cwd, ",".join(sorted(picked))),
+          flush=True)
+    return new
 
 
 def _run_group(g, heartbeat_s, results):
@@ -90,6 +215,8 @@ def run_groups(groups, heartbeat_s=DEFAULT_HEARTBEAT_S):
     bad = []
     for tier in ("fast", "slow"):
         batch = tiers.get(tier) or []
+        # 2026-12-05：同档起组前，能选段的组先降级成选段（改尺子的组自动全量）。
+        batch = [_maybe_narrow(g) for g in batch]
         if not batch:
             continue
         if bad:

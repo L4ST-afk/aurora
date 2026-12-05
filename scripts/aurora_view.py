@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import html as _html
 import json
@@ -55,9 +56,9 @@ DEFAULT_FAVICON = SKILL_ROOT / "assets" / "favicon.jpg"
 
 CFG = {"repo": None, "font": DEFAULT_FONT, "floor": DEFAULT_FLOOR,
        "favicon": DEFAULT_FAVICON, "aurora": HERE / "aurora.py",
-       # 空闲自关：临时仓的页没人看就别常驻；0＝不限。
+       # 空闲自关（2026-12-03）：临时仓的页没人看就别常驻；0＝不限。
        "idle_timeout": 0, "last_hit": time.time()}
-# 临时仓（自检、回归夹具）页面的默认寿命：无人访问这么久就自己退出。
+# 临时仓（自检、回归夹具、自指优化）页面的默认寿命：无人访问这么久就自己退出。
 # ⛔ 正本仓不设这个——人收藏的地址不该自己消失。
 SCRATCH_IDLE_TIMEOUT = int(os.environ.get("AURORA_VIEW_IDLE") or 900)
 # 注意力窗口：GUI 航次胶囊只显示最近 N 个；旧航次不删，仍可从 API/磁盘取回。
@@ -310,6 +311,16 @@ def _collect_state_uncached(repo: Path) -> dict:
         ac_pass = sum(1 for r in acc if _rev_ok(r))
         attempts = receipt.get("attempts") or rec.get("attempts") or []
         elapsed = 0.0
+        # 本埭净执行：只算 ledger 里 episode_id 等于 current_run 的那批行。
+        # 为什么必须分：船位那句「开跑 M 分钟」量的是**本埭墙钟**（含排队与人工等待），
+        # 而累计 elapsed 跨所有埭次——两个数并排会被读成「差值＝等待」，跨埭时那是错的。
+        # ⛔ 不分时不硬分：ledger 缺 episode_id 就留 0，前端退回只显示累计那一段。
+        _cr = rec.get("current_run")
+        episode_now = (_cr.get("episode_id") or _cr.get("episode")) if isinstance(_cr, dict) else None
+        # ⛔ 没有 current_run 就不给「本埭」这个数：给 0 会被读成「这埭一秒没跑」，
+        # 而真相是卡已靠岸、埭次记在别处。None 让前端退回只显示累计那一段。
+        elapsed_run = 0.0 if episode_now is not None else None
+        run_stamps = []
         ledger = d / "evidence" / "ledger.jsonl"
         jl = d / "loop.jsonl"
         # ledger 记录所有外部命令（实现／构建／测试／评审／目标／多席等）的真实执行耗时；
@@ -322,6 +333,11 @@ def _collect_state_uncached(repo: Path) -> dict:
                         value = float(_dict(row).get("elapsed_seconds") or 0)
                         if value >= 0:
                             elapsed += value
+                            if episode_now is not None and row.get("episode_id") == episode_now:
+                                elapsed_run += value
+                                _at = row.get("at")
+                                if _at:
+                                    run_stamps.append(str(_at))
                     except (ValueError, TypeError, AttributeError):
                         read_errors.append("ledger.jsonl 有无法识别的耗时行")
             except OSError as exc:
@@ -331,11 +347,28 @@ def _collect_state_uncached(repo: Path) -> dict:
                 for line in jl.read_text(encoding="utf-8").splitlines():
                     try:
                         e = _dict(json.loads(line)).get("elapsed") or {}
-                        elapsed += float(e.get("step", 0)) + float(e.get("build", 0)) + float(e.get("test", 0))
+                        value = float(e.get("step", 0)) + float(e.get("build", 0)) + float(e.get("test", 0))
+                        elapsed += value
+                        if elapsed_run is not None:
+                            elapsed_run += value  # 回退源没有埭次字段：能分就分，分不了留给前端收成一段
                     except (ValueError, TypeError, AttributeError):
                         continue
             except OSError:
                 pass
+        # 本埭跨度：本航次首末 ledger 行的时间差。空档 = 跨度 − 净执行，是**已发生的事实**，
+        # ⛔ 不用墙钟减：页面开两小时也会被算成等待（2026-12-04 用户令）。
+        elapsed_span = None
+        if len(run_stamps) >= 2:
+            _ss = []
+            for _s in run_stamps:
+                try:
+                    _ss.append(datetime.datetime.strptime(
+                        _s[:19], "%Y-%m-%dT%H:%M:%S").replace(
+                            tzinfo=datetime.timezone.utc).timestamp())
+                except (ValueError, TypeError):
+                    continue
+            if len(_ss) >= 2:
+                elapsed_span = max(_ss) - min(_ss)
         total_elapsed += elapsed
         current_state = rec.get("state") or receipt.get("state") or "pending"
         # 当前全局席位 ≠ 本航次实际执行者。卡内 implement_command 优先；
@@ -441,6 +474,8 @@ def _collect_state_uncached(repo: Path) -> dict:
             "read_errors": read_errors,
             "fingerprint": (receipt.get("fingerprint") or "")[:19],
             "elapsed": round(elapsed, 1),
+            "elapsed_run": round(elapsed_run, 1) if elapsed_run is not None else None,
+            "elapsed_span": round(elapsed_span, 1) if elapsed_span is not None else None,
             "dots": attempt_dots(attempts, rec.get("max_attempts") or card.get("max_attempts")),
             "mtime": max(mtime(d / "task.json"), mtime(d / "evidence" / "receipt.json")),
             # 异象／风物出现记录（A·#3）：只读显示层。
@@ -492,7 +527,7 @@ _CREW_SLOTS = (
 # 三件都做成纯函数，前端只负责上色与摆位。⛔ 判据不在 JS 里另抄一份：
 # 同一个「这算不算撞坞／这算不算探过」若两处各算，必有一天对不上。
 # 形状借自 DeskFleet 的三处读数习惯（⛔ 未取它的代码与配色，判据自拟）：
-#   一趟一个点 → attempt_dots；空着要说为什么空 → probe_line 的三态；
+#   一埭一个点 → attempt_dots；空着要说为什么空 → probe_line 的三态；
 #   可关的告警条 → collect_notices。
 
 PROBE_STALE_S = 900  # 与 crew.probe_cached 默认 TTL 同值：过了这个点，结论不该再当「刚探过」
@@ -576,11 +611,11 @@ def probe_line(ok, at, now=None, reason="", pending=False):
 
 
 def attempt_dots(attempts, max_attempts=None):
-    """一趟一个点：第 N 轮成没成。
+    """一埭一个点：第 N 轮成没成。
 
     只读 attempts 里已落的字段，⛔ 不复算裁决。返回:
-      {"used": 已记录的趟数, "max": 上限或 None, "slots": [{n, tone, why}]}
-    ⛔ 0 趟也要返回 used=0 与空 slots，由前端印空槽——空白会被读成「没问题」
+      {"used": 已记录的埭数, "max": 上限或 None, "slots": [{n, tone, why}]}
+    ⛔ 0 埭也要返回 used=0 与空 slots，由前端印空槽——空白会被读成「没问题」
     （§2.386 零条目不算通过）。
     """
     slots = []
@@ -590,7 +625,7 @@ def attempt_dots(attempts, max_attempts=None):
         why = []
         if "ok" not in item:
             tone = "na"
-            why.append("这趟没落成/败读数")
+            why.append("这埭没落成/败读数")
         else:
             ok = item.get("ok") is True
             tone = "ok" if ok else "bad"
@@ -903,7 +938,7 @@ def _keeper_body(rec: dict, seed: str = "", index: int = 0) -> str:
         tail = "，".join(verdict) if verdict else "接着试"
         ok = rec.get("ok")
         variants = [
-            "{}：{}，{}。".format(head, tail, "这趟记下了" if ok else "还没成，再记一笔"),
+            "{}：{}，{}。".format(head, tail, "这埭记下了" if ok else "还没成，再记一笔"),
             "{}，{}。{}。".format(head, tail, "笔没停" if ok else "笔停了停又写"),
             "{}——{}。{}".format(head, tail, "记完接着走" if ok else "划掉重写"),
         ]
@@ -1026,7 +1061,7 @@ _PLAIN_RULES = (
     ("preflight ", "预检", "出发前先把手过一遍。"),
     ("attempt budget 新起一段", "记段", "新起一段账，旧的一条没撕。"),
     ("standard changed", "换尺", "尺子换了，从这页重新记。"),
-    ("worktree sparse:", "泊位", "只搬了这趟要用的几间舱。"),
+    ("worktree sparse:", "泊位", "只搬了这埭要用的几间舱。"),
     ("worktree cleaned", "收泊", "泊位收了，账留着。"),
     ("worktree ", "泊位", "泊位备好了，路写在原文。"),
     ("silence_timeout:", "静默", "半天没动静，先把船停住看看。"),
@@ -1040,16 +1075,16 @@ _PLAIN_RULES = (
     ("resume without reply", "续航", "接着上回走，岸上没留话。"),
     ("no skip：", "续航", "没抄近路，老实重跑。"),
     ("reply from host", "岸信", "岸上回话了。"),
-    ("build 命令里的主仓路径", "换尺", "造东西用的尺子，换成这趟的。"),
-    ("test 命令里的主仓路径", "换尺", "试东西用的尺子，换成这趟的。"),
+    ("build 命令里的主仓路径", "换尺", "造东西用的尺子，换成这埭的。"),
+    ("test 命令里的主仓路径", "换尺", "试东西用的尺子，换成这埭的。"),
     ("实现器有流式输出", "水手", "水手有动静，收工却收岔了。"),
     ("实现器零输出", "水手", "一句话没说就收工，像没干活。"),
-    ("改动为空", "空手", "这趟没留下改动。"),
+    ("改动为空", "空手", "这埭没留下改动。"),
     ("output ", "抄录", "抄了一段回来，原文在。"),
-    ("committed ", "入港", "这一趟入港了，号在原文。"),
+    ("committed ", "入港", "这一埭入港了，号在原文。"),
     ("岸上签字", "签字", "岸上逐条核过，落了字。"),
     ("岸上待签", "待签", "岸上还没落字，这席在等人。"),
-    ("岸上收工", "收工", "岸上把这一趟收了尾。"),
+    ("岸上收工", "收工", "岸上把这一埭收了尾。"),
     ("岸上开单", "派单", "岸上把话写成了单子。"),
 )
 
@@ -1076,7 +1111,7 @@ def _keeper_plain(msg: str):
         return None
     reason_map = (
         ("lane_unavailable", "泊位不够，等让出来再走。"),
-        ("attempts exhausted", "够趟数了，先停。"),
+        ("attempts exhausted", "够埭数了，先停。"),
         ("review fingerprint drift", "评审看的那页对不上了，先停。"),
         ("cost", "钱到线了，先停。"),
         ("timeout", "等太久了，先停。"),
@@ -1090,7 +1125,7 @@ def _keeper_plain(msg: str):
         return ("停船", body)
     if text.startswith("计划第"):
         m = re.match(r"计划第\s*(\d+)\s*版", text)
-        return ("定计", "这趟怎么走，写成第 {} 版了。".format(m.group(1) if m else "几"))
+        return ("定计", "这埭怎么走，写成第 {} 版了。".format(m.group(1) if m else "几"))
     if text.startswith("航道占位"):
         m = re.search(r"(\d+)\s*条", text)
         return ("占道", "占了 {} 条航道。".format(m.group(1) if m else "几"))
@@ -1103,7 +1138,7 @@ def _keeper_plain(msg: str):
 def keeper_note(rec: dict, seed: str = "", index: int = 0) -> str:
     """维护日志员的一条手记：行首语义标记 + 手记正文 + 行尾真值锚点。
 
-    标记按事件语义取词（试航记「趟」、停船记「停船」、预检记「预检」……），⛔ 不套统一占位符。
+    标记按事件语义取词（试航记「埭」、停船记「停船」、预检记「预检」……），⛔ 不套统一占位符。
     机器原文仍完整保留在 rec["msg"]，前端可切换查看，⛔ 核验不断。
 
     `seed`／`index`（C 组，2026-11-27）：句式变体的确定性掷骰输入。
@@ -1264,7 +1299,7 @@ def report_data(repo: Path, tid: str) -> dict | None:
         code_s = card.get("code") or "不可考"
     except Exception:
         pass
-    # 任务内容（用户令 2026-11-28）：报告要能回答「这趟在干什么」。
+    # 任务内容（用户令 2026-11-28）：报告要能回答「这埭在干什么」。
     # 只取卡上已有的 description／acceptance，⛔ 不从日志里猜、不编造。
     description = str(card.get("description") or "").strip()
     acceptance = card.get("acceptance") or []
@@ -1386,7 +1421,7 @@ def report_points(d):
 
 
 def render_report(repo: Path, tid: str) -> str:
-    """把某趟航次渲染成固定 schema 的 md 报告（给 agent / 存档用）。"""
+    """把某埭航次渲染成固定 schema 的 md 报告（给 agent / 存档用）。"""
     d = report_data(repo, tid)
     if d is None:
         return "# 航次报告\n\n未找到航次 `{}`。\n".format(tid)
@@ -1485,7 +1520,7 @@ body{background:#05060a;color:var(--text-1);font-family:var(--font);font-weight:
 h1{font-size:1.5em;font-weight:700;line-height:1.25;display:flex;align-items:center;gap:.5em;flex-wrap:wrap}
 h1 .badge{font-size:.62em;padding:.15em .7em;border-radius:999px;font-weight:700;color:var(--state-ink);background:var(--state);border:1px solid var(--state-edge)}
 h2{font-size:.85em;font-weight:700;color:var(--text-3);letter-spacing:.1em;margin-bottom:.6em}
-/* 任务内容（用户令 2026-11-28）：标题下先给「这趟在干什么」，再给身份胶囊。
+/* 任务内容（用户令 2026-11-28）：标题下先给「这埭在干什么」，再给身份胶囊。
    正文用可读字号与行高，⛔ 不塞进胶囊（长句会被裁）。 */
 /* 任务／验收提炼成要点（用户令 2026-11-28）：给人看的摘要，⛔ 不照搬长段。 */
 .task{display:flex;flex-direction:column;gap:.35em;margin-top:.75em}
@@ -1506,16 +1541,16 @@ h2{font-size:.85em;font-weight:700;color:var(--text-3);letter-spacing:.1em;margi
   left:.15em;top:0;width:auto;height:auto;background:none;border-radius:0;
   color:var(--text-3);font-size:1em;line-height:inherit}
 /* 子项：缩进一层，点换成更小的空心点，层级一眼看得出 */
-.pts li.sub{padding-left:1.9em;color:var(--text-2);font-size:.96em}
+.pts li.sub{padding-left:1.9em;color:var(--text-2);font-size:.9em}
 .pts li.sub::before{content:"◦";left:1.15em}
 .caps{display:flex;flex-wrap:wrap;gap:.45em;margin-top:.7em}
-.cap{font-size:.82em;font-weight:700;padding:.2em .8em;border-radius:999px;border:1px solid rgba(226,244,255,.26);background:rgba(255,255,255,.05);color:var(--text-1)}
+.cap{font-size:.85em;font-weight:700;padding:.2em .8em;border-radius:999px;border:1px solid rgba(226,244,255,.26);background:rgba(255,255,255,.05);color:var(--text-1)}
 /* 用户令 2026-11-28：执航船只不是重要信息，⛔ 不用状态色块。
    与航次号同一种普通胶囊，颜色不抢状态 badge。 */
 .cap .k{color:var(--text-3);font-weight:500;margin-right:.4em}
 .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:.5em .9em}
 .kv .row{display:flex;justify-content:space-between;align-items:baseline;gap:.7em;background:rgba(255,255,255,.055);border:1px solid rgba(214,236,255,.08);border-radius:var(--radius-sm);padding:.35em .7em}
-.kv .k{font-size:.8em;color:var(--text-2);white-space:nowrap}
+.kv .k{font-size:.85em;color:var(--text-2);white-space:nowrap}
 .kv .v{font-weight:700;overflow-wrap:anywhere;text-align:right}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em;color:var(--accent-3)}
 .gates{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.5em}
@@ -1538,9 +1573,9 @@ details.notes summary::before,details.subnote summary::before{content:"▸";colo
 details[open]>summary::before{transform:rotate(90deg)}
 details.notes summary:hover,details.subnote summary:hover{color:var(--text-1)}
 details.subnote{margin-top:.8em;padding-top:.7em;border-top:1px solid rgba(226,244,255,.14)}
-details.subnote summary{font-size:.78em}
+/* 2026-12-05 用户令：.78/.82/.85 三档近邻合并为一档 .85em，与协图元信息同值。 */
 details.notes ul,details.subnote ul{margin-top:.6em}
-footer{color:var(--text-3);font-size:.8em;text-align:center;padding:.4em 0}
+footer{color:var(--text-3);font-size:.85em;text-align:center;padding:.4em 0}
 a{color:var(--accent-3);text-decoration:none}a:hover{text-decoration:underline}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 """
@@ -1583,7 +1618,7 @@ def render_report_html(repo: Path, tid: str) -> str:
         '<span class="cap" title="完整身份：{vfull}"><span class="k">执航</span>{vessel}</span>'
         '<span class="cap"><span class="k">航次号</span>{code}</span>'
     ).format(vessel=e(d["vessel"]), vfull=e(d["vessel_full"]), code=e(d["code"]))
-    # 任务内容（用户令 2026-11-28）：标题下给出「这趟在干什么」，**提炼成若干要点**。
+    # 任务内容（用户令 2026-11-28）：标题下给出「这埭在干什么」，**提炼成若干要点**。
     # 提炼逻辑在 report_points（md 与 HTML 共用），⛔ 不在这里再写一份。
     def point_block(label, points):
         if not points:
@@ -1759,7 +1794,10 @@ HTML = r"""<!DOCTYPE html>
   --cardhalo:0 0 0 0 rgba(0,0,0,0);   /* 骨架辉光缺省为零，html.crt-on 时换成真光晕 */
   /* 2026-11-28 用户令（修订）：**全局仍用 ShanWeiZhouHei**（扇尾胄黑），
      只有翻字牌的字符用 Helvetica Neue——见 .flap-card 的 font-family。 */
-  --font:'ShanWeiZhouHei','PingFang SC',sans-serif;
+  /* 2026-12-05 用户令 · 荧屏↔字体：两套字体分开命名，--font 由开关在下面改写 */
+  --font-pixel:'ShanWeiZhouHei','PingFang SC',sans-serif;
+  --font-sys:-apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue','Hiragino Sans GB',sans-serif;
+  --font:var(--font-pixel);
   /* 翻字牌专用（2026-11-28 修订）：**必须等宽**——Helvetica Neue 是非等宽，
      'W'/'M' 会超出格子。系统自带等宽黑体：SF Mono → Menlo → Consolas → DejaVu。 */
   --font-flap:ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,
@@ -1822,6 +1860,22 @@ canvas,#still{position:absolute;inset:0;width:100%;height:100%}
    前提是删掉 .card 的 clip-path：外阴影会被它整体裁掉；改用已有的 overflow:hidden＋
    border-radius 裁内容（观感不变，见 references/crt-shader.md 第九条）。
    静态 box-shadow 不触发重绘，是 Chrome 里最便宜的一档（::after 只改 opacity 的老办法同理）。 */
+/* 2026-12-05 用户令 · 荧屏↔字体（2026-12-05 定稿，用户确认）：
+   带 crt-on（有扫描线/荧光）＝画面主体 #ui 扇尾胄黑、body 直挂文字（告警条等）黑体；
+   不带 crt-on（清爽）      ＝画面主体 #ui 系统黑体、body 直挂文字扇尾。
+   ⚠ 验收只看 #ui：body 直挂的文字几乎不露脸，拿 body 的 computed style 描述画面会得出相反结论（踩过）。
+   ⚠ 变量覆盖而非逐元素改：#ui 子树几十处写 var(--font)，在 #ui 上重定义即整棵换。
+   ⛔ 翻字牌 .flap-card 用 --font-flap，不受影响。 */
+html:not(.crt-on){--font:var(--font-pixel)}
+/* ⚠ #ui 必须同时重写 font-family：只换 --font 变量不够——font-family 是从 body 继承来的
+   已计算值，不是在 #ui 上重新求值的；不写这一行，#ui 会跟着 body 走（实测算过）。 */
+/* 报告／协调视图弹窗（#report）与 #ui 同档：它承载的是正文，不是 body 边的零碎字样，
+   所以跟着画面主体走（2026-12-05 用户令：航次报告与协调视图联动）。
+   iframe 内是另一份文档，这里管不到——由 openFrame 的 syncFrameFont() 注入。 */
+html:not(.crt-on) #ui,html:not(.crt-on) #report{--font:var(--font-sys);font-family:var(--font)}
+html.crt-on{--font:var(--font-sys)}
+html.crt-on #ui,html.crt-on #report{--font:var(--font-pixel);font-family:var(--font)}
+
 html.crt-on:not(.glow-off){--cardhalo:0 0 12px rgba(120,180,255,.32),0 0 4px rgba(190,225,255,.18)}
 /* 字光（2026-11-30）：DOM 取不到样，bloom 打不到字——字要亮只能靠 text-shadow。
    三层叠：贴笔画的一层给锐度（3px）、外扩一层给弥散（10px）、再远一层给空气感（22px）。
@@ -1881,7 +1935,10 @@ html.crt-on:not(.glow-off) #banner::before{background:linear-gradient(180deg,rgb
 #crt-toggle{flex:0 0 auto;align-self:stretch;display:flex;align-items:center;justify-content:center;font-family:var(--font);font-size:.92em;font-weight:700;line-height:1.5;padding:.5em 1em;border-radius:999px;color:var(--text-3);cursor:pointer;
   /* ⛔ 必须显式抹掉底色：.card 的玻璃层是半透明的，<button> 自带 UA 底色（buttonface 浅灰）会从缝里透上来，
      关态就成了「一颗浅灰塑料钮」。待命胶囊是纯 div，底下直接是深色舞台，所以钮也得是透明的才同底。 */
-  background:transparent}
+  background:transparent;
+  /* 1.30.48：裁圆。高光面故意画得比钮大、顶部探出去（见 ::before），靠这一行让上缘沿圆角弧被裁掉——
+     ⛔ 不裁的话，钮缩到接近圆形时，高光面会留下一道水平直边横在圆顶上，像扣了块盖板。 */
+  overflow:hidden}
 /* 2026-12-01 用户令：「荧屏」缩成「荧」；关态要和「待命」胶囊同一副骨头。
    待命态（#banner 无状态类）的观感 = 1px 冷白描边 ＋ 顶部高光面 ＋ 锥形亮边 ＋ 一道黑投影，
    全是 #banner 自己的伪元素；荧屏钮只有 .card 的玻璃底和一圈 --cardhalo 外晕，并排就不像一个体系。
@@ -1889,7 +1946,15 @@ html.crt-on:not(.glow-off) #banner::before{background:linear-gradient(180deg,rgb
    ⛔ 同时掐掉 .card 自带的外晕——两个胶囊并排，一个散光一个硬边，看着是两家的按钮。 */
 #crt-toggle[aria-pressed="false"]{border-color:rgba(226,244,255,.16);--cardhalo:0 0 0 0 rgba(0,0,0,0);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.50),inset 0 -2px 0 rgba(0,0,0,.45),0 8px 20px rgba(0,0,0,.45)}
-#crt-toggle[aria-pressed="false"]::before{content:"";position:absolute;left:7%;right:7%;top:3px;height:calc(50% - 4px);border-radius:999px;background:linear-gradient(180deg,rgba(255,255,255,.40),rgba(255,255,255,.16) 42%,rgba(255,255,255,0));pointer-events:none}
+/* 1.30.48（2026-12-03 用户报）：钮缩到接近圆形时，顶部高光是一条横贯的胶囊、两端顶到肩上，像一块盖板。
+   改成「玻璃球顶部弧光」（参照 Aqua 钮）：圆形面比钮大一圈、上探 20%，由 overflow:hidden 裁出上弧；
+   它不再是均匀的横条，宽度由圆的曲率决定，越往两端越窄、越淡。
+   核＋晕两层：核心 30%×26% 给球顶一小片高光，外晕 58%×46% 铺开，两层分别到 72%／82% 处归零。
+   ⛔ 别再退回 linear-gradient 的定宽胶囊——那是把这颗钮当条状按钮画的。 */
+#crt-toggle[aria-pressed="false"]::before{content:"";position:absolute;left:5%;right:5%;top:-20%;height:58%;border-radius:50%;
+  background:radial-gradient(ellipse 30% 26% at 50% 30%,rgba(255,255,255,.92),rgba(255,255,255,0) 72%),
+             radial-gradient(ellipse 58% 46% at 50% 34%,rgba(255,255,255,.40),rgba(255,255,255,0) 82%);
+  pointer-events:none}
 #crt-toggle[aria-pressed="false"]::after{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;pointer-events:none;background:conic-gradient(from 200deg,#bfe0ff,#4a8ae8 30%,#e8b15c 66%,#fff 86%,#bfe0ff);-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
 #crt-toggle[aria-pressed="true"]{color:#eaf5ff;background:rgba(74,138,232,.30);box-shadow:inset 0 0 0 1px rgba(150,195,255,.65),inset 0 0 18px rgba(74,138,232,.35),0 0 14px rgba(74,138,232,.30)}
 #crt-toggle:hover{filter:brightness(1.22)}
@@ -2122,7 +2187,7 @@ html.crt-on #report::after{content:"";position:absolute;inset:0;z-index:9;pointe
 /* 报告与协图共用同一弹窗骨架；iframe 内页只保留内容，不再嵌一套页头／返回按钮。 */
 #report[data-kind="coordination"] .rp-links a{display:none}
 
-/* 航迹：一趟一个点。空的趟也占位（⛔ 空着会被读成「没问题」） */
+/* 航迹：一埭一个点。空的埭也占位（⛔ 空着会被读成「没问题」） */
 .dots{display:flex;align-items:center;gap:.32em;flex-wrap:nowrap;margin-top:.15em;min-width:0;flex:0 0 100%}
 .dots .lab{font-size:.72em;color:var(--text-3);margin-right:.15em;white-space:nowrap}
 .dots .d{width:.62em;height:.62em;border-radius:2px;background:var(--text-3);opacity:.45}
@@ -2205,7 +2270,7 @@ body:not(.log-raw) #stream .ln.draft .m{color:var(--text-2)}
    一枚「已收 N ▾」，点开在本条内换行列出。入口始终看得见（在航的全在、已收的有计数），
    ⛔ 不是 1.30.12 否掉的「把入口藏进下拉」；横向滚动只在未完项自己溢出时兜底。 */
 .tabrail{grid-area:tabs;position:relative;z-index:6;display:flex;align-items:flex-start;gap:.5em;min-width:0;
-  /* 右侧总趟数入口固定占一个槽位（⛔ 不把入口挤到下一行或垂直居中漂移）。
+  /* 右侧总埭数入口固定占一个槽位（⛔ 不把入口挤到下一行或垂直居中漂移）。
      左侧「航次」标签已删（2026-11-30 教师令：冗余，顶部执航胶囊已有航次号），左 padding 收窄。 */
   padding:.32em 4.6em .32em .7em;border-radius:999px;clip-path:inset(0 round 999px);font-size:.92em}
 .tabrail.open{border-radius:22px;clip-path:inset(0 round 22px)}
@@ -2300,9 +2365,10 @@ body:not(.log-raw) #stream .ln.draft .m{color:var(--text-2)}
 #tabs [role=tab][data-st=ready] .dot{background:var(--good);opacity:1}
 #tabs [role=tab][data-st=stuck] .dot{background:var(--bad);opacity:1}
 #tabs [role=tab][data-st=idle] .dot{background:transparent;border:1px solid var(--text-3);opacity:1}
-/* 「已收 N」：已入港／停航的航次收在这里，⛔ 不是菜单——点开在原条内换行列出，计数常驻 */
+/* 折叠区：已入港／停航，以及超出待命窗口（最近 7 天、至多 12 张）的旧 pending，
+   收在这里，⛔ 不是菜单——点开在原条内换行列出，计数常驻 */
 #tabs .tabmore{color:var(--text-2);box-shadow:inset 0 0 0 1px rgba(214,236,255,.22)}
-/* 总趟数入口（2026-12-01 用户令：「字体没有和左边的标签们上下居中对齐」）。
+/* 总埭数入口（2026-12-01 用户令：「字体没有和左边的标签们上下居中对齐」）。
    旧版 top 固定 .32em + 自己的 1.6em 行高，而左边 tab 是 .8em 字号、1.3 行高 + .28em 内边距
    ⇒ 两者内容高差 ≈6px，字数又小一号，看着就是「浮在上面偏右」。
    改法：上下都钉到轨道内边距（top/bottom 各 .32em），自身拉满这一条的高度再 flex 居中，
@@ -2332,7 +2398,7 @@ body:not(.log-raw) #stream .ln.draft .m{color:var(--text-2)}
 .evid-history{color:var(--text-2);background:rgba(139,152,166,.10);border:1px solid rgba(139,152,166,.30)}
 /* 航况（1.30.29）：九项读数一个三列网格、一种语法——名 · 方块 · 计数。
    第一行三张票（验收票／评审票／航迹），后两行六个三态项。
-   ⛔ 不再「左票右芯片＋竖线」两套语法；⛔ 不再有「尝试」行——它和航迹数的是同一批趟次，顶卡「轮次」也已说过。
+   ⛔ 不再「左票右芯片＋竖线」两套语法；⛔ 不再有「尝试」行——它和航迹数的是同一批埭次，顶卡「轮次」也已说过。
    #votes/#evid 只作分组容器（display:contents），子项直接落网格。 */
 .cond-body{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5em .9em;align-items:center;font-size:.78em}
 .cond-body #votes,.cond-body #evid{display:contents}
@@ -2543,7 +2609,7 @@ button:focus-visible{outline:2px solid var(--state-hi);outline-offset:2px}
     </div>
     <div id="log" class="card">
       <h2>航海日志
-        <span id="logmode"><button id="wx" aria-expanded="false" title="展开气象：星位／天光／旁白／呼号，以及每句的锚点（lat / era / atmosphere / hail）">气象</button><button data-m="raw" title="切到机器原文（命令、退出码、JSON）">原文</button><button id="coord-open" type="button" title="另开一页看协调视图（Esc 关闭）" aria-label="打开协调视图（Esc 关闭）">协图</button></span>
+        <span id="logmode"><button id="wx" aria-expanded="false" title="展开气象：星位／天光／旁白／呼号，以及每句的锚点（linkage / era / atmosphere / hail）">气象</button><button data-m="raw" title="切到机器原文（命令、退出码、JSON）">原文</button><button id="coord-open" type="button" title="另开一页看协调视图（Esc 关闭）" aria-label="打开协调视图（Esc 关闭）">协图</button></span>
       </h2>
       <div id="voice"></div>
       <div id="stream"></div>
@@ -2570,8 +2636,7 @@ button:focus-visible{outline:2px solid var(--state-hi);outline-offset:2px}
              标题靠左，排版照「航道」那行（flex／baseline／space-between）。id 仍是 elapsed，JS 不动。 -->
         <div class="cond-head">
           <div class="sec" id="cond-title">航 况</div>
-          <div id="elapsed-pill" title="ledger.jsonl 已记录的外部命令执行耗时，不含排队与人工等待"><b id="elapsed">0s</b></div>
-        </div>
+          <div id="elapsed-pill" title="ledger.jsonl 已记录的外部命令执行耗时，不含排队与人工等待"><b id="elapsed">0s</b></div>        </div>
         <div class="cond-body" id="cond">
           <div id="votes"></div>
           <div id="evid"></div>
@@ -3231,17 +3296,17 @@ document.addEventListener('click',function(ev){
   alignNotices();
 },true);
 
-/* 航迹：一趟一个点。点数来自 /api/state 的 dots（判据在 Python，这里只上色）。
+/* 航迹：一埭一个点。点数来自 /api/state 的 dots（判据在 Python，这里只上色）。
    1.30.47：max>10 时不铺点，只写数字（点多了数不清，铺满一行只会挤成一条虚线）。 */
 function dotsHTML(t){
   var d=t.dots||{used:0,slots:[]},max=d.max||t.max_attempts||0,body='',pad='';
   if(max>10)body='<span class="cnt">'+d.used+' / '+max+'</span>';
-  else if(!d.slots.length){for(var i=0;i<(max||1);i++)body+='<span class="slot" title="第 '+(i+1)+' 趟 · 还没跑"></span>';}
+  else if(!d.slots.length){for(var i=0;i<(max||1);i++)body+='<span class="slot" title="第 '+(i+1)+' 埭 · 还没跑"></span>';}
   else{
     body=d.slots.map(function(s){return '<span class="d '+esc(s.tone)+'" title="第 '+s.n+' 埭'+(s.stage?'（'+s.stage+'）':'')+'：'+(s.why||'通过')+'"></span>';}).join('');
-    for(var j=d.used;j<max;j++)pad+='<span class="slot" title="第 '+(j+1)+' 趟 · 还没跑"></span>';
+    for(var j=d.used;j<max;j++)pad+='<span class="slot" title="第 '+(j+1)+' 埭 · 还没跑"></span>';
   }
-  var title=d.slots.length?'':'一趟还没跑 · ⛔ 空白不等于一次过';
+  var title=d.slots.length?'':'一埭还没跑 · ⛔ 空白不等于一次过';
   return '<div class="dots"'+(title?' title="'+title+'"':'')+'><span class="lab">航迹</span>'+body+pad+'</div>';
 }
 
@@ -3571,7 +3636,22 @@ function renderState(d){
     playFlapWhole($('vessel'), _vNow, S.lastVessel, voyageMs);
     S.lastVessel=_vNow; S.lastCode=_yNow;
   }
-  $('elapsed').textContent=fmtDur(t.elapsed);$('elapsed').title='ledger.jsonl 已记录的外部命令执行耗时，不含排队与人工等待';
+  /* 耗时分口径（2026-12-04）：跨埭才写两段——「本埭」是 ledger 里 episode_id 等于
+     current_run 的那些行，「累计」是全卡。只跑过一埭就收成一段，⛔ 不并排两个相同的数。
+     空档＝本埭跨度（首末 ledger 时间差）− 净执行：已发生的事实，⛔ 不拿墙钟减，
+     页面开两小时也算不进等待。船位那句只报埭次，时长一律看这里。 */
+  var _et=t.elapsed||0,_er=(t.elapsed_run==null?null:t.elapsed_run);
+  var _es=(t.elapsed_span==null?null:t.elapsed_span);
+  var _tip='本埭净执行 '+( _er==null?'—':fmtDur(_er))+'（各席命令之和，多席并行时会大于跨度）';
+  if(_es!=null)_tip+='；本埭跨度 '+fmtDur(_es)+'（首末 ledger 时间差）';
+  if(_es!=null&&_er!=null&&_es>_er)_tip+='，其中空档 '+fmtDur(_es-_er)+'（串行口径：排队、人工、等命令之外）';
+  _tip+='；累计 '+fmtDur(_et)+' 是全卡所有埭次。⛔ 都不含页面停留时间';
+  if(_er!=null && _er>0 && _et>_er+1){
+    $('elapsed').textContent='本埭 '+fmtDur(_er)+' · 累计 '+fmtDur(_et);
+  }else{
+    $('elapsed').textContent=fmtDur(_et);
+  }
+  $('elapsed').title=_tip;
   renderLanes(S.lastState&&S.lastState.lanes);
   var currentAttempts=t.evidence_stale&&t.state==='pending'?0:(t.attempts_used||0);
   // 成本读数（1.30.31）：只有调用方自报（cost_source=caller）才算读数；来源未知 ⛔ 不把 0 画成「花了 0」（SKILL 规则 16）。
@@ -3588,11 +3668,14 @@ function renderState(d){
   updateBannerEvidence();
   $('tname').textContent=t.name;
   /* 独立性不足 tag（2026-11-30 教师令）：只在同源票（same_vendor）或单模型串行
-     （single_model_serial／运行时的 advisory_single_model）时挂；cross_vendor 与未声明不显示。 */
+     （single_model_serial／运行时的 advisory_single_model）时挂；cross_vendor 与未声明不显示。
+     2026-12-03 第四档：advisory_same_source（卡上口径）与 advisory_mixed（运行时读数）同属
+     「有同源建议席、不含跨厂商独立票」⇒ 一样要挂，⛔ 不许只在回执写、GUI 漏挂。 */
   var indepTag=$('indep-tag');
   if(indepTag){
     var weak=String(t.independence||'');
-    indepTag.hidden=!(weak==='same_vendor'||weak==='single_model_serial'||weak==='advisory_single_model');
+    indepTag.hidden=!(weak==='same_vendor'||weak==='single_model_serial'||weak==='advisory_single_model'
+                      ||weak==='advisory_same_source'||weak==='advisory_mixed');
   }
   $('tcoord').textContent=t.branch||'';
   // 2026-11-30 教师令：卡头「· 北N°」与「本航次水手」两处冗余已删——
@@ -3614,7 +3697,7 @@ function renderState(d){
       if(S.lastState)renderState(S.lastState);
       poll(true);
     }
-    // 排序（1.30.19）：在航的排前面，已入港/搁浅/停航的压到最后——⛔ 不让跑完的趟数占住最左那几个位。
+    // 排序（1.30.19）：在航的排前面，已入港/搁浅/停航的压到最后——⛔ 不让跑完的埭数占住最左那几个位。
     function tabRank(st){
       if(st==='planning'||st==='implementing'||st==='testing'||st==='fixing'||st==='reviewing')return 0;
       if(st==='pending')return 1;
@@ -3624,8 +3707,22 @@ function renderState(d){
       return 2;
     }
     var ranked=S.tasks.slice().sort(function(a,b){return tabRank(a.state)-tabRank(b.state);});
-    // 未完的（rank ≤ 3）＋当前选中平铺；已入港／停航（rank 4）收进「已收 N」。
-    var done=function(x){return tabRank(x.state)>=4&&x.id!==S.sel;};
+    /* 待命窗口（2026-12-04）：pending 只平铺最近 PEND_DAYS 天、至多 PEND_MAX 张，
+       其余并入同一个折叠。⛔ 不折叠 stuck／在航——那是当下要看、要处理的；
+       ⛔ 不按天数判死，这是显示层默认收起，点开就在，状态一个字没动。 */
+    var PEND_DAYS=7, PEND_MAX=12;
+    function _age(x){
+      var t=Date.parse(String(x.updated_at||''));
+      return isNaN(t)?1e9:(Date.now()-t)/86400000;
+    }
+    var oldPend={};
+    (function(){
+      var p=ranked.filter(function(x){return x.state==='pending'&&x.id!==S.sel;})
+                 .sort(function(a,b){return _age(a)-_age(b);});
+      p.forEach(function(x,i){if(i>=PEND_MAX||_age(x)>PEND_DAYS)oldPend[x.id]=1;});
+    })();
+    // 未完的（rank ≤ 3）＋当前选中平铺；已入港／停航（rank 4）与较早待命收进同一个折叠。
+    var done=function(x){return (tabRank(x.state)>=4||oldPend[x.id])&&x.id!==S.sel;};
     var shown=ranked.filter(function(x){return !done(x);}),rest=ranked.filter(done);
     rail.classList.toggle('open',!!(S.tabMore&&rest.length));
     function mk(x){
@@ -3683,14 +3780,14 @@ function renderState(d){
       });
     }
     act=tk.querySelector('[role=tab][aria-selected=true]');
-    /* 用户令：去掉「已收 N」第二入口，总趟数本身就是展开／收起按钮。
+    /* 用户令：去掉「已收 N」第二入口，总埭数本身就是展开／收起按钮。
        文案只报总数；已收数量放 title，⛔ 不在条内重复计数。 */
     var count=$('tabcount');
     count.textContent=S.tasks.length+' 埭';
     count.hidden=!rest.length;
     count.setAttribute('aria-expanded',S.tabMore?'true':'false');
     count.title=rest.length
-      ? '共 '+S.tasks.length+' 埭；其中已入港／停航 '+rest.length+' 埭，点击'+(S.tabMore?'收起':'展开')
+      ? '共 '+S.tasks.length+' 埭；其中暂收 '+rest.length+' 埭（已入港／停航与较早待命），点击'+(S.tabMore?'收起':'展开')
       : '共 '+S.tasks.length+' 埭';
     count.onclick=function(){if(rest.length){S.tabMore=!S.tabMore;renderState(S.lastState);}};
     // 手动算 scrollLeft（等效 scrollIntoView 的 inline:center）：⛔ 不调 scrollIntoView，
@@ -3739,7 +3836,7 @@ function renderState(d){
 /* 接船决策（2026-11-28 用户令「全批」）：stuck 时的 resume_kind → 结构化标签 + 下一步。
    灵感是视频《流式输出》的 A2UI——agent 要人接手时，给「这是什么决定」而不是只丢一段散文。
    ⛔ 只读：只把 receipt 里的 resume_kind/waiting_on 读出来上屏，不写 .aurora、不参与裁决。 */
-var RESUME_KIND={fix_card:{label:'改卡',next:'改卡后 run --resume'},awaiting_budget:{label:'等额度',next:'提上限或另立预算后 --resume'},rework:{label:'人接手',next:'看 result.md，改实现或写答复后 --resume'},awaiting_panel:{label:'等合议',next:'看 escalation.json 定夺'},awaiting_agent:{label:'等 agent',next:'等宿主/agent 续跑（host 落交接单后 --resume）'},unknown:{label:'未分类',next:'先看 evidence/ 与 result.md 再定'}};
+var RESUME_KIND={fix_card:{label:'改卡',next:'改卡后 run --resume'},awaiting_budget:{label:'等额度',next:'提上限或另立预算后 --resume'},awaiting_lane:{label:'等泊位',next:'航道空出来直接 run（⛔ 不用 --resume）'},awaiting_host:{label:'等签字',next:'宿主逐条核验收款后 --resume'},awaiting_channel:{label:'等通道',next:'修通道（重新登录／换模型档／补 key）后 --resume'},rework:{label:'人接手',next:'看 result.md，改实现或写答复后 --resume'},awaiting_panel:{label:'等合议',next:'看 escalation.json 定夺'},awaiting_agent:{label:'等 agent',next:'等宿主/agent 续跑（host 落交接单后 --resume）'},unknown:{label:'未分类',next:'先看 evidence/ 与 result.md 再定'}};
 function paintIdle(){
   var t=S.tasks.find(function(x){return x.id===S.sel;});var el=$('idle');if(!el||!t){return;}
   var idle=Math.max(0,Math.round((Date.now()-S.lastLine)/1000));
@@ -3777,11 +3874,11 @@ function updateBannerEvidence(){
 function renderVoice(v){
   var el=$('voice');var wasOpen=el.classList.contains('open');el.innerHTML='';
   if(wasOpen)el.classList.add('open');
-  el.title='点开：星位／天光／旁白／呼号，以及每句的锚点（lat / era / atmosphere / hail）';
+  el.title='点开：星位／天光／旁白／呼号，以及每句的锚点（linkage / era / atmosphere / hail）';
   el.setAttribute('role','button');el.tabIndex=0;el.setAttribute('aria-expanded',wasOpen?'true':'false');
   // 开关只有一处真源：卡头「气象」胶囊（1.30.33）。整块仍可点、可键盘开合，⛔ 不在行尾另养一个「收起」。
   var w=$('wx');
-  function paint(){var o=el.classList.contains('open');el.setAttribute('aria-expanded',o?'true':'false');w.classList.toggle('on',o);w.setAttribute('aria-expanded',o?'true':'false');w.title=o?'收起气象':'展开气象：星位／天光／旁白／呼号，以及每句的锚点（lat / era / atmosphere / hail）';}
+  function paint(){var o=el.classList.contains('open');el.setAttribute('aria-expanded',o?'true':'false');w.classList.toggle('on',o);w.setAttribute('aria-expanded',o?'true':'false');w.title=o?'收起气象':'展开气象：星位／天光／旁白／呼号，以及每句的锚点（linkage / era / atmosphere / hail）';}
   function tog(){el.classList.toggle('open');paint();}
   el.onclick=tog;
   el.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();tog();}};
@@ -3992,8 +4089,25 @@ poll(true);
     }
     doc.documentElement.classList.toggle('tglow',want);
   }
-  if(f)f.addEventListener('load',syncFrameGlow);
-  addEventListener('crtchange',syncFrameGlow);
+  /* 字体联动（2026-12-05 用户令）：弹窗内的报告／协图也要跟荧屏走——
+     扫描线态＝扇尾、清爽态＝黑体，与 #ui 同档。
+     iframe 是另一份文档，父页样式表进不去，只能在帧内插一条变量覆盖；
+     报告页 body 读 var(--font)，协图 body 硬编码了字体族，所以两条都给。 */
+  var SYSFONT="-apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue','Hiragino Sans GB',sans-serif";
+  var FONT_CSS='html.afont-sys{--font:'+SYSFONT+'}html.afont-sys body{font-family:'+SYSFONT+'}';
+  function syncFrameFont(){
+    var doc=null;try{doc=f.contentDocument;}catch(e){return;}
+    if(!doc||!doc.documentElement)return;
+    var want=!document.documentElement.classList.contains('crt-on');   // 清爽态＝黑体
+    if(want&&!doc.getElementById('afontsys')){
+      var st=doc.createElement('style');st.id='afontsys';st.textContent=FONT_CSS;
+      (doc.head||doc.documentElement).appendChild(st);
+    }
+    doc.documentElement.classList.toggle('afont-sys',want);
+  }
+  function syncFrameAll(){syncFrameGlow();syncFrameFont();}
+  if(f)f.addEventListener('load',syncFrameAll);
+  addEventListener('crtchange',syncFrameAll);
   function openFrame(title,url,md,trigger){
     if(!d)return;
     if(typeof d.showModal!=='function'){window.open(url,'_blank','noopener');return;}   // 老浏览器兜底
@@ -4507,11 +4621,12 @@ def reap_stale_views(keep_repo=None, quiet=True):
 
 
 def _browser_allowed() -> bool:
-    """要不要**自动弹浏览器**。
+    """要不要**自动弹浏览器**（2026-12-03 教师令：只开不关会白烧内存）。
 
-    判据只认「有没有人在终端前」：`AURORA_VIEW_OPEN=1/0` 显式覆盖；
-    否则**只有 stdin 与 stdout 都是终端才弹**。⛔ 页面本身照旧起（地址照印），
-    只是不替你开窗口——无人值守时弹出来的标签页只会白烧内存。
+    现场：自指优化任务里引擎自动起页并 `webbrowser.open`，无人监控时会话里也没人看，
+    标签页与渲染进程一直挂着。判据只认「有没有人在终端前」：
+      `AURORA_VIEW_OPEN=1/0` 显式覆盖；否则**只有 stdin 与 stdout 都是终端才弹**。
+    ⛔ 页面本身照旧起（地址照印），只是不替你开窗口——agent 场景下这一步没有任何收益。
     """
     flag = (os.environ.get("AURORA_VIEW_OPEN") or "").strip().lower()
     if flag in ("1", "true", "yes", "on"):
@@ -4712,10 +4827,10 @@ def main():
     ap.add_argument("--host", default=os.environ.get("AURORA_VIEW_HOST", "").strip() or "0.0.0.0")
     ap.add_argument("--font", type=Path, default=DEFAULT_FONT)
     ap.add_argument("--floor", type=Path, default=DEFAULT_FLOOR)
-    ap.add_argument("--idle-timeout", type=int, default=None,
-                    help="空闲多少秒自动关；缺省：临时仓 900、正本仓不限（0＝不限）")
     # 2026-11-28 加：显式关闭口。⛔ 不自动关（会打死用户正在看的页面），
     # 但 agent 自己开的必须能自己关——否则 8870–8889 一天就被占满。
+    ap.add_argument("--idle-timeout", type=int, default=None,
+                    help="空闲多少秒自动关；缺省：临时仓 900、正本仓不限（0＝不限）")
     ap.add_argument("--stop", action="store_true",
                     help="关掉查看器（默认按 --repo 认；配 --port 只关那一个；配 --all 关全部）")
     ap.add_argument("--all", action="store_true", help="配 --stop：关掉本机所有查看器")
@@ -4730,13 +4845,13 @@ def main():
     CFG["repo"] = find_repo(args.repo)
     if args.port is None:
         args.port, _ = preferred_port_for(CFG["repo"], os.environ.get("AURORA_VIEW_PORT", "").strip())
+    if _is_scratch_repo(CFG["repo"]) and not os.environ.get("AURORA_VIEW_HOST", "").strip():
+        args.host = "127.0.0.1"     # 临时页只给本机，⛔ 不与 *:8890 的实例抢口
     CFG["font"] = args.font.expanduser()
     CFG["floor"] = args.floor.expanduser()
     CFG["favicon"] = DEFAULT_FAVICON
     if not (CFG["repo"] / ".aurora").is_dir():
         print(f"警告：{CFG['repo']} 下没有 .aurora，页面将显示空态。", file=sys.stderr)
-    if _is_scratch_repo(CFG["repo"]) and not os.environ.get("AURORA_VIEW_HOST", "").strip():
-        args.host = "127.0.0.1"     # 临时页只给本机，⛔ 不与 *:8890 的实例抢口
     CFG["bind_host"] = args.host
     # 空闲自关：临时仓默认带寿命，正本仓默认不设（人收藏的地址不该自己消失）。
     idle = args.idle_timeout

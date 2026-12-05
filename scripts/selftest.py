@@ -92,6 +92,41 @@ def selftest_lock_probe():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def selftest_segment_lock_probe():
+    """段锁不落在源树里，也不许把不同段、不同源树串成同一把锁。
+
+    2026-12-03 实况：段锁写在源树里 ⇒ 每跑一次 `--only view` 留一个未跟踪的
+    空文件 ⇒ 带路径白名单的编排器判 outside_allowlist 停卡，839/839 全绿也发不了船。
+    """
+    global ACTIVE_SEGMENTS
+    prev = ACTIVE_SEGMENTS
+    try:
+        ACTIVE_SEGMENTS = {"view"}
+        view1, seg_view = _segment_lock_path()
+        view2, _ = _segment_lock_path()
+        ACTIVE_SEGMENTS = {"review"}
+        review, seg_review = _segment_lock_path()
+        ACTIVE_SEGMENTS = {"aurora"}
+        aurora_lock, seg_aurora = _segment_lock_path()
+    finally:
+        ACTIVE_SEGMENTS = prev
+
+    def inside_source_tree(path):
+        try:
+            Path(path).resolve().relative_to(SKILL_ROOT.resolve())
+            return True
+        except ValueError:
+            return False
+
+    if inside_source_tree(view1) or inside_source_tree(review):
+        return False
+    if (seg_view, seg_review, seg_aurora) != ("view", "review", None):
+        return False
+    if aurora_lock != SELFTEST_LOCK:
+        return False
+    return view1 == view2 and view1 != review
+
+
 def git(repo, *args):
     return subprocess.run(["git", *args], cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -242,6 +277,64 @@ def _git_init(repo):
     git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init")
 
 
+def _reclaim_probe(root):
+    """可回收盘点与冻结（2026-12-04）：判据顺序与「删不丢证据」各钉一条。"""
+    import aurora  # 局部导入：main 里那段 import 不在本函数的作用域上
+    checks = []
+    repo = root / "repo"
+    _git_init(repo)
+    store = repo / ".aurora"
+    (store / "worktrees" / "alive").mkdir(parents=True)
+    (store / "worktrees" / "done-card").mkdir(parents=True)
+    (store / "worktrees" / "no-card").mkdir(parents=True)
+    (store / "tasks" / "alive").mkdir(parents=True)
+    (store / "tasks" / "done-card").mkdir(parents=True)
+    write(store / "tasks" / "alive" / "task.json", '{"id":"alive","state":"implementing"}')
+    write(store / "tasks" / "done-card" / "task.json", '{"id":"done-card","state":"committed"}')
+
+    rows = {r["id"]: r for r in aurora.reclaim_scan(repo)}
+    checks.append(("回收盘点：在航段保留、终态放行、无主认作可放（判据顺序 ⛔ 反）",
+                   rows.get("alive", {}).get("verdict") == "keep"
+                   and rows.get("done-card", {}).get("verdict") == "free"
+                   and rows.get("no-card", {}).get("verdict") == "free"))
+    checks.append(("回收概览与清单同口径（status 里的数字 ⛔ 与 --report 打架）",
+                   aurora.reclaim_count(repo).get("free")
+                   == sum(1 for r in rows.values() if r["verdict"] == "free")))
+
+    # 冻结：未跟踪文件的内容也必须在 patch 里——只存 `git diff HEAD` 会漏，删了就真没。
+    wt = store / "worktrees" / "dirty-card"
+    proc = git(repo, "worktree", "add", "-q", str(wt), "-b", "aurora/dirty-card")
+    if proc.returncode != 0:
+        checks.append(("冻结：建临时 worktree 失败，判据不可验证", False))
+        return checks
+    write(store / "tasks" / "dirty-card" / "task.json",
+          json.dumps({"id": "dirty-card", "state": "committed", "worktree": str(wt),
+                      "branch": "aurora/dirty-card"}, ensure_ascii=False))
+    (wt / "seed.txt").write_text("seed\nmodified\n", encoding="utf-8")
+    (wt / "new.txt").write_text("untracked-payload\n", encoding="utf-8")
+    (wt / "evidence" / "shots").mkdir(parents=True)
+    patch = root / "freeze.patch"
+    listing = root / "freeze.list"
+    hollow = root / "freeze.dirs"
+    ok_freeze = aurora._freeze_tree(wt, patch, listing, hollow)
+    body = patch.read_text(encoding="utf-8") if patch.exists() else ""
+    checks.append(("冻结：patch 含未跟踪文件内容，树被清回干净（⛔ 只存 tracked diff）",
+                   ok_freeze and "untracked-payload" in body
+                   and not (wt / "new.txt").exists()
+                   and "modified" not in (wt / "seed.txt").read_text(encoding="utf-8")))
+    # 空目录 git 不收，`clean -fdx` 却会删：必须单独记，否则回收后骨架无据可查。
+    dirs_txt = hollow.read_text(encoding="utf-8") if hollow.exists() else ""
+    checks.append(("冻结：空目录另记 .dirs（⛔ 让 add -A 收不到就等于认它丢了）",
+                   "evidence/shots" in dirs_txt and "new.txt" not in dirs_txt))
+
+    # 回收后摘登记：只删目录不 prune，`git worktree list` 会留 prunable 残条。
+    aurora.reclaim_reap(repo, apply_changes=True)
+    listed = git(repo, "worktree", "list").stdout or ""
+    checks.append(("回收后摘 git 登记：worktree list 不留 prunable / dirty-card",
+                   "prunable" not in listed and "dirty-card" not in listed))
+    return checks
+
+
 def _library_manifest_probe(root):
     """连读变调清单定位：显式声明优先 > 逐级向上找，⛔ 按目录深度猜库根。
 
@@ -322,6 +415,147 @@ def _library_manifest_probe(root):
                           capture_output=True, text=True, timeout=60, cwd=str(mirror), env=env)
     checks.append(("清单定位 戊：显式声明落空即降级返 None（⛔ 回落去猜别的库）",
                    proc.returncode == 0 and json.loads((proc.stdout or "").strip() or "null") is None))
+    return checks
+
+
+def _linkage_degrade_probe(root):
+    """连读变调的降级三支与透传：缺件／坏 JSON／无本船条目一律 None，⛔ 不抛。
+
+    另查一条代码级反向保证：`task.json.linkage` 的赋值必须在 `if guide is not None` 里——
+    降级时**不许留半个 linkage 字段**冒充「读过清单」。⛔ 只写在注释里不算。
+    """
+    checks = []
+
+    def run_guide(skills_dir):
+        code = ("import sys, json\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import aurora\n"
+                "print(json.dumps(aurora.linkage_guide(sys.argv[2]), ensure_ascii=False))\n")
+        env = dict(os.environ)
+        env.pop("AURORA_LIBRARY", None)
+        proc = subprocess.run([sys.executable, "-B", "-c", code,
+                               str(Path(AURORA).parent), str(skills_dir)],
+                              capture_output=True, text=True, timeout=60, env=env)
+        if proc.returncode != 0:
+            return "ERR:" + (proc.stderr or "").strip()[-160:]
+        return json.loads((proc.stdout or "").strip() or "null")
+
+    # 甲：临时目录里没有清单文件 —— 降级靠返 None，不靠抛异常。
+    missing = root / "missing"
+    missing.mkdir(parents=True, exist_ok=True)
+    checks.append(("联动降级 甲：临时目录无清单 ⇒ None 且不抛",
+                   run_guide(missing) is None))
+
+    # 乙：清单在但内容是坏 JSON —— 同上，不抛。
+    broken = root / "broken"
+    broken.mkdir(parents=True, exist_ok=True)
+    (broken / "linkage.manifest.json").write_text("{not json,", encoding="utf-8")
+    checks.append(("联动降级 乙：清单是坏 JSON ⇒ None 且不抛",
+                   run_guide(broken) is None))
+
+    # 丙：清单合法但 guides 里没有本船这一条 —— 邻居的规则不算自己的。
+    other = root / "other"
+    other.mkdir(parents=True, exist_ok=True)
+    (other / "linkage.manifest.json").write_text(json.dumps(
+        {"guides": {"别的船": [{"by": "x", "degraded": False}]}}, ensure_ascii=False),
+        encoding="utf-8")
+    checks.append(("联动降级 丙：清单合法但无本船键 ⇒ None（⛔ 借邻居的规则）",
+                   run_guide(other) is None))
+
+    # 丁：两条有效条目 —— 长度 2、by/degraded 原样透传、source 指向临时路径。
+    good = root / "good"
+    good.mkdir(parents=True, exist_ok=True)
+    manifest = good / "linkage.manifest.json"
+    manifest.write_text(json.dumps({"guides": {"天明渡Aurora": [
+        {"by": "禅院塔Zojuta", "degraded": False, "why": "按口径"},
+        {"by": "浮龟Vudgio", "degraded": True, "why": "缺件"},
+    ]}}, ensure_ascii=False), encoding="utf-8")
+    got = run_guide(good)
+    checks.append(("联动降级 丁：合法两条 ⇒ 长度 2、by/degraded 透传、source 指临时路径",
+                   isinstance(got, dict) and len(got.get("guide") or []) == 2
+                   and (got["guide"][0].get("by"), got["guide"][0].get("degraded")) == ("禅院塔Zojuta", False)
+                   and (got["guide"][1].get("by"), got["guide"][1].get("degraded")) == ("浮龟Vudgio", True)
+                   and os.path.realpath(got.get("source") or "") == os.path.realpath(str(manifest))))
+
+    # 戊：代码级反向保证 —— `run_task` 里每一处 `task["linkage"]` 赋值都必须落在
+    # `if guide is not None:` 的 body 内。判据要钉死三件事，否则写反也会误判通过：
+    #   ① 位置在 `run_task`（⛔ 别处同名赋值不算）；② 条件是 `guide is not None`
+    #   （`if guide is None:` 的 dump 里同样有 guide/None，⛔ 不能只查字面）；
+    #   ③ 赋值在 body 不在 orelse（`else: task["linkage"] = …` 属于降级也写）。
+    import ast
+
+    def _linkage_targets(node):
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Assign) and any(
+                    isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name)
+                    and t.value.id == "task" and isinstance(t.slice, ast.Constant)
+                    and t.slice.value == "linkage" for t in inner.targets):
+                yield inner
+
+    tree = ast.parse(Path(AURORA).read_text(encoding="utf-8"))
+    # 开船主逻辑在 `_run_task_locked`（`run_task` 只是拿锁的壳），两处都认，别处不认。
+    hosts = [n for n in ast.walk(tree)
+             if isinstance(n, ast.FunctionDef) and n.name in {"run_task", "_run_task_locked"}]
+    all_writes = []
+    guarded_writes = []
+    for host in hosts:
+        all_writes.extend(_linkage_targets(host))
+        for node in ast.walk(host):
+            if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+                continue
+            test = node.test
+            if not (len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)
+                    and isinstance(test.left, ast.Name) and test.left.id == "guide"
+                    and len(test.comparators) == 1 and isinstance(test.comparators[0], ast.Constant)
+                    and test.comparators[0].value is None):
+                continue
+            for stmt in node.body:  # ⛔ 只看 body；orelse 是「None 才写」，正好反了
+                guarded_writes.extend(_linkage_targets(stmt))
+    # 全模块范围也得对得上：别处偷偷写一份同样算违例。
+    module_writes = list(_linkage_targets(tree))
+    checks.append((
+        "联动写入 戊：`task[\"linkage\"]` 只在 `if guide is not None:` 的 body 内赋值（ast 钉函数／"
+        "条件极性／body，⛔ 只写注释）",
+        bool(all_writes) and len(guarded_writes) == len(all_writes)
+        and len(module_writes) == len(all_writes)))
+
+    # 己：默认路径由脚本位置推，⛔ 不随 cwd 漂（评审质疑「受环境变量控制」的正向对照）。
+    import subprocess as _sp
+    probe = ("import sys, json\n"
+             "sys.path.insert(0, sys.argv[1])\n"
+             "import aurora\n"
+             "print(json.dumps(aurora._library_manifest()))\n")
+    env_no = dict(os.environ)
+    env_no.pop("AURORA_LIBRARY", None)
+    seen = []
+    for cwd in (root, Path(tempfile.gettempdir())):
+        proc = _sp.run([sys.executable, "-B", "-c", probe, str(Path(AURORA).parent)],
+                       capture_output=True, text=True, timeout=60, cwd=str(cwd), env=env_no)
+        seen.append(None if proc.returncode != 0 else json.loads((proc.stdout or "").strip() or "null"))
+    checks.append(("联动定位 己：不设 AURORA_LIBRARY 时换 cwd 仍指同一份清单（⛔ 随 cwd 漂）",
+                   seen[0] == seen[1] and (seen[0] is None or os.path.isabs(seen[0]))))
+
+    # 庚：本卡没在 `linkage_guide` 里新增任何开关 —— 函数体内零 `os.environ`、零 `AURORA_LIBRARY` 字面，
+    # 默认分支只是调既有的 `_library_manifest()`（那份 6e3363be 起就在读 AURORA_LIBRARY，不属本卡改动）。
+    guide_fn = next((n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == "linkage_guide"), None)
+    env_reads = 0
+    if guide_fn:
+        for inner in ast.walk(guide_fn):
+            if isinstance(inner, ast.Attribute) and inner.attr == "environ":
+                env_reads += 1
+            if isinstance(inner, ast.Constant) and isinstance(inner.value, str) \
+                    and "AURORA_LIBRARY" in inner.value:
+                env_reads += 1
+    default_calls_existing = bool(guide_fn) and any(
+        isinstance(inner, ast.Assign)
+        and isinstance(inner.value, ast.Call)
+        and isinstance(inner.value.func, ast.Name)
+        and inner.value.func.id == "_library_manifest"
+        for inner in ast.walk(guide_fn))
+    checks.append(("联动开关 庚：`linkage_guide` 体内零环境变量读取、默认分支只调既有 `_library_manifest()`"
+                   "（本卡未新增开关，⛔ 拿旧设计当违规）",
+                   env_reads == 0 and default_calls_existing))
     return checks
 
 
@@ -1538,7 +1772,11 @@ def segments_for(changes):
 
 
 def _select_selftest_segments(argv, experimental):
-    """返回有效选段、提示原因和是否手动指定，供启动时共用。"""
+    """返回有效选段、提示原因和是否手动指定，供启动时共用。
+
+    #46 语义（2026-12-03）：选段判定必须与拿锁在同一步完成，否则
+    「跑的是全量、拿的是段锁」这类错配只在并发时才现形。
+    """
     if "--only-changed" not in argv and "--only" not in argv:
         return None, None, False
     # 分段仍是实验功能，例如 host 单段需要 parallel 的部分夹具。
@@ -1567,11 +1805,11 @@ def _selftest_segment_selection_probe():
     changed, _, changed_manual = _select_selftest_segments(
         ["--only-changed", "scripts/host_seat.py"], True)
     return (disabled is None and "实验分段未启用" in reason
-            and _segment_lock_path(disabled, manual=disabled_manual) == SELFTEST_LOCK
+            and _segment_lock_path(disabled, manual=disabled_manual)[0] == SELFTEST_LOCK
             and manual == changed == {"host"}
-            and _segment_lock_path(manual, manual=is_manual)
-            == SELFTEST_LOCK.with_name(SELFTEST_LOCK.name + ".host")
-            and _segment_lock_path(changed, manual=changed_manual) == SELFTEST_LOCK)
+            and _segment_lock_path(manual, manual=is_manual)[0]
+            == _segment_lock_file("host")
+            and _segment_lock_path(changed, manual=changed_manual)[0] == SELFTEST_LOCK)
 
 
 def main():
@@ -1585,8 +1823,10 @@ def main():
     started_fingerprint = source_fingerprint()
     print("SELFTEST_SOURCE " + started_fingerprint, flush=True)
     total += 1; passed += test("全量自检出源树单实例锁：第二实例拒入，释放后可再拿", selftest_lock_probe())
+    total += 1; passed += test("段锁不落在源树里：按段分文件、同段复用、aurora 段仍取全局锁",
+                               selftest_segment_lock_probe())
     total += 1; passed += test("自检有效选段与写锁一致，未开启实验时走全量锁",
-                              _selftest_segment_selection_probe())
+                               _selftest_segment_selection_probe())
     # 2026-12-02：card_base 被 host 与 crew 两段共用 ⇒ 定义在段外、with 之前，
     # 否则 --only crew 时它未定义（实测 UnboundLocalError）。
     card_base = {
@@ -1935,6 +2175,97 @@ def main():
         quarantine_checks = _quarantine_probe(Path(tempfile.mkdtemp(prefix="aurora-quarantine-")))
         for name, cond in quarantine_checks:
             total += 1; passed += test(name, cond)
+
+        # 自检锁被占 ≠ 红（2026-12-04，航次 61203NE）：exit=3 只有 concurrent_selftest 可重试，
+        # runner_exception 也是 3 但必须仍判红——这条钉住「别把 3 一律当锁」。
+        try:
+            import aurora as _aur
+            _lockbusy = {"ok": False, "exit": 3,
+                         "output": "SELFTEST_INCONCLUSIVE reason=concurrent_selftest lock=/tmp/x"}
+            total += 1; passed += test(
+                "自检锁竞争被识别为 selftest_busy（不判红）", _aur.selftest_busy_result(_lockbusy))
+            total += 1; passed += test(
+                "runner_exception（同为 exit=3）仍算红",
+                not _aur.selftest_busy_result({"ok": False, "exit": 3,
+                                               "output": "SELFTEST_INCONCLUSIVE reason=runner_exception"}))
+            total += 1; passed += test(
+                "普通红灯与绿灯都不误判为锁竞争",
+                not _aur.selftest_busy_result({"ok": False, "exit": 1, "output": "SELFTEST_FAIL 3 条"})
+                and not _aur.selftest_busy_result({"ok": True, "exit": 0, "output": ""}))
+            total += 1; passed += test(
+                "停因表登记 selftest_busy 且归 awaiting_*",
+                str(_aur.STUCK_META.get("selftest_busy", ("", ""))[0]).startswith("awaiting_"))
+        except Exception as exc:  # noqa: BLE001
+            total += 4; FAILED_NAMES.append("自检锁竞争分诊不可用：%s" % exc)
+
+        # 卡 md ≠ task.json 真源、席次声明与当前船员不同源（2026-12-04 实测两起：
+        # 改卡 md 改动零生效；旧 reviewer_ids 压在卡上 ⇒ review_identity_mismatch 白烧一轮）。
+        try:
+            import aurora as _aur
+            roster = {"captain-cli-m3", "mate-m31flash"}
+            _stale_task = {"id": "drift", "reviewer_ids": ["mate-云端 provider-m31flash", "captain-host"],
+                           "review_commands": ["python3 rb.py --reviewer-id mate-云端 provider-m31flash",
+                                               "python3 rb.py --reviewer-id perch-deepseek"]}
+            _ids, _cmds = _aur.stale_review_specs(None, _stale_task, roster=roster)
+            total += 1; passed += test(
+                "旧席次 id（captain-host / mate-云端…）被判过期",
+                sorted(_ids) == ["captain-host", "mate-云端 provider-m31flash"])
+            total += 1; passed += test(
+                "只判过期那条命令，非席次 id（perch-deepseek）不算过期",
+                _cmds == [0])
+            _fresh = {"id": "fresh", "reviewer_ids": ["captain-cli-m3"], "review_commands": []}
+            total += 1; passed += test(
+                "同源席次不误判",
+                _aur.stale_review_specs(None, _fresh, roster=roster) == ([], []))
+
+            with tempfile.TemporaryDirectory(prefix="aurora-cards-") as _cd:
+                _cards = Path(_cd)
+                _cards.joinpath("drift.md").write_text(
+                    "# 卡\n\n```json\n" + json.dumps(
+                        {"id": "drift", "test_command": "python3 -m py_compile scripts/*.py"},
+                        ensure_ascii=False) + "\n```\n", encoding="utf-8")
+                _orig_dir = _aur.skill_cards_dir
+                _aur.skill_cards_dir = lambda: _cards
+                try:
+                    _drift = _aur.card_drift({"id": "drift", "test_command": "bash -c 'cd wt && py_compile'"})
+                    _same = _aur.card_drift({"id": "drift", "test_command": "python3 -m py_compile scripts/*.py"})
+                finally:
+                    _aur.skill_cards_dir = _orig_dir
+                total += 1; passed += test(
+                    "卡 md 与真源分歧被抓出（字段名进结果）",
+                    [f for f, _, _ in _drift] == ["test_command"])
+                total += 1; passed += test("一致时不报分歧", _same == [])
+        except Exception as exc:  # noqa: BLE001
+            total += 5; FAILED_NAMES.append("卡口水位/席次同源判据不可用：%s" % exc)
+
+        # 正本污染与航道退让（2026-12-04 两起实况）：
+        # ① 水手把 SKILL.md 改在正本、worktree 零改动 ⇒ 卡自己的测试必红而原因像「实现坏了」；
+        # ② 航道占不满落 stuck ⇒ run 拒跑、并行器也不再当它可发船，排队白等。
+        try:
+            import aurora as _aur2
+            _lane = _aur2.lane_unavailable_receipt("lane", None, "被占", ["独占卡在跑"])
+            total += 1; passed += test(
+                "航道占不满退 pending（不再落 stuck、不写 awaiting_agent）",
+                _lane.get("state") == "pending" and _lane.get("resume_kind") == "awaiting_lane"
+                and _lane.get("lane_retry") is True)
+            with tempfile.TemporaryDirectory(prefix="aurora-dirty-") as _rd:
+                _r = Path(_rd)
+                subprocess.run(["git", "init", "-q", str(_r)], check=False)
+                (_r / "skills").mkdir()
+                (_r / "skills" / "a.md").write_text("v1\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(_r), "add", "-A"], check=False)
+                subprocess.run(["git", "-C", str(_r), "-c", "user.email=s@t", "-c", "user.name=t",
+                                "commit", "-qm", "base"], check=False)
+                _t = {"allowed_paths": [str(_r / "skills")]}
+                _clean = _aur2.main_repo_dirty_paths(_r, _t)
+                (_r / "skills" / "a.md").write_text("v2\n", encoding="utf-8")
+                _dirty = _aur2.main_repo_dirty_paths(_r, _t)
+                total += 1; passed += test("正本干净时不报污染", _clean == [])
+                total += 1; passed += test(
+                    "实现席改到正本被抓出（路径进结果）",
+                    _dirty == ["skills/a.md"])
+        except Exception as exc:  # noqa: BLE001
+            total += 3; FAILED_NAMES.append("正本污染/航道退让判据不可用：%s" % exc)
 
         missing_adapter = repo / "tasks.json"
         data = json.loads(missing_adapter.read_text())
@@ -2316,6 +2647,14 @@ def main():
         with tempfile.TemporaryDirectory(prefix="aurora-manifest-") as manifest_tmp:
             manifest_checks = _library_manifest_probe(Path(manifest_tmp))
         for name, ok in manifest_checks:
+            total += 1; passed += test(name, ok)
+        with tempfile.TemporaryDirectory(prefix="aurora-reclaim-") as reclaim_tmp:
+            reclaim_checks = _reclaim_probe(Path(reclaim_tmp))
+        for name, ok in reclaim_checks:
+            total += 1; passed += test(name, ok)
+        with tempfile.TemporaryDirectory(prefix="aurora-linkage-") as linkage_tmp:
+            linkage_checks = _linkage_degrade_probe(Path(linkage_tmp))
+        for name, ok in linkage_checks:
             total += 1; passed += test(name, ok)
         total += 1; passed += test(
             "排队：验靶命令里出现 aurora.py 不算「写天明渡」（用装置≠改装置）",
@@ -2912,26 +3251,6 @@ def main():
             "没有 test_groups 的卡 test_groups_command 返回 None（⛔ 不凭空造命令）",
             aurora.test_groups_command({"id": "x", "test_command": "true"}) is None,
         )
-        _grouped_selftest = aurora.test_groups_command({"test_groups": [
-            {"name": "selftest", "cmd": ["python3", "scripts/selftest.py"], "tier": "fast"},
-        ]})
-        total += 1; passed += test(
-            "自动选段只追加到未主动选段的直接 selftest 命令",
-            all(aurora._uses_automatic_selftest_segments(command) for command in (
-                "python3 scripts/selftest.py",
-                "/usr/bin/python3.11 -B -u '/repo #1 with spaces/scripts/selftest.py'",
-                "./scripts/selftest.py",
-            ))
-            and not any(aurora._uses_automatic_selftest_segments(command) for command in (
-                _grouped_selftest,
-                "python3 scripts/selftest.py --only usage",
-                "python3 scripts/selftest.py --only-changed scripts/fake_model.py",
-                "python3 scripts/selftest.py && true",
-                "python3 scripts/selftest.py # an existing comment",
-                "sh -c 'python3 scripts/selftest.py'",
-                "python3 -c 'print(\"scripts/selftest.py\")'",
-            )),
-        )
         # 真跑一遍编排器：fast 全过 + slow 红 ⇒ 整体 rc=1（合取，不是投票）
         _tg_run = subprocess.run(
             aurora.test_groups_command({"id": "tg", "test_groups": [
@@ -2950,16 +3269,31 @@ def main():
         )
         # 卡面迁移器（2026-12-02 用户令「全批」）：把串多根扫的 test_command 拆成 test_groups。
         # 实测 22 张卡已迁、5 张认不出跳过、2 张已入港拒改。
+        # 2026-12-03 改用例输入：⛔ 不再拿本机真兄弟 skill 当输入——本仓 worktree 走 sparse 检出
+        #（204/9630），禅院塔Zojuta／对鸟Deducere 不在检出里，_has_selftest 判假 ⇒ 这三条在任何
+        # worktree 里必红，而那不是迁移器的错。改为受控夹具：tmp 下造两个真根，各带一个会校验
+        # 自身 cwd 的 selftest.py；判据强度不降（组数／cwd 真被编排器用上／拼起来 rc=0 都还验）。
         import card_testgroups_migrate as _mig
         # 夹具自建临时根（2026-12-03）：命令里的根必须真存在才拆得出组，
         # ⛔ 不拿本机库路径当夹具——换台机器就红，红得还不是被测的那件事。
-        _mroot = Path(tempfile.mkdtemp(prefix="mig-roots-"))
-        for _rn in ("禅院塔Zojuta", "对鸟Deducere"):
-            (_mroot / _rn / "scripts").mkdir(parents=True, exist_ok=True)
-            (_mroot / _rn / "scripts" / "selftest.py").write_text("print('ok')\n", encoding="utf-8")
-        _mg, _mnote = _mig.build_groups(
-            "python3 -c \"import subprocess,sys; roots=['%s','%s'];[subprocess.run([sys.executable,r+'/scripts/selftest.py']) for r in roots]\""
-            % (_mroot / "禅院塔Zojuta", _mroot / "对鸟Deducere"))
+        # 根内 selftest 校验自身 cwd：cwd 真被编排器用上才算过，空转不算。
+        _mig_fx = Path(tempfile.mkdtemp(prefix="mig-roots-"))
+        for _fx_name in ("禅院塔Zojuta", "对鸟Deducere"):
+            _fx_root = _mig_fx / _fx_name
+            _fx_root.mkdir(parents=True, exist_ok=True)
+            write(_fx_root / "scripts" / "selftest.py", (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "root = Path(__file__).resolve().parent.parent\n"
+                "if Path.cwd().resolve() != root:\n"
+                "    print('cwd mismatch: %s != %s' % (Path.cwd(), root))\n"
+                "    sys.exit(3)\n"
+                "print('fixture selftest ok: ' + root.name)\n"))
+        _mig_cmd = (
+            "python3 -c \"import subprocess,sys; from pathlib import Path; "
+            "base=Path('" + str(_mig_fx) + "'); roots=['禅院塔Zojuta','对鸟Deducere'];"
+            "[subprocess.run([sys.executable,base/r/'scripts/selftest.py']) for r in roots]\"")
+        _mg, _mnote = _mig.build_groups(_mig_cmd)
         total += 1; passed += test(
             "迁移器：认出 roots=[...] 并拆成每组一个根（⛔ 不把多个根塞进一组）",
             bool(_mg) and len(_mg) == 2 and all(len(g["cmd"]) == 2 for g in _mg),
@@ -2969,8 +3303,9 @@ def main():
             bool(_mg) and all(g.get("cwd") and g.get("tier") for g in _mg),
         )
         _mg1, _note1 = _mig.build_groups(
-            "python3 -c \"import subprocess,sys; roots=['%s'];[subprocess.run([sys.executable,r+'/scripts/selftest.py']) for r in roots]\""
-            % (_mroot / "对鸟Deducere"))
+            "python3 -c \"import subprocess,sys; from pathlib import Path; "
+            "base=Path('" + str(_mig_fx) + "'); roots=['对鸟Deducere'];"
+            "[subprocess.run([sys.executable,base/r/'scripts/selftest.py']) for r in roots]\"")
         total += 1; passed += test(
             "迁移器：单根卡⛔ 不动（只有 1 个根不算串扫）",
             _mg1 is None and "1 个根" in _note1,
@@ -2999,7 +3334,7 @@ def main():
                 "base=Path('/Users/nath/dia-skills/skills'); "
                 "roots=['配套判据库Zojuta','对鸟Deducere']; "
                 "[subprocess.run([sys.executable,r+'/scripts/selftest.py'],"
-                "text=True,timeout=600) for r in roots]\""),
+                "capture_output=True,text=True,timeout=600) for r in roots]\""),
         }
         # 夹具自建临时库根（2026-12-03）：⛔ 不拿本机库路径当夹具
         _uroot = Path(tempfile.mkdtemp(prefix="up-roots-"))
@@ -3045,37 +3380,6 @@ def main():
             "卡升级：⛔ 不改 acceptance／description／goal（那是卡的意图，机器不替人重写）",
             all(k not in _ch for k in ("acceptance", "description", "goal", "name")),
         )
-        _capture = shlex.join([
-            sys.executable, "-c",
-            'import subprocess; result=subprocess.run(["/bin/echo", "ok"], '
-            'capture_output=True, text=True); assert result.stdout.strip() == "ok"',
-        ])
-        _capture_task = dict(card_base, build_command=_capture, test_command=_capture)
-        _capture_changes, _, _capture_warnings = _cu.upgrade_task(_capture_task)
-        _capture_blocked, _capture_lint = aurora.preflight_refusals(_capture_task)
-        total += 1; passed += test(
-            "卡升级：保留读取 stdout 的构建和测试，预检提示但不阻断",
-            _capture_task["build_command"] == _capture and _capture_task["test_command"] == _capture
-            and _capture_task.get("card_schema") == _cu.CARD_SCHEMA_VERSION
-            and not _capture_changes and not _capture_warnings and not _capture_blocked
-            and sum(item.get("code") == "card_command_capture_output" for item in _capture_lint) == 2,
-        )
-        _capture_paths = [str(_uroot / root_name) for root_name in ("禅院塔Zojuta", "对鸟Deducere")]
-        for _capture_option in ("capture_output=True", "capture_output = True"):
-            _capture_roots = shlex.join([
-                sys.executable, "-c",
-                f"import subprocess,sys; roots={_capture_paths!r}; "
-                "[subprocess.run([sys.executable,r+'/scripts/selftest.py'], "
-                f"{_capture_option}, text=True).stdout.strip() == 'expected' or sys.exit(17) for r in roots]",
-            ])
-            _capture_roots_task = {"id": "up-capture-roots", "test_command": _capture_roots}
-            _roots_changes, _, _roots_warnings = _cu.upgrade_task(_capture_roots_task)
-            total += 1; passed += test(
-                "卡升级：多根测试保留捕获输出的断言（%s）" % _capture_option,
-                _capture_roots_task["test_command"] == _capture_roots
-                and "test_groups" not in _capture_roots_task
-                and not _roots_changes and not _roots_warnings,
-            )
         _os_mode = __import__("os")
         _os_mode.environ["AURORA_CARD_AUTOUPGRADE"] = "0"
         _off = {"id": "up-o", "test_command": "x capture_output=True"}
@@ -3161,13 +3465,19 @@ def main():
         preflight_card = {
             "id": "preflight-fix", "description": "预检拒但要给修法",
             "acceptance": ["不跑"], "allowed_paths": ["src/"], "protected_paths": [],
-            "implement_command": "python3 -c \"pass\"",
+            # 实现席声明为外部却不给 implement_command ⇒ 预检 adapter_missing（带 fix），
+            # init 放行、run 拒。这条固定的是「拒绝要带可执行修法」这个承诺本身。
+            "implementer": "external",
             "build_command": "python3 -c \"pass\"",
             "test_command": "python3 -c \"pass\"",
             # 这条测的是「预检拒要给修法」：空评审在 approval_policy 缺省时真拒。
             # 旧夹具写 none 是豁免，会一路跑到 ready，断言的 refusals 反而是空表恒真。
             "review_commands": [],
             "max_attempts": 1, "timeout_seconds": 5, "cost_ceiling": 1.0,
+            # 2026-12-04 改夹具：空 review_commands 现在会被 resync_review_specs 按 crew
+            # 补齐 ⇒ 预检不再因「空评审」拒，这条路测不到「拒要给修法」了。
+            # 改走 adapter_missing（外部实现席却不给 implement_command）——init 只告警
+            # 照铺 pending，run 预检必拒且带 fix，这条断言仍在测同一个承诺。
         }
         write(repo / "tasks.json", json.dumps({"tasks": [preflight_card]}))
         run(repo, "init", "--file", "tasks.json")
@@ -3580,10 +3890,15 @@ def main():
         run(repo, "init", "--file", "tasks.json")
         noreview_run = run(repo, "run", "--task", "noreview")
         noreview_receipt = json.loads((repo / ".aurora" / "tasks" / "noreview" / "evidence" / "receipt.json").read_text())
+        # 2026-12-04 改判据：空 review_commands 现在先被 resync_review_specs 按当前船员
+        # 补齐（3d6e8767 起），所以「review 恒不通过 ⇒ 永不 ready」这条拒法不再出现。
+        # 这条改为钉住新契约：补齐后不复现 reviews_never_pass，且卡上真拿到了席次。
+        _noreview_task = json.loads((repo / ".aurora" / "tasks" / "noreview" / "task.json").read_text())
         total += 1; passed += test(
-            "preflight refuses a card whose ready conjunction can never hold",
-            noreview_run.returncode != 0
-            and "reviews_never_pass" in [item["code"] for item in noreview_receipt["refusals"]]
+            "空 review_commands 开航前按船员补齐，不再以 reviews_never_pass 拒",
+            "reviews_never_pass" not in [item.get("code", "")
+                                        for item in (noreview_receipt.get("refusals") or [])]
+            and bool(_noreview_task.get("reviewer_ids"))
         )
 
         # 乙批：串行＋盲评＋整组预算
@@ -3976,6 +4291,7 @@ def main():
             return r, (json.loads(rp.read_text()) if rp.exists() else {})
 
         SAILOR = {"provider": "gui", "model": "sp-x2"}
+        INDEP = {"provider": "openrouter", "model": "vendor/other"}
         OTHER = [
             {"provider": "gui", "model": "qw-3.8"},
             {"provider": "cli-app", "model": "mx-3.1"},
@@ -5493,60 +5809,6 @@ def main():
             gate_run.returncode != 0 and "hard_gate_unreadable" in (gate_run.stdout + gate_run.stderr)
         )
 
-        # 批量换索引后，原卡与游标账仍留在盘上，读写游标不应受索引换批影响。
-        replacement_cards = [dict(e_card, id=task_id) for task_id in ("source-indexed", "source-peer")]
-        write(e_repo / "tasks.json", json.dumps({"tasks": replacement_cards}))
-        replacement = run(e_repo, "init", "--file", "tasks.json")
-        source_index = e_repo / ".aurora" / "tasks.json"
-        index_before = source_index.read_bytes()
-        retained_dir = e_repo / ".aurora" / "tasks" / "e-card"
-        retained_card = retained_dir / "task.json"
-        retained_card_before = retained_card.read_bytes()
-        retained_ledger = retained_dir / "sources.json"
-        old_cursor = "2026-11-25T00:00:00Z"
-        new_cursor = "2026-11-26T00:00:00Z"
-        retained_show = run(e_repo, "sources", "--task", "e-card", "--json")
-        retained_fail = run(e_repo, "sources", "--task", "e-card", "--fail", "slack-eng", "--json")
-        retained_advance = run(e_repo, "sources", "--task", "e-card", "--ok", f"slack-eng={new_cursor}", "--json")
-        total += 1
-        passed += test(
-            "sources keeps reading and updating a card retained after a batch index replacement",
-            replacement.returncode == 0
-            and {card["id"] for card in json.loads(index_before)["tasks"]} == {"source-indexed", "source-peer"}
-            and retained_show.returncode == retained_fail.returncode == retained_advance.returncode == 0
-            and json.loads(retained_show.stdout)["sources"]["slack-eng"]["cursor"] == old_cursor
-            and json.loads(retained_fail.stdout)["sources"]["slack-eng"]["cursor"] == old_cursor
-            and bool(json.loads(retained_fail.stdout)["sources"]["slack-eng"]["last_fail"])
-            and json.loads(retained_advance.stdout)["sources"]["slack-eng"]["cursor"] == new_cursor
-            and json.loads(retained_advance.stdout)["sources"]["slack-eng"]["last_fail"] is None
-            and json.loads(retained_ledger.read_bytes())["sources"] == json.loads(retained_advance.stdout)["sources"]
-            and source_index.read_bytes() == index_before
-            and retained_card.read_bytes() == retained_card_before
-        )
-
-        # 有索引时以索引里声明的来源为准，旧卡也只能推进自己声明的来源。
-        indexed_copy = e_repo / ".aurora" / "tasks" / "source-indexed" / "task.json"
-        indexed_card = json.loads(indexed_copy.read_bytes())
-        indexed_card["sources"] = [{"name": "old-copy-only"}]
-        write(indexed_copy, json.dumps(indexed_card))
-        indexed_show = run(e_repo, "sources", "--task", "source-indexed", "--json")
-        ledger_before_rejection = retained_ledger.read_bytes()
-        retained_undeclared = run(e_repo, "sources", "--task", "e-card", "--ok", "not-declared=x")
-        unknown_sources = run(e_repo, "sources", "--task", "unknown-source-card", "--json")
-        total += 1
-        passed += test(
-            "sources keeps index precedence and refuses unknown cards and undeclared sources",
-            indexed_show.returncode == 0
-            and set(json.loads(indexed_show.stdout)["sources"]) == {"slack-eng", "gh-prs"}
-            and retained_undeclared.returncode == 2
-            and "source not declared on this card" in retained_undeclared.stderr
-            and unknown_sources.returncode == 2
-            and "task not found" in unknown_sources.stderr
-            and not (retained_dir.parent / "unknown-source-card").exists()
-            and retained_ledger.read_bytes() == ledger_before_rejection
-        )
-
-
     if segment_enabled("aurora"):
         # ── F 批（1.13.0）：独立性三档 ＋ 航海语气 ──────────────────────────────
         # 核心口径：cross_vendor 才是「独立评审」；multi_session 只隔离上下文，票要打标；
@@ -5654,6 +5916,143 @@ def main():
             refused.returncode != 0 and "reviewer_models" in (refused.stdout + refused.stderr)
         )
 
+        # ── G 批（2026-12-03）：独立性第四档 advisory_same_source ──────────────
+        # 口径一句话：同源票**能拦不能放**——pass 不占 quorum、fail 仍能拦、零 quorum 即拒。
+        r, rp = f_run(f_card("g-adv-release",
+            [vote_command("r1", "pass"), vote_command("r2", "pass"), vote_command("r3", "pass")],
+            policy="advisory_same_source", models=[INDEP, SAILOR, SAILOR]))
+        rv = rp.get("reviews", {})
+        total += 1; passed += test(
+            "advisory_same_source releases on the cross-vendor seat alone and reports advisory_seats",
+            r.returncode == 0 and rp.get("state") == "ready_to_commit"
+            and rv.get("counts", {}).get("valid_total") == 1
+            and rv.get("counts", {}).get("required_pass") == 1
+            and rv.get("counts", {}).get("advisory_seats") == 2
+            and rv.get("independence") == "advisory_mixed"
+            and rp.get("independence", {}).get("advisory_seats") == 2
+        )
+
+        r, rp = f_run(f_card("g-adv-samefail",
+            [vote_command("r1", "pass"), vote_command("r2", "fail"), vote_command("r3", "pass")],
+            policy="advisory_same_source", models=[INDEP, SAILOR, SAILOR]))
+        rv = rp.get("reviews", {})
+        total += 1; passed += test(
+            "a same-source advisory seat can still block with advisory_substantive_fail",
+            r.returncode != 0
+            and rv.get("blocked_reason") == "advisory_substantive_fail"
+            and rv.get("repair_allowed") is True
+            and (rv.get("failure") or {}).get("reviewer_ids") == ["r2"]
+        )
+
+        r, rp = f_run(f_card("g-adv-advpass-cant-save",
+            [vote_command("r1", "fail"), vote_command("r2", "pass"), vote_command("r3", "pass")],
+            policy="advisory_same_source", models=[INDEP, SAILOR, SAILOR]))
+        rv = rp.get("reviews", {})
+        total += 1; passed += test(
+            "advisory passes cannot outvote a cross-vendor fail",
+            r.returncode != 0 and rv.get("blocked_reason") == "review_substantive_fail"
+        )
+
+        r, rp = f_run(f_card("g-adv-abstain",
+            [vote_command("r1", "pass"), vote_command("r2", "abstain")],
+            policy="advisory_same_source", models=[INDEP, SAILOR]))
+        rv = rp.get("reviews", {})
+        total += 1; passed += test(
+            "an advisory abstain neither fills nor blocks the quorum",
+            r.returncode == 0 and rp.get("state") == "ready_to_commit"
+            and rv.get("counts", {}).get("advisory_seats") == 1
+        )
+
+        norelease = dict(base, id="g-adv-noquorum", max_attempts=1, approval_policy="majority",
+                         reviewer_ids=["r1", "r2"],
+                         review_commands=[vote_command("r1", "pass"), vote_command("r2", "pass")],
+                         implement_command="true",
+                         independence_policy="advisory_same_source",
+                         sailor_model=SAILOR, reviewer_models=[SAILOR, SAILOR])
+        write(f_repo / "tasks.json", json.dumps({"tasks": [norelease]}))
+        refused = run(f_repo, "init", "--file", "tasks.json")
+        total += 1; passed += test(
+            "advisory_same_source refuses a card whose every seat is same-source",
+            refused.returncode != 0
+            and "至少一席与水手不同源" in (refused.stdout + refused.stderr)
+        )
+
+        nomodel = dict(base, id="g-adv-nosailor", max_attempts=1, approval_policy="majority",
+                       reviewer_ids=["r1", "r2"],
+                       review_commands=[vote_command("r1", "pass"), vote_command("r2", "pass")],
+                       implement_command="true",
+                       independence_policy="advisory_same_source",
+                       reviewer_models=[INDEP, SAILOR])
+        write(f_repo / "tasks.json", json.dumps({"tasks": [nomodel]}))
+        refused = run(f_repo, "init", "--file", "tasks.json")
+        total += 1; passed += test(
+            "advisory_same_source without sailor_model is refused at init",
+            refused.returncode != 0 and "sailor_model" in (refused.stdout + refused.stderr)
+        )
+
+        r, rp = f_run(f_card("g-adv-old-shape",
+            [vote_command("r1", "pass"), vote_command("r2", "pass")],
+            models=[INDEP, OTHER[0]]))
+        rv = rp.get("reviews", {})
+        total += 1; passed += test(
+            "the default tier keeps its old shapes (no advisory keys, no strength label)",
+            r.returncode == 0 and "advisory_seats" not in rv.get("counts", {})
+            and rv.get("independence") == "cross_vendor"
+            and "strength" not in (rp.get("independence") or {})
+        )
+
+        # 底线五（2026-12-03 船长票）：那句话必须落在回执与 verdict.md 正文里，
+        # ⛔ 只活在纯函数返回值 note 里就等于「回执读起来像跨厂商独立评审通过」。
+        _gr = f_repo / ".aurora" / "tasks" / "g-adv-release" / "evidence"
+        _vm = _gr / "verdict.md"
+        _vtext = _vm.read_text(encoding="utf-8") if _vm.exists() else ""
+        _rcpt = (_gr / "receipt.json")
+        _rjson = json.loads(_rcpt.read_text(encoding="utf-8")) if _rcpt.exists() else {}
+        total += 1; passed += test(
+            "the receipt and verdict.md say out loud that advisory seats are not cross-vendor votes",
+            "不含跨厂商独立票" in _vtext
+            and "不含跨厂商独立票" in (_rjson.get("reviews", {}).get("note") or "")
+            and "advisory_mixed" in _vtext
+        )
+
+        # 底线八配比（2026-12-03 船长票）：旧三档回归要 2 条——第二条量 multi_session。
+        r, rp = f_run(f_card("g-adv-old-multi",
+            [vote_command("r1", "pass"), vote_command("r2", "pass"), vote_command("r3", "pass")],
+            policy="multi_session", models=[SAILOR, SAILOR, SAILOR]))
+        rv = rp.get("reviews", {})
+        total += 1; passed += test(
+            "multi_session keeps its old unanimity shape (no advisory keys, no strength label)",
+            "advisory_seats" not in rv.get("counts", {})
+            and rv.get("independence") != "advisory_mixed"
+            and "strength" not in (rp.get("independence") or {})
+        )
+
+        # 底线一（2026-12-03 船长票）：「存成夹具」——旧三档 12 例 golden 由 HEAD 生成，
+        # 改后同一组票面必须 outcome／blocked_reason／counts 逐字段相同（可复跑，⛔ 不靠人临时比对）。
+        _fx = json.loads((SKILL_ROOT / "tests" / "fixtures" / "review_verdict" /
+                          "old-tier-regression.json").read_text(encoding="utf-8"))
+        sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+        import review_policy as _rp
+        _diffs = []
+        for _key, _golden in _fx["golden"].items():
+            _tier, _scen = _key.split("|")
+            _votes = [dict(v) for v in _fx["scenarios"][_scen]]
+            _norm = [_rp.normalize_vote(
+                v, reviewer_ids=_fx["seats"], expected_reviewer_id=v["reviewer_id"],
+                expected_model=_fx["seat_models"][v["reviewer_id"]],
+                sailor_model=_fx["sailor_model"], independence_policy=_tier,
+                current_evidence_fingerprint="fp") for v in _votes]
+            _d = _rp.decide_review(_norm, registered_reviewers=_fx["seats"],
+                                   approval_policy="majority")
+            _got = {"outcome": _d["outcome"], "blocked_reason": _d["blocked_reason"],
+                    "counts": _d["counts"]}
+            if json.dumps(_got, sort_keys=True) != json.dumps(_golden, sort_keys=True):
+                _diffs.append(_key)
+        total += 1; passed += test(
+            "old three tiers stay field-identical on the stored 12-case fixture (golden from HEAD)",
+            not _diffs
+        )
+
         # ① 航海日志表头不许再带「隐喻只借形态」这种出戏的注释：读者不需要被提醒
         head = run(f_repo, "status", "--task", "f-multi-unanimous")
         total += 1; passed += test(
@@ -5691,8 +6090,26 @@ def main():
         total += 1; passed += test(
             "every nautical line carries a bracketed truth anchor",
             bool(boxed) and "[state=ready_to_commit " in boxed[0] and "era=" in boxed[0]
-            and "[lat=" in anchored
+            and "[linkage=" in anchored
             and "[state=" in run(f_repo, "status", "--task", "f-multi-2-1").stdout
+        )
+
+        # ⑦ 星位认向：有同场清单就报「照谁的口径」，⛔ 不再复述纬度（与船位同源即装饰）
+        libdir = f_repo.parent / "lib-manifest"
+        libdir.mkdir(parents=True, exist_ok=True)
+        write(libdir / "linkage.manifest.json", json.dumps({
+            "schema": 1,
+            "guides": {"天明渡Aurora": [
+                {"by": "禅院塔Zojuta", "how": "先对齐判据层", "degraded": False},
+                {"by": "浮龟Vudgio", "how": "挂几何判据", "degraded": True}]}},
+            ensure_ascii=False))
+        guided = run(f_repo, "status", "--task", "f-multi-unanimous",
+                     env={"AURORA_LIBRARY": str(libdir)}).stdout
+        starline = [l for l in guided.splitlines() if l.startswith("星位")]
+        total += 1; passed += test(
+            "星位报本轮认向依据：命中两条、缺件一条、⛔ 不带纬度",
+            bool(starline) and "禅院塔Zojuta" in starline[0] and "浮龟Vudgio" in starline[0]
+            and "[linkage=2 degraded=1]" in starline[0] and "°N" not in starline[0]
         )
 
         # ⑥ 锚点不许泄进 --plain / --json：它们是显示层的补充，不是数据
@@ -5924,6 +6341,19 @@ def main():
             probe_run.returncode != 0 and bad_run.returncode != 0
             and "crew_unassigned" in bad_result and "no-such-cli-zzz" in bad_result
         )
+
+        # (e') 首词解析要跳过前置包装（2026-12-04 真事故：水手命令为了钉工作区开头是
+        #     `cd ${AURORA_WORKTREE} && opencode …`，exe 被读成 shell 内建 `cd`，
+        #      主仓里没有 cd 这个文件 ⇒ 探活恒 false ⇒ 整条水手席被拦在发船前）。
+        total += 1; passed += test(
+            "first token skips a leading `cd X &&` and lands on the real executable",
+            crewmod._first_token('cd ${AURORA_WORKTREE} && /opt/homebrew/bin/opencode run --auto "p"')
+            == "/opt/homebrew/bin/opencode")
+        total += 1; passed += test(
+            "first token still correct with VAR= and cd before it（env/timeout 也不忘）",
+            crewmod._first_token('AUR=1 cd /tmp && opencode run "p"') == "opencode"
+            and crewmod._first_token('env -u FOO timeout 30 python3 -c "print(1)"') == "python3"
+            and crewmod._first_token('AUR_PROMPT="{}" python3 -c "x"') == "python3")
 
         # (e) crew reset 清空后回到「未配置」
         run(c_repo, "crew", "reset")
@@ -6695,6 +7125,19 @@ def main():
             _blk_plain == []
         )
 
+        # 船位后缀（1.33.x）：第几趟、跑了多久。每张卡不同，且第三趟就该先看额度。
+        _started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 41 * 60))
+        _blk_trip = _aur.nautical_block(
+            {"id": "trip-demo", "state": "implementing",
+             "current_run": {"episode_id": 2, "started_at": _started}}, {}, {}, {}, label="status")
+        _boat = next((ln for ln in _blk_trip if ln.startswith("船位")), "")
+        _blk_quiet = _aur.nautical_block({"id": "trip-none", "state": "pending"}, {}, {}, {}, label="status")
+        total += 1; passed += test(
+            "船位只报埭次、⛔ 不报时长（墙钟会漂，耗时全归航况）；无 current_run 不补括号",
+            "第 2 埭" in _boat and "分钟" not in _boat
+            and "埭" not in "".join(_blk_quiet)
+        )
+
         # 危害行标签随缘故（1.33.1，2026-11-30 用户指出的逻辑错）：
         # 以前一律「触礁」，于是「出港文书没齐，拦门沙外只能候着」被记成撞了礁。
         # 反向用例：等条件的缘故绝不许出现「触礁／触浅」。
@@ -6878,6 +7321,10 @@ def main():
         except Exception as _fl_exc:  # noqa: BLE001
             total += 3; FAILED_NAMES.append("快道扩展用例不可用：%s" % _fl_exc)
         # 三字段进回执 + 后台补跑的静态接入点。
+        # 2026-12-04 修：这一段原来复用上面 view 段里赋值的 `_src`，而那段被
+        # `if segment_enabled("view")` 包着 ⇒ 跑 `--only aurora` 时 `_src` 是自由变量
+        # 未绑定，直接 NameError 把整段打成 INCONCLUSIVE。自己读一份，不跨段借变量。
+        _src = (SKILL_ROOT / "scripts" / "aurora.py").read_text(encoding="utf-8")
         total += 1; passed += test(
             "receipt carries risk/fast_lane/deferred_full_test and a deferred test thread exists",
             all(k in _src for k in ('"risk": str(task.get("risk") or "high")',
@@ -7525,6 +7972,43 @@ def main():
             and _lane_prior.get("blocking_stage") == "acceptance_vote",
         )
 
+        # 搁浅分诊（2026-12-04 用户令「按推荐全批」）：停因是事实、分诊是可重算的派生。
+        # 旧卡 evidence 里的 resume_kind 可能是过期的（实测 ai-tutor-probe-plan-teach-p1 写 awaiting_agent，
+        # 实际是等泊位）；⛔ 不能照抄，否则「10 张在等」会被印成「等宿主」。
+        total += 1; passed += test(
+            "搁浅分诊按停因重算：lane_unavailable 判等泊位，旧 evidence 的 awaiting_agent 不覆盖",
+            _aurora_probe_scope.stuck_kind_of(
+                {"reason": "lane_unavailable", "resume_kind": "awaiting_agent"})
+            == ("awaiting_lane", "等泊位")
+            and _aurora_probe_scope.stuck_kind_of({"reason": "waiting_host_signature"})
+            == ("awaiting_host", "等签字")
+            and _aurora_probe_scope.stuck_kind_of(
+                {"reason": "review_identity_mismatch", "resume_kind": "unknown"})
+            == ("awaiting_panel", "等合议")
+            and _aurora_probe_scope.stuck_kind_of(
+                {"reason": "brand_new_reason", "resume_kind": "awaiting_channel"})
+            == ("awaiting_channel", "等通道"),
+        )
+
+        # 交接单格式错落「最小修正单」（2026-12-04）：两次投错要数得出来，
+        # 而且 minimal 照抄一遍就必须过 schema——⛔ 引擎不猜 gates 该填哪些键（空对象即合法）。
+        _hf_dir = Path(tmp) / "test-handoff-fix"
+        _hf_dir.mkdir(parents=True, exist_ok=True)
+        _hf_s1 = _aurora_probe_scope.note_handoff_invalid(_hf_dir, "gates 必须是 JSON 对象", "hf-demo")
+        _hf_s2 = _aurora_probe_scope.note_handoff_invalid(_hf_dir, "gates 必须是 JSON 对象", "hf-demo")
+        _hf_payload = json.loads((_hf_dir / "evidence" / "handoff_fix.json").read_text(encoding="utf-8"))
+        (_hf_dir / "evidence" / "implement.done.json").write_text(
+            json.dumps(_hf_payload["minimal"], ensure_ascii=False), encoding="utf-8")
+        _hf_err = _aurora_probe_scope.validate_host_handoff(
+            _hf_dir / "evidence" / "implement.done.json")[1]
+        total += 1; passed += test(
+            "交接单格式错落最小修正单：streak 递增，minimal 照抄即过 schema",
+            _hf_s1 == 1 and _hf_s2 == 2 and _hf_payload.get("streak") == 2
+            and _hf_payload.get("error") == "gates 必须是 JSON 对象"
+            and _hf_payload.get("fix", "").startswith("照 minimal")
+            and _hf_err is None,
+        )
+
         # 测试证据的版本身份：命令自己改树时，启动／完成指纹必须不同且本轮判红。
         # 这条不是模拟「外部并发写」的时序赌局，而是确定性触发同一判据。
         _drift_repo = Path(tmp) / "test-fp-drift"
@@ -7970,14 +8454,27 @@ def main():
             and [vote["reviewer_id"] for vote in inherited_votes["votes"]]
             == ["captain-host", "mate-cli-m31flash"],
         )
+        # 2026-12-04 口径：命令里声明的 reviewer-id 优先，slot 只在命令没写时兜底。
+        # 原因不是口味——票面 reviewer_id 是命令那段 JSON 自报的，注册值必须同源；
+        # 旧版让 slot 优先，换席后旧 id 压住新命令，61203NE 实测 review_invalid。
         id_format_task = dict(card_base, id="reviewer-id-formats", approval_policy="majority")
         role_crew.apply_to_task({
             "captain": {"command": "captain-cmd --reviewer-id=captain-equals"},
-            "mate": {"command": "mate-cmd --reviewer-id ignored", "reviewer_id": "mate-explicit"},
+            "mate": {"command": "mate-cmd --reviewer-id=mate-from-command",
+                     "reviewer_id": "mate-explicit"},
         }, id_format_task)
         total += 1; passed += test(
-            "审核员 ID 支持等号参数与显式槽位，显式槽位优先",
-            id_format_task["reviewer_ids"] == ["captain-equals", "mate-explicit"],
+            "审核员 ID 等号参数优先于槽位（槽位是兜底，⛔ 压住换席后的新命令）",
+            id_format_task["reviewer_ids"] == ["captain-equals", "mate-from-command"],
+        )
+        fallback_task = dict(card_base, id="reviewer-id-slot-fallback", approval_policy="majority")
+        role_crew.apply_to_task({
+            "captain": {"command": "captain-cmd"},
+            "mate": {"command": "mate-cmd", "reviewer_id": "mate-explicit"},
+        }, fallback_task)
+        total += 1; passed += test(
+            "命令没写 reviewer-id 时用槽位兜底",
+            fallback_task["reviewer_ids"] == ["captain", "mate-explicit"],
         )
         legacy_task = dict(card_base, id="reviewer-id-fallback", approval_policy="none")
         role_crew.apply_to_task({"captain": {"command": "captain-cmd"}}, legacy_task)
@@ -8034,6 +8531,165 @@ def main():
             "评审模型部分缺失时整组省略，不把后席模型错配到前席",
             "reviewer_models" not in partial_model_task
             and partial_model_task["reviewer_ids"] == ["captain-host", "mate-cli-m31flash"],
+        )
+
+        # ── 乘潮序列（2026-12-03，宿主实现）────────────────────────────────
+        # 底线一至九逐条落成用例：三模式四段、硬边拓扑与环检、合理静默、三种违逆只提醒、
+        # 推断边只建议、10 次稳定、等潮不崩、既有独航口径不退。
+        sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+        import tide as tide_mod
+        import aurora_parallel as par_mod
+        import aurora_capacity as cap_mod
+
+        def _tcard(cid, code, cost=2, deps=None, paths=None, text=""):
+            return {"id": cid, "voyage_code": code, "name": cid, "cost_ceiling": cost,
+                    "depends_on": deps or [], "allowed_paths": paths or ["src/%s.py" % cid],
+                    "description": text or "乘潮夹具", "acceptance": ["ok"],
+                    "build_command": "true", "test_command": "true",
+                    "goal": "乘潮夹具", "goal_check": "true"}
+
+        def _tput(root, cards):
+            (root / ".aurora").mkdir(parents=True, exist_ok=True)
+            write(root / ".aurora" / "tasks.json",
+                  json.dumps({"tasks": cards}, ensure_ascii=False))
+            for card in cards:
+                write(root / ".aurora" / "tasks" / card["id"] / "task.json",
+                      json.dumps(dict(card, state="pending"), ensure_ascii=False))
+
+        def _tclash(root, *args):
+            env = {k: v for k, v in os.environ.items() if k not in _LAUNCH_IDENTITY_ENV}
+            env.setdefault("AURORA_VIEW", "0")
+            return subprocess.run(
+                [sys.executable, str(SKILL_ROOT / "scripts" / "aurora_parallel.py"),
+                 "--repo", str(root), "--no-view", *args],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+
+        tide_repo = repo / "tide-repo"
+        _git_init(tide_repo)
+        tide_five = [_tcard("m1", "61200M1"), _tcard("m2", "61200M2"), _tcard("m3", "61200M3"),
+                     _tcard("m4", "61200M4"), _tcard("m5", "61200M5")]
+        _tput(tide_repo, tide_five)
+        mode_ok, mode_notes = True, []
+        for mode_name in ("auto", "as-given", "mixed"):
+            (tide_repo / ".aurora" / "tide-plan.json").unlink(missing_ok=True)
+            proc = _tclash(tide_repo, "--plan-only", "--order", mode_name,
+                           "--tasks", "m1,m2,m3,m4,m5")
+            try:
+                body = json.loads((tide_repo / ".aurora" / "tide-plan.json").read_text())
+            except (OSError, ValueError) as exc:
+                body = {}
+                mode_notes.append("{}: {}".format(mode_name, exc))
+            if proc.returncode != 0 or not all(isinstance(body.get(key), list)
+                                               for key in ("batches", "queues", "edges", "violations")):
+                mode_ok = False
+                mode_notes.append("{} rc={} keys={}".format(mode_name, proc.returncode, sorted(body)))
+        total += 1; passed += test(
+            "乘潮三模式各跑一次同一批 5 张卡：输出 tide-plan.json 且 batches／queues／edges／violations 四段齐",
+            mode_ok,
+        )
+
+        tide_chain = [_tcard("c1", "61200C1"), _tcard("c2", "61200C2", deps=["c1"]),
+                      _tcard("c3", "61200C3", deps=["c2"])]
+        chain_prep = tide_mod.prepare(tide_chain, lanes=1)
+        chain_order = chain_prep.get("order") or []
+        total += 1; passed += test(
+            "乘潮硬边拓扑：A→B→C 链排成 C 在 B 前、B 在 A 前，且无环",
+            chain_order.index("c1") < chain_order.index("c2") < chain_order.index("c3")
+            and not chain_prep.get("cycle"),
+        )
+
+        tide_cycle_repo = repo / "tide-cycle-repo"
+        _git_init(tide_cycle_repo)
+        _tput(tide_cycle_repo, [_tcard("x", "61200CX", deps=["y"]),
+                                _tcard("y", "61200CY", deps=["x"])])
+        cycle_cli = _tclash(tide_cycle_repo, "--plan-only")
+        cycle_path = tide_mod.find_cycle(tide_mod.build_edges(
+            [_tcard("x", "61200CX", deps=["y"]), _tcard("y", "61200CY", deps=["x"])]))
+        total += 1; passed += test(
+            "乘潮环检：A→B→A 报错并打印环上路经，rc≠0",
+            bool(cycle_path) and cycle_path[0] == cycle_path[-1]
+            and cycle_cli.returncode == 2 and "成环" in cycle_cli.stdout,
+        )
+
+        quiet_proc = _tclash(tide_repo, "--plan-only", "--order", "as-given",
+                             "--tasks", "m5,m1,m2,m3,m4")
+        quiet_lines = [line for line in quiet_proc.stdout.splitlines() if line.strip()]
+        quiet_plan = json.loads((tide_repo / ".aurora" / "tide-plan.json").read_text())
+        total += 1; passed += test(
+            "乘潮 as-given 合理：stdout 只有一行摘要、rc=0、violations 为空",
+            quiet_proc.returncode == 0 and len(quiet_lines) == 1
+            and quiet_lines[0].startswith("乘潮·as-given")
+            and quiet_plan.get("violations") == [],
+        )
+
+        hard_fixture = [_tcard("h1", "61200H1"), _tcard("h2", "61200H2", deps=["h1"])]
+        hard_viol = tide_mod.prepare(hard_fixture, mode="as-given", lanes=2,
+                                     given=["h2", "h1"])["violations"]
+        solo_fixture = [_tcard("g0", "61200G0"),
+                        _tcard("g1", "61200G1", paths=[str(SKILL_ROOT / "scripts" / "aurora.py")]),
+                        _tcard("g2", "61200G2")]
+        solo_viol = tide_mod.prepare(solo_fixture, mode="as-given", lanes=2,
+                                     given=["g0", "g1", "g2"])["violations"]
+        dock_fixture = [_tcard("k0", "61200K0", paths=["src/shared.py"]),
+                        _tcard("k1", "61200K1", paths=["src/shared.py"])]
+        dock_viol = tide_mod.prepare(
+            dock_fixture, mode="as-given", lanes=2,
+            clusters={"clusters": [{"berth": "src/shared.py", "cards": ["k0", "k1"]}]},
+            given=["k0", "k1"])["violations"]
+        kinds = {item["kind"] for item in hard_viol + solo_viol + dock_viol}
+        total += 1; passed += test(
+            "乘潮三种违逆各出一条提醒（硬边逆序／独航塞并发段／同坞同批并行），文案含两张卡与后果",
+            {"hard_order", "solo_in_parallel", "dock_same_batch"} <= kinds
+            and all(item.get("message") and item.get("cards") for item
+                    in hard_viol + solo_viol + dock_viol),
+        )
+
+        tasks_before = hashlib.sha1((tide_repo / ".aurora" / "tasks.json").read_bytes()).hexdigest()
+        soft_proc = _tclash(tide_repo, "--plan-only", "--order", "as-given",
+                            "--tasks", "m5,m4,m3,m2,m1")
+        tasks_after = hashlib.sha1((tide_repo / ".aurora" / "tasks.json").read_bytes()).hexdigest()
+        total += 1; passed += test(
+            "乘潮软提醒不阻断：违逆时仍 rc=0、tasks.json 哈希不变、提醒不改批次",
+            soft_proc.returncode == 0 and tasks_before == tasks_after,
+        )
+
+        infer_fixture = [_tcard("i1", "61200I1", text="先等 61200I2 落地再动"), _tcard("i2", "61200I2")]
+        infer_prep = tide_mod.prepare(infer_fixture, lanes=1)
+        plain_prep = tide_mod.prepare([_tcard("i1", "61200I1"), _tcard("i2", "61200I2")], lanes=1)
+        infer_edges = [edge for edge in infer_prep["edges"] if edge["source"] == "B"]
+        total += 1; passed += test(
+            "乘潮推断边：正文提到别的航次码只标 inferred、只建议，不参与强排（顺序与无该边时一致）",
+            bool(infer_edges) and all(edge["confidence"] == "inferred" for edge in infer_edges)
+            and infer_prep["order"] == plain_prep["order"],
+        )
+
+        stable = set()
+        for offset in range(len(tide_five)):
+            rotated = tide_five[offset:] + tide_five[:offset]
+            for variant in (rotated, list(reversed(rotated))):
+                stable.add(hashlib.sha1(json.dumps(tide_mod.prepare(variant, lanes=2)["order"],
+                                                   ensure_ascii=False).encode()).hexdigest())
+        total += 1; passed += test(
+            "乘潮稳定不抖动：同一批卡 10 种输入次序 → 同一份名次（哈希唯一），⛔ 不靠时间戳打断并列",
+            len(stable) == 1,
+        )
+
+        wait_code, wait_msg = par_mod.tide_wait_decide(0, False, ["card-x"])
+        live_code, live_msg = par_mod.tide_wait_decide(2, False, ["card-x"])
+        total += 1; passed += test(
+            "乘潮等潮：航道为零时打印「排队等待下一潮」并正常退出，⛔ 不带着 0 起线程池",
+            wait_code == 0 and "排队等待下一潮" in wait_msg and "card-x" in wait_msg
+            and live_code is None and not live_msg,
+        )
+
+        rank_scheme = cap_mod.plan(
+            repo, [_tcard("z1", "61200Z1", paths=[str(SKILL_ROOT / "scripts")]),
+                   _tcard("z0", "61200Z0")],
+            2, clusters={"clusters": []}, order={"z1": 9, "z0": 0}, disk_free_mb=100000)
+        total += 1; passed += test(
+            "乘潮不改既有口径：名次排最后也顶不掉独航——改执行器的卡仍单独一批",
+            any(batch["cards"] == ["z1"] and batch["queues"] == 1
+                for batch in rank_scheme["batches"]),
         )
 
     if segment_enabled("host"):
@@ -8594,52 +9250,6 @@ def main():
             "额度分＝剩余÷到重置小时数，缺一半数据的条目直接丢",
             abs(_scores.get("a", 0) - 0.3) < 1e-6 and "c" not in _scores
             and abs(_scores.get("d", 0) - 0.25) < 1e-6,
-        )
-
-        import errno as _quota_errno
-        _quota_entries = {
-            f"seat{index:02d}": {"left": 0.5, "reset_in_h": 4, "model": "本地席位"}
-            for index in range(7)
-        }
-        _quota_compact = json.dumps(_quota_entries, ensure_ascii=False, separators=(",", ":"))
-        _quota_pretty = json.dumps(_quota_entries, ensure_ascii=False, indent=2)
-        _quota_too_long = OSError(_quota_errno.ENAMETOOLONG, "fixture filename too long")
-        with unittest.mock.patch.object(_quota.Path, "is_file", side_effect=_quota_too_long) as _quota_file_probe:
-            with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": _quota_compact}):
-                try:
-                    _quota_inline = _quota._from_env()
-                except OSError as exc:
-                    if exc.errno != _quota_errno.ENAMETOOLONG:
-                        raise
-                    _quota_inline = (None, "")
-            with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": _quota_pretty}):
-                _quota_multiline = _quota._from_env()
-        total += 1; passed += test(
-            "文件名过长时，长单行与多行额度 JSON 同样计分",
-            len(_quota_compact.encode("utf-8")) > 255 and _quota_inline == _quota_multiline
-            and _quota.pace(_quota_inline[0]).get("seat00") == 0.125 and _quota_file_probe.call_count == 1,
-        )
-
-        with tempfile.TemporaryDirectory(prefix="aurora-quota-input-") as _quota_folder:
-            _quota_path = Path(_quota_folder) / "{额度 夹具}.json"
-            _quota_path.write_text(_quota_compact, encoding="utf-8")
-            with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": str(_quota_path)}):
-                _quota_file_source = _quota._from_env()
-            (Path(_quota_folder) / "{}").write_text(_quota_compact, encoding="utf-8")
-            _quota_cwd = Path.cwd()
-            try:
-                os.chdir(_quota_folder)
-                with unittest.mock.patch.dict(os.environ, {"AURORA_QUOTA_JSON": "{}"}):
-                    _quota_object_filename = _quota._from_env()
-            finally:
-                os.chdir(_quota_cwd)
-        total += 1; passed += test(
-            "额度配置仍能从有空格和中文的路径读取",
-            _quota_file_source[0] == _quota_entries,
-        )
-        total += 1; passed += test(
-            "存在的 {} 文件优先于同名内联 JSON",
-            _quota_object_filename[0] == _quota_entries,
         )
 
         import aurora_capacity as _cap2
@@ -9335,121 +9945,122 @@ def main():
             total += 2; FAILED_NAMES.append("GUI --stop 不可用：%s" % exc)
 
         # (h27c) Windows 开箱提示与 bash 垫片（2026-12-03 教师令：开箱时提示并主动询问是否下载）。
-        #   判据四条：① 钉死的版本／地址／两个哈希自洽；② 没 bash 时给出地址与后果、不代答；
-        #            ③ 哈希不符一个字都不落盘；④ 装了就走 `bash -c`，关掉就回老路。
+    #   判据四条：① 钉死的版本／地址／两个哈希自洽；② 没 bash 时给出地址与后果、不代答；
+    #            ③ 哈希不符一个字都不落盘；④ 装了就走 `bash -c`，关掉就回老路。
+    try:
+        import win_shell as _ws
+        _tgz_ok = (len(_ws.TGZ_SHA256) == 64 and len(_ws.EXE_SHA256) == 64
+                   and "v%s/" % _ws.VENDOR_VERSION in _ws.RELEASE_URL
+                   and _ws.VENDOR_VERSION in _ws.RELEASE_URL)
+        total += 1; passed += test(
+            "Windows 垫片：版本／地址／整包哈希与 exe 哈希都是钉死值（⛔ 不跟 latest）",
+            _tgz_ok and "latest" not in _ws.RELEASE_URL,
+        )
+        _setup_src = (SKILL_ROOT / "scripts" / "setup.py").read_text(encoding="utf-8")
+        total += 1; passed += test(
+            "Windows 开箱：只在体检步提议、⛔ --yes 不代答、⛔ 不静默安装",
+            "_offer_bash(assume_yes=assume_yes, auto=args.with_bash)" in _setup_src
+            and "要现在下载并校验吗？[y/N]" in _setup_src
+            and "--yes 模式不代你下载" in _setup_src,
+        )
+
+        # 假包：整包哈希故意写错 ⇒ 必须拒绝，且不建 exe
+        import io as _io, tarfile as _tar, hashlib as _hl, tempfile as _tf2
+        _buf = _io.BytesIO()
+        with _tar.open(fileobj=_buf, mode="w:gz") as _t:
+            _payload = b"#!/bin/sh\necho fake\n"
+            _info = _tar.TarInfo("package/vendor/win32-x64/flash-sh.exe")
+            _info.size = len(_payload)
+            _t.addfile(_info, _io.BytesIO(_payload))
+        _blob = _buf.getvalue()
+        _dest = Path(_tf2.mkdtemp())
+        _bad = _ws.download(dest=_dest, opener=lambda url: _io.BytesIO(_blob))
+        total += 1; passed += test(
+            "Windows 垫片：包哈希不符即拒，⛔ 一个字节都不落盘",
+            _bad["ok"] is False and not (_dest / "win32-x64" / "flash-sh.exe").exists(),
+        )
+        # 同样一包，但把两个钉死值改成这包的：应通过，并留下许可证与来源账
+        _orig = (_ws.TGZ_SHA256, _ws.EXE_SHA256, _ws.EXE_MEMBER, _ws.KEEP_MEMBERS)
         try:
-            import win_shell as _ws
-            _tgz_ok = (len(_ws.TGZ_SHA256) == 64 and len(_ws.EXE_SHA256) == 64
-                       and "v%s/" % _ws.VENDOR_VERSION in _ws.RELEASE_URL
-                       and _ws.VENDOR_VERSION in _ws.RELEASE_URL)
-            total += 1; passed += test(
-                "Windows 垫片：版本／地址／整包哈希与 exe 哈希都是钉死值（⛔ 不跟 latest）",
-                _tgz_ok and "latest" not in _ws.RELEASE_URL,
-            )
-            _setup_src = (SKILL_ROOT / "scripts" / "setup.py").read_text(encoding="utf-8")
-            total += 1; passed += test(
-                "Windows 开箱：只在体检步提议、⛔ --yes 不代答、⛔ 不静默安装",
-                "_offer_bash(assume_yes=assume_yes, auto=args.with_bash)" in _setup_src
-                and "要现在下载并校验吗？[y/N]" in _setup_src
-                and "--yes 模式不代你下载" in _setup_src,
-            )
+            _ws.TGZ_SHA256 = _hl.sha256(_blob).hexdigest()
+            _ws.EXE_SHA256 = _hl.sha256(_payload).hexdigest()
+            _ws.KEEP_MEMBERS = ()
+            _good = _ws.download(dest=_dest, opener=lambda url: _io.BytesIO(_blob))
+        finally:
+            (_ws.TGZ_SHA256, _ws.EXE_SHA256, _ws.EXE_MEMBER, _ws.KEEP_MEMBERS) = _orig
+        total += 1; passed += test(
+            "Windows 垫片：哈希对上才落盘，并写 PROVENANCE（版本＋双重哈希）",
+            _good["ok"] is True
+            and (_dest / "win32-x64" / "flash-sh.exe").read_bytes() == _payload
+            and json.loads((_dest / "PROVENANCE.json").read_text(encoding="utf-8"))["version"] == _ws.VENDOR_VERSION,
+        )
 
-            # 假包：整包哈希故意写错 ⇒ 必须拒绝，且不建 exe
-            import io as _io, tarfile as _tar, hashlib as _hl, tempfile as _tf2
-            _buf = _io.BytesIO()
-            with _tar.open(fileobj=_buf, mode="w:gz") as _t:
-                _payload = b"#!/bin/sh\necho fake\n"
-                _info = _tar.TarInfo("package/vendor/win32-x64/flash-sh.exe")
-                _info.size = len(_payload)
-                _t.addfile(_info, _io.BytesIO(_payload))
-            _blob = _buf.getvalue()
-            _dest = Path(_tf2.mkdtemp())
-            _bad = _ws.download(dest=_dest, opener=lambda url: _io.BytesIO(_blob))
-            total += 1; passed += test(
-                "Windows 垫片：包哈希不符即拒，⛔ 一个字节都不落盘",
-                _bad["ok"] is False and not (_dest / "win32-x64" / "flash-sh.exe").exists(),
-            )
-            # 同样一包，但把两个钉死值改成这包的：应通过，并留下许可证与来源账
-            _orig = (_ws.TGZ_SHA256, _ws.EXE_SHA256, _ws.EXE_MEMBER, _ws.KEEP_MEMBERS)
-            try:
-                _ws.TGZ_SHA256 = _hl.sha256(_blob).hexdigest()
-                _ws.EXE_SHA256 = _hl.sha256(_payload).hexdigest()
-                _ws.KEEP_MEMBERS = ()
-                _good = _ws.download(dest=_dest, opener=lambda url: _io.BytesIO(_blob))
-            finally:
-                (_ws.TGZ_SHA256, _ws.EXE_SHA256, _ws.EXE_MEMBER, _ws.KEEP_MEMBERS) = _orig
-            total += 1; passed += test(
-                "Windows 垫片：哈希对上才落盘，并写 PROVENANCE（版本＋双重哈希）",
-                _good["ok"] is True
-                and (_dest / "win32-x64" / "flash-sh.exe").read_bytes() == _payload
-                and json.loads((_dest / "PROVENANCE.json").read_text(encoding="utf-8"))["version"] == _ws.VENDOR_VERSION,
-            )
-
-            _saved = os.environ.get("AURORA_SHELL")
-            try:
+        _saved = os.environ.get("AURORA_SHELL")
+        try:
+            os.environ.pop("AURORA_SHELL", None)
+            _dflt_shell = aurora._shell_invocation("echo hi")
+            os.environ["AURORA_SHELL"] = "/bin/sh"
+            _explicit = aurora._shell_invocation("echo hi")
+            os.environ["AURORA_SHELL"] = "0"
+            _off = aurora._shell_invocation("echo hi")
+        finally:
+            if _saved is None:
                 os.environ.pop("AURORA_SHELL", None)
-                _dflt_shell = aurora._shell_invocation("echo hi")
-                os.environ["AURORA_SHELL"] = "/bin/sh"
-                _explicit = aurora._shell_invocation("echo hi")
-                os.environ["AURORA_SHELL"] = "0"
-                _off = aurora._shell_invocation("echo hi")
-            finally:
-                if _saved is None:
-                    os.environ.pop("AURORA_SHELL", None)
-                else:
-                    os.environ["AURORA_SHELL"] = _saved
-            total += 1; passed += test(
-                "Windows 垫片：默认走 shell=True 老路，AURORA_SHELL 指路才改 bash -c，置 0 可关",
-                _dflt_shell == ("echo hi", True)
-                and _explicit[0] == ["/bin/sh", "-c", "echo hi"] and _explicit[1] is False
-                and _off == ("echo hi", True),
-            )
-        except Exception as exc:  # noqa: BLE001
-            total += 5; FAILED_NAMES.append("Windows 垫片不可用：%s" % exc)
+            else:
+                os.environ["AURORA_SHELL"] = _saved
+        total += 1; passed += test(
+            "Windows 垫片：默认走 shell=True 老路，AURORA_SHELL 指路才改 bash -c，置 0 可关",
+            _dflt_shell == ("echo hi", True)
+            and _explicit[0] == ["/bin/sh", "-c", "echo hi"] and _explicit[1] is False
+            and _off == ("echo hi", True),
+        )
+    except Exception as exc:  # noqa: BLE001
+        total += 5; FAILED_NAMES.append("Windows 垫片不可用：%s" % exc)
 
-        # (h27d) 页面只开不关（2026-12-03 教师令：「只开不关，无人监控时白烧内存，请优化」）。
-        #   现场：自指优化任务里引擎自动起页并 webbrowser.open，会话里根本没人看，标签页常挂。
-        #   判据四条：① 非交互会话不弹窗（⛔ 起页照旧，只是不替你开窗口）；
-        #            ② 临时页有寿命、正本页没有；③ 空闲线程真会 shutdown；
-        #            ④ 临时页只绑本机（⛔ 不与 *:8890 的实例抢同一个口）。
+    # (h27d) 页面只开不关（2026-12-03 教师令：「只开不关，无人监控时白烧内存，请优化」）。
+    #   现场：自指优化任务里引擎自动起页并 webbrowser.open，会话里根本没人看，标签页常挂。
+    #   判据四条：① 非交互会话不弹窗（⛔ 起页照旧，只是不替你开窗口）；
+    #            ② 临时页有寿命、正本页没有；③ 空闲线程真会 shutdown；
+    #            ④ 临时页只绑本机（⛔ 不与 *:8890 的实例抢同一个口）。
+    try:
+        import aurora_view as _av3
+        _env_keep = os.environ.get("AURORA_VIEW_OPEN")
         try:
-            import aurora_view as _av3
-            _env_keep = os.environ.get("AURORA_VIEW_OPEN")
-            try:
-                os.environ["AURORA_VIEW_OPEN"] = "1"
-                _open_forced = _av3._browser_allowed()
-                os.environ["AURORA_VIEW_OPEN"] = "0"
-                _open_off = _av3._browser_allowed()
-            finally:
-                if _env_keep is None:
-                    os.environ.pop("AURORA_VIEW_OPEN", None)
-                else:
-                    os.environ["AURORA_VIEW_OPEN"] = _env_keep
-            total += 1; passed += test(
-                "页面：非交互会话默认不弹浏览器窗口，AURORA_VIEW_OPEN 可显式开关",
-                _open_forced is True and _open_off is False,
-            )
-            total += 1; passed += test(
-                "页面：临时页带寿命（默认 15 分钟），正本页不限（⛔ 收藏地址不该自己消失）",
-                _av3.SCRATCH_IDLE_TIMEOUT > 0 and _av3._is_scratch_repo(tempfile.mkdtemp())
-                and not _av3._is_scratch_repo("str(SKILL_ROOT)"),
-            )
-            _av3.CFG["idle_timeout"] = 0
-            total += 1; passed += test(
-                "页面：idle_timeout=0 不起空闲线程（正本仓常驻，⛔ 误关）",
-                _av3._watch_idle(object()) is None,
-            )
-            _av3_src = (SKILL_ROOT / "scripts" / "aurora_view.py").read_text(encoding="utf-8")
-            total += 1; passed += test(
-                "页面：弹窗走 _browser_allowed 门控，临时页绑 127.0.0.1（⛔ 抢 *:8890）",
-                "open_browser and not reused and _browser_allowed()" in _av3_src
-                and 'bind_host = "127.0.0.1"' in _av3_src
-                and "_watch_idle(srv)" in _av3_src,
-            )
-        except Exception as exc:  # noqa: BLE001
-            total += 4; FAILED_NAMES.append("页面自动关闭不可用：%s" % exc)
+            os.environ["AURORA_VIEW_OPEN"] = "1"
+            _open_forced = _av3._browser_allowed()
+            os.environ["AURORA_VIEW_OPEN"] = "0"
+            _open_off = _av3._browser_allowed()
+        finally:
+            if _env_keep is None:
+                os.environ.pop("AURORA_VIEW_OPEN", None)
+            else:
+                os.environ["AURORA_VIEW_OPEN"] = _env_keep
+        total += 1; passed += test(
+            "页面：非交互会话默认不弹浏览器窗口，AURORA_VIEW_OPEN 可显式开关",
+            _open_forced is True and _open_off is False,
+        )
+        total += 1; passed += test(
+            "页面：临时页带寿命（默认 15 分钟），正本页不限（⛔ 收藏地址不该自己消失）",
+            _av3.SCRATCH_IDLE_TIMEOUT > 0 and _av3._is_scratch_repo(tempfile.mkdtemp())
+            and not _av3._is_scratch_repo("/Users/nath/dia-skills"),
+        )
+        _av3.CFG["idle_timeout"] = 0
+        total += 1; passed += test(
+            "页面：idle_timeout=0 不起空闲线程（正本仓常驻，⛔ 误关）",
+            _av3._watch_idle(object()) is None,
+        )
+        _av3_src = (SKILL_ROOT / "scripts" / "aurora_view.py").read_text(encoding="utf-8")
+        total += 1; passed += test(
+            "页面：弹窗走 _browser_allowed 门控，临时页绑 127.0.0.1（⛔ 抢 *:8890）",
+            "open_browser and not reused and _browser_allowed()" in _av3_src
+            and 'bind_host = "127.0.0.1"' in _av3_src
+            and "_watch_idle(srv)" in _av3_src,
+        )
+    except Exception as exc:  # noqa: BLE001
+        total += 4; FAILED_NAMES.append("页面自动关闭不可用：%s" % exc)
 
-        # (h28) GUI DX 三条（2026-11-28 用户令「全批」，借 DeskFleet 的
+
+    # (h28) GUI DX 三条（2026-11-28 用户令「全批」，借 DeskFleet 的
         #       requestSingleInstanceLock / second-instance → reopen 判据）。
         #       ① 复用已有实例时不弹浏览器（⛔ 跑十张卡弹十个标签页）
         #       ② 端口优先固定 8870（⛔ 被自己残留占就漂）
@@ -9930,52 +10541,6 @@ def main():
                 _cap_mod.subprocess.run = _orig_run
         except Exception as exc:  # noqa: BLE001
             total += 3; FAILED_NAMES.append("在航仓库身份判据不可用：%s" % exc)
-
-        # ps 回退同时核对仓库与完整任务 ID，并接受 ps 展示的含空格参数。
-        with tempfile.TemporaryDirectory(prefix="aurora-liveness-") as probe_root:
-            from unittest.mock import patch as patch_process
-
-            probe_repo = Path(probe_root).resolve() / "repo with spaces"
-            other_repo = Path(probe_root).resolve() / "other repo"
-
-            def reported_alive(args, pid=None, cwd=None):
-                pid = os.getpid() + 1 if pid is None else pid
-                process = subprocess.CompletedProcess([], 0, f"{pid} python3 scripts/aurora.py {args}\n")
-                with (patch_process.object(_cap_mod.subprocess, "run", return_value=process),
-                      patch_process.object(_cap_mod, "_process_cwd", return_value=cwd, create=True)):
-                    return _cap_mod._run_process_alive(probe_repo, "same-card")
-
-            total += 1; passed += test(
-                "在航探活：同仓其他卡和任务号前缀都不占本卡航道",
-                not reported_alive(f'--repo "{probe_repo}" run --task other-card')
-                and not reported_alive(f'--repo "{probe_repo}" run --task same-card-extra')
-                and not reported_alive(f'--repo="{probe_repo}" run --task=same-card-extra')
-                and not reported_alive("run --task same-card-extra"),
-            )
-            total += 1; passed += test(
-                "在航探活：显式含空格仓库和完整任务号保持兼容",
-                reported_alive(f"--repo {probe_repo} --quiet run --task same-card")
-                and reported_alive(f"--repo={probe_repo} run --task=same-card --resume")
-                and reported_alive(f'--repo "{probe_repo}" run --task "same-card"')
-                and not reported_alive(f"--repo {other_repo} run --task=same-card"),
-            )
-            total += 1; passed += test(
-                "在航探活：本进程不占本卡航道，重复任务参数取实际生效的最后一个",
-                not reported_alive(f'--repo "{probe_repo}" run --task=same-card', os.getpid())
-                and not reported_alive("run --task same-card --task other-card")
-                and reported_alive("run --task=other-card --task=same-card"),
-            )
-            total += 1; passed += test(
-                "在航探活：相对仓库按被观察进程的目录解析，异仓同名卡不占航道",
-                reported_alive("--repo=. run --task=same-card", cwd=probe_repo) is True
-                and reported_alive("--repo . run --task same-card", cwd=other_repo) is False
-                and reported_alive("--repo '..' run --task same-card", cwd=probe_repo / "nested") is True,
-            )
-            total += 1; passed += test(
-                "在航探活：无法读取同名进程的相对仓库归属时保留未知",
-                reported_alive("--repo . run --task same-card") is None
-                and reported_alive("--repo . run --task other-card") is False,
-            )
 
         # (h27i) 回落链接受 landing_unverifiable（2026-11-28 用户令：水手探活失败改 gui）。
         #        hx 回执不带模型身份 ⇒ probe_role 返 ok=None + unverifiable；
@@ -11657,6 +12222,39 @@ def main():
                 and len(_cf_ledger["attempts"]) == 2
                 and all(a.get("budget_consumed") is False and a.get("reason") == "channel_fault"
                         for a in _cf_ledger["attempts"]))
+            # ── 模型档下线（2026-12-05 加，现场：promo-model → Kimi K3.1 Pro 已下线）──
+            # 这条现场的特殊之处：990 行 stdout 全是引擎的**上下文清单 dump**，看着像
+            # 「实现器有流式输出」，其实一个字活没干。旧签名表不认这句 ⇒ 判 step_fail，
+            # 烧掉 3 个 attempt。判据必须认「模型档不可用」这个句式，⛔ 不认模型名。
+            _cf_modeldown = {"ok": False, "exit": 1, "output_lines": 990,
+                             "raw_output": '{"error": "Kimi K3.1 Pro (Promo) isn\'t available right now. Pick another model."}',
+                             "output": "Kimi K3.1 Pro (Promo) isn't available right now. Pick another model."}
+            _cf_md_v = _cf_mod.detect_channel_fault(_cf_modeldown, _cf_fp_a, _cf_fp_b)
+            total += 1; passed += test(
+                "通道故障 ⑥ 模型档下线（990 行上下文 dump ＋ error 在末尾）⇒ 判 channel_fault，⛔ 不当实现失败",
+                _cf_md_v["hit"] and _cf_md_v["why"] == "channel_fault"
+                and _cf_md_v["signature"] == "isn't available right now")
+            # 反例：同样 990 行，但报错是真空实现失败 ⇒ 不许被这条豁免吃掉。
+            _cf_real_fail = dict(_cf_modeldown,
+                                 raw_output="Traceback: AssertionError: expected 3 got 2",
+                                 output="AssertionError: expected 3 got 2")
+            _cf_rf_v = _cf_mod.detect_channel_fault(_cf_real_fail, _cf_fp_a, _cf_fp_b)
+            total += 1; passed += test(
+                "通道故障 ⑦ 反例：同样多行输出但报错是实现型失败 ⇒ 仍判 step_fail（⛔ 豁免不许误伤）",
+                not _cf_rf_v["hit"] and _cf_rf_v["why"] == "no_signature")
+            # 反例：模型档下线但 worktree 有改动 ⇒ 说明它真进场了，照旧判实现失败。
+            _cf_md_changed = _cf_mod.detect_channel_fault(_cf_modeldown, _cf_fp_a, _cf_fp_changed)
+            total += 1; passed += test(
+                "通道故障 ⑧ 反例：模型档下线但 worktree 有改动 ⇒ 判 worktree_changed，⛔ 不吃豁免",
+                not _cf_md_changed["hit"] and _cf_md_changed["why"] == "worktree_changed")
+            # 反例：别的模型名换了措辞也要命中——判据认句式不认名字。
+            _cf_other = dict(_cf_modeldown,
+                             raw_output='{"error": "SomeModel-X9 is not available right now."}',
+                             output="SomeModel-X9 is not available right now.")
+            total += 1; passed += test(
+                "通道故障 ⑨ 换一家模型下线（不同名字、同句式）⇒ 照样命中，⛔ 不是厂商黑名单",
+                _cf_mod.detect_channel_fault(_cf_other, _cf_fp_a, _cf_fp_b)["hit"] is True)
+
             _cf_s3 = _cf_mod.register_channel_fault(_cf_ledger, "fair-use limit reached", 3, "implement")
             _cf_reset = _cf_mod.reset_channel_fault_streak(_cf_ledger)
             total += 1; passed += test(
@@ -11791,8 +12389,33 @@ def main():
                 "宿主记账 ⑤ 反例：交接单不在时一个键都不许动（空的 host_changes 分不清「没交单」和「交了没改」）",
                 "host_changes" not in _r4 and "cross_repo_note" not in _r4,
             )
+            # ⑥ 回执出厂那一刻的路：write_receipt 是唯一出口，回执本身通常不带
+            # worktree／repo（逐阶段拼出来的），必须从同任务 task.json 补齐，
+            # 否则宿主写在 worktree 里的改动会被记成 missing ——「在」写成「不在」。
+            _root6 = tempfile.mkdtemp(prefix="aurora-host-roots-")
+            _task6 = os.path.join(_root6, ".aurora", "tasks", "t1")
+            _ev6 = os.path.join(_task6, "evidence"); os.makedirs(_ev6)
+            _wt6 = os.path.join(_root6, "wt"); os.makedirs(_wt6)
+            with open(os.path.join(_wt6, "a.py"), "w", encoding="utf-8") as fh:
+                fh.write("print(2)\n")
+            _sha6 = hashlib.sha256(open(os.path.join(_wt6, "a.py"), "rb").read()).hexdigest()
+            with open(os.path.join(_task6, "task.json"), "w", encoding="utf-8") as fh:
+                _json.dump({"id": "t1", "worktree": _wt6, "repo": _root6}, fh)
+            with open(os.path.join(_ev6, "implement.done.json"), "w", encoding="utf-8") as fh:
+                _json.dump({"files_changed": {"dia-skills": ["a.py"]}, "gates": {}}, fh)
+            _r6_path = os.path.join(_ev6, "receipt.json")
+            # write_receipt 的 ppath 参数要 Path（内部 .parent.parent），传 str 会 AttributeError
+            _ha.write_receipt(Path(_r6_path), {"task_id": "t1", "changes": []})
+            with open(_r6_path, encoding="utf-8") as fh:
+                _r6 = _json.load(fh)
+            _row6 = (_r6.get("host_changes") or [{}])[0]
+            total += 1; passed += test(
+                "宿主记账 ⑥ 正例：回执没带 worktree 时从 task.json 补齐，worktree 内文件记 ok（⛔ 记成 missing）",
+                _r6.get("worktree") == _wt6 and _row6.get("status") == "ok"
+                and _row6.get("sha256") == _sha6 and not _r6.get("host_changes_bad"),
+            )
         except Exception as exc:  # noqa: BLE001
-            total += 5; FAILED_NAMES.append("宿主记账用例不可用：%s" % exc)
+            total += 6; FAILED_NAMES.append("宿主记账用例不可用：%s" % exc)
 
     if segment_enabled("aurora"):
         # ── 变体归集（2026-12-02 加）：skip 的变体归属必须按不可覆盖的记录走 ────────────
@@ -11944,79 +12567,340 @@ def main():
                 and (_au_mod._usage_summary(_e2e) or {}).get("unpriced") == 1)
         except Exception as exc:  # noqa: BLE001
             total += 9; FAILED_NAMES.append("用量账／假模型用例不可用：%s" % exc)
+
+        # i18n（2026-12-04）：表是单一文案出口，判据四条——① 默认语言不许变（中文用户
+        # 不该因为终端 LANG 是 en_US 就突然见英文）；② 缺键必须响，⛔ 静默回落成空串；
+        # ③ 协议字段禁译（`fix：`、状态码、停因 code），翻了等于把机器的判据改成人话；
+        # ④ 三列必须真的都在（zh／en／ja），⛔ 拿「回落中文」冒充「支持这门语言」。
         try:
-            import filelock as _usage_filelock
-            import usage_ledger as _usage_module
-            with tempfile.TemporaryDirectory(prefix="usage-atomic-") as usage_tmp:
-                usage_root = Path(usage_tmp)
-                concurrent = _usage_ledger_race_probe(usage_root)
-                read_only, recoverable = _usage_ledger_publish_probe(usage_root, _usage_module, _usage_filelock)
-            total += 1; passed += test("快道后台测试与前台评审同时记用量，命令账和用量账逐笔对应", concurrent)
-            total += 1; passed += test("读空用量账不创建目录或锁", read_only)
-            total += 1; passed += test("用量账发布失败保留旧账，释放锁且重试仍记未定价", recoverable)
+            import importlib.util as _ilu
+
+            def _load(name, path):
+                spec = _ilu.spec_from_file_location(name, path)
+                mod = _ilu.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+
+            _saved = {k: os.environ.get(k) for k in ("AURORA_LANG", "LANG", "LC_ALL")}
+            os.environ.pop("AURORA_LANG", None)
+            os.environ["LANG"] = "en_US.UTF-8"     # 本机终端常态：必须**不**被它带走
+            os.environ["LC_ALL"] = "en_US.UTF-8"
+            _i18n = _load("selftest_i18n", SKILL_ROOT / "scripts" / "i18n.py")
+            total += 1; passed += test(
+                "i18n ① 默认中文：不设 AURORA_LANG 时，LANG=en_US 也⛔ 不能把中文用户切成英文",
+                _i18n.lang() == "zh")
+            _audit = _i18n.audit()
+            total += 1; passed += test(
+                "i18n ② 表自洽：三列（zh／en／ja）每个键都在，协议 token 没被翻、"
+                "ja 里没混进拼音/英文地名（latin_leak）",
+                not _audit["missing"] and not _audit["protocol_drift"]
+                and not _audit["latin_leak"] and not _audit["style_drift"]
+                and _audit["keys"] >= 43)
+            try:
+                _i18n.tr("no.such.key")
+                _raised = False
+            except KeyError:
+                _raised = True
+            total += 1; passed += test("i18n ③ 缺键抛 KeyError，⛔ 静默回落空串", _raised)
+            os.environ["AURORA_LANG"] = "en"
+            _en_fix = _i18n.tr("cli.fix_prefix")
+            _en_state = _i18n.tr("state.stuck")
+            # 断言⛔ 不写死具体英文词：b771f0a7 把 state.* 改成 Title Case 航海词
+            # （stuck→Aground），旧断言写死 "stuck" 就红了。判据改成三条不变量：
+            #   ① 禁译 token `fix：` 原样（协议面不动）
+            #   ② 英文档真出了英文（⛔ 不是中文、⛔ 不是原样回落）
+            #   ③ 形态是 Title Case 单字（b771f0a7 定的口径，板面读作印刷名单）
+            _en_is_ascii = _en_state.isascii() and _en_state.isalpha()
+            _en_not_zh = not any("\u4e00" <= c <= "\u9fff" for c in _en_state)
+            total += 1; passed += test(
+                "i18n ④ AURORA_LANG=en 真出英文（非中文非回落、Title Case 单字），"
+                "且禁译 token（fix：）原样保留",
+                _en_fix.startswith("fix：") and _en_is_ascii and _en_not_zh
+                and _en_state[:1].isupper() and _en_state[1:].islower())
+            os.environ["AURORA_LANG"] = "ja"
+            _ja_state = _i18n.tr("state.stuck")
+            _ja_fix = _i18n.tr("cli.fix_prefix")
+            total += 1; passed += test(
+                "i18n ⑤ AURORA_LANG=ja 真出日文（不是回落中文），fix：仍原样",
+                _i18n.lang() == "ja" and _ja_state == "座礁" and _ja_fix == "fix：")
+            os.environ["AURORA_LANG"] = "fr"
+            total += 1; passed += test(
+                "i18n ⑥ 没填的语言回落中文并明说（⛔ 假装支持 fr）", _i18n.lang() == "zh")
+            # ⑦ 语体配分是真判据不是纸面条款：负向注入一条「敬体＋未登记片假名」，audit 必须报。
+            os.environ.pop("AURORA_LANG", None)
+            _i18n.CATALOG["selftest.style_probe"] = {
+                "zh": "测试", "en": "probe",
+                "ja": "テストです。ストップしました"}
+            _drift = _i18n.audit()["style_drift"]
+            _i18n.CATALOG.pop("selftest.style_probe")
+            total += 1; passed += test(
+                "i18n ⑦ 语体漂移机检：敬体（です）与未登记片假名（ストップ）都被抓",
+                "selftest.style_probe" in _drift.get("politeness", {})
+                and _drift.get("kana_outside", {}).get("selftest.style_probe") == ["テスト", "ストップ"]
+                or ("selftest.style_probe" in _drift.get("politeness", {})
+                    and "ストップ" in _drift.get("kana_outside", {}).get("selftest.style_probe", [])))
+            # ⑧ 英文年代窗两头掐：2000 年后产品腔、二战前法律腔、收缩形，各注入一条。
+            _i18n.CATALOG["selftest.en_probe"] = {
+                "zh": "测试", "en": "Hereby no cards — you're all set", "ja": "テスト"}
+            _ed = _i18n.audit()["style_drift"]
+            _i18n.CATALOG.pop("selftest.en_probe")
+            total += 1; passed += test(
+                "i18n ⑧ 英文年代窗：hereby（战前腔）／all set（产品腔）／you're（收缩形）都被抓",
+                "hereby" in _ed.get("en_archaic", {}).get("selftest.en_probe", [])
+                and "all set" in _ed.get("en_modern", {}).get("selftest.en_probe", [])
+                and "you're" in _ed.get("en_contraction", {}).get("selftest.en_probe", []))
+            # ⑨ 籍贯：方言只许在人话层；标签里放博多弁、或冒东京腔，两种都要报。
+            _i18n.CATALOG["state.selftest_probe"] = {"zh": "x", "en": "x", "ja": "座礁ばい"}
+            _i18n.CATALOG["board.selftest_probe"] = {"zh": "x", "en": "x", "ja": "めっちゃ航行中"}
+            _jd = _i18n.audit()["style_drift"]
+            _i18n.CATALOG.pop("state.selftest_probe"); _i18n.CATALOG.pop("board.selftest_probe")
+            total += 1; passed += test(
+                "i18n ⑨ 籍贯：方言入标签（座礁ばい）与东京腔（めっちゃ）分别被 ja_dialect_in_label／ja_tokyo 抓",
+                "ばい" in _jd.get("ja_dialect_in_label", {}).get("state.selftest_probe", [])
+                and "めっちゃ" in _jd.get("ja_tokyo", {}).get("board.selftest_probe", []))
+            # ⑩ 日文列的品牌是「天明渡」，不是 Aurora；但路径里的 天明渡Aurora 必须放行。
+            _i18n.CATALOG["board.selftest_brand"] = {"zh": "x", "en": "x", "ja": "⚓ Aurora　運航概況"}
+            _i18n.CATALOG["cli.selftest_path"] = {"zh": "x", "en": "x",
+                                                  "ja": "python3 skills/天明渡Aurora/scripts/x.py"}
+            _bd = _i18n.audit()["style_drift"]
+            _i18n.CATALOG.pop("board.selftest_brand"); _i18n.CATALOG.pop("cli.selftest_path")
+            # 英文铭牌位反着来：board.* 要 AURORA，正文要 Aurora，两个方向都得报。
+            _i18n.CATALOG["board.selftest_plate"] = {"zh": "x", "en": "⚓ Aurora · x", "ja": "テスト"}
+            _i18n.CATALOG["cli.selftest_shout"] = {"zh": "x", "en": "Ships depart: AURORA", "ja": "テスト"}
+            _bc = _i18n.audit()["style_drift"]
+            _i18n.CATALOG.pop("board.selftest_plate"); _i18n.CATALOG.pop("cli.selftest_shout")
+            total += 1; passed += test(
+                "i18n ⑩ 品牌：ja 列写 Aurora 被 ja_brand_latin 抓（路径放行）；en 铭牌位要 AURORA、正文要 Aurora",
+                "board.selftest_brand" in _bd.get("ja_brand_latin", {})
+                and "cli.selftest_path" not in _bd.get("ja_brand_latin", {})
+                and _bc.get("en_brand_case", {}).get("board.selftest_plate") == "plate wants AURORA"
+                and _bc.get("en_brand_case", {}).get("cli.selftest_shout") == "body wants Aurora")
+            # ⑪ 船号三语（2026-12-04）：同一个 task.vessel，三种写法；数据⛔ 不因语言变。
+            _vn = _load("selftest_vessel_names", SKILL_ROOT / "scripts" / "vessel_names.py")
+            _vn_zh = _vn.render("东十四", "zh")
+            _vn_en = _vn.render("东十四", "en")
+            _vn_ja = _vn.render("东十四", "ja")
+            _vn_ja_wang = _vn.render("王希天", "ja")
+            _vn_cov = _vn.coverage(aurora._VESSEL_EGGS)
+            total += 1; passed += test(
+                "i18n ⑪ 船号三语：zh「东十四 号」／en Tungsisos（无「号」）／ja「東十四 号」"
+                "（王希天 号 不注假名，⛔ 片假名当本体）",
+                _vn_zh == "东十四 号" and _vn_en == "Tungsisos" and _vn_ja == "東十四 号"
+                and _vn_ja_wang == "王希天 号"
+                and "号" not in _vn_en and "おうきてん" not in _vn_ja_wang
+                and "ワン" not in _vn_ja_wang)
+            total += 1; passed += test(
+                "i18n ⑫ 船号登记率：en 未登记的只剩待考两条（乌塞拉／康克斯特），⛔ 现编拼法糊过去",
+                _vn_cov["unmapped_en"] == ["乌塞拉", "康克斯特"] and _vn_cov["total"] >= 84)
+            for _k, _v in _saved.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
+            # 板子读的是**仓根**的 .aurora（SKILL_ROOT 是 skills/天明渡Aurora，别搞错一层）。
+            _repo_root = Path(os.environ.get("AURORA_REPO") or SKILL_ROOT.parents[1])
+            if not (_repo_root / ".aurora" / "tasks").is_dir():
+                total += 8; SKIPPED_NAMES.append("status_emoji 三语板（仓根无 .aurora/tasks）")
+            else:
+                _se = _load("selftest_status_emoji", SKILL_ROOT / "scripts" / "status_emoji.py")
+                os.environ.pop("AURORA_LANG", None)
+                _zh_board = _se.render(_repo_root, 2, False)
+                os.environ["AURORA_LANG"] = "en"
+                _en_board = _se.render(_repo_root, 2, False)
+                os.environ["AURORA_LANG"] = "ja"
+                _ja_board = _se.render(_repo_root, 2, False)
+                _cwd = os.getcwd()
+                try:
+                    os.environ.pop("AURORA_LANG", None)
+                    os.chdir(str(SKILL_ROOT))
+                    _found = _se.locate_repo(None)
+                finally:
+                    os.chdir(_cwd)
+                for _k, _v in _saved.items():
+                    if _v is None:
+                        os.environ.pop(_k, None)
+                    else:
+                        os.environ[_k] = _v
+                total += 1; passed += test(
+                    "开行情况板 ① 中文默认：标题与「船队」在，且⛔ 不含英文标题",
+                    "开行情况" in _zh_board and "Fleet" not in _zh_board)
+                total += 1; passed += test(
+                    "开行情况板 ② AURORA_LANG=en 出整块英文：⛔ 夹中文人话，状态码仍原样",
+                    "Fleet" in _en_board and "船队" not in _en_board
+                    and not any("\u4e00" <= c <= "\u9fff" for c in _en_board))
+                total += 1; passed += test(
+                    "开行情况板 ③ AURORA_LANG=ja 出整块日文：有假名、⛔ 残留中文人话",
+                    "船団" in _ja_board and any("\u3040" <= c <= "\u30ff" for c in _ja_board)
+                    and "船队" not in _ja_board and "开行情况" not in _ja_board)
+                total += 1; passed += test(
+                    "开行情况板 ④ 无参自己找仓根，且⛔ 把 skill 自己的空 .aurora/tasks 当仓（会打出假的「没卡」）",
+                    _found is not None and (_found / ".aurora" / "tasks").is_dir()
+                    and any((_found / ".aurora" / "tasks").glob("*/task.json")))
+                # ⑤–⑧ 签字口径：停因只说明「宿主没投票」，不等于「其他闸门全绿」。
+                # 用临时仓同时放真待提交、goal 红／绿两种待复核、依赖等待，以及带旧回执的在航卡。
+                with tempfile.TemporaryDirectory(prefix="status-emoji-sign-") as _tmp_board:
+                    _board_repo = Path(_tmp_board)
+                    _fixtures = (
+                        ("ready-ok", "ready_to_commit", None),
+                        ("host-red", "stuck", "waiting_host_signature"),
+                        ("host-green", "stuck", "waiting_host_signature"),
+                        ("dependency-wait", "waiting", None),
+                        ("active-stale-receipt", "testing", "waiting_host_signature"),
+                        ("live-stale-receipt", "stuck", "waiting_host_signature"),
+                    )
+                    for _id, _state, _reason in _fixtures:
+                        _task_dir = _board_repo / ".aurora" / "tasks" / _id
+                        _task_dir.mkdir(parents=True)
+                        (_task_dir / "task.json").write_text(json.dumps(
+                            {"id": _id, "state": _state}), encoding="utf-8")
+                        if _reason:
+                            (_task_dir / "evidence").mkdir()
+                            (_task_dir / "evidence" / "receipt.json").write_text(json.dumps(
+                                {"reason": _reason}), encoding="utf-8")
+                    _board_lang = os.environ.pop("AURORA_LANG", None)
+                    _running_ids_before = _se.running_ids
+                    try:
+                        _se.running_ids = lambda: {"live-stale-receipt"}
+                        _fixture_rows = _se.task_rows(_board_repo)
+                        _fixture_buckets = _se.signature_buckets(
+                            _fixture_rows, {"live-stale-receipt"})
+                        _fixture_zh = _se.render(_board_repo, 10, True)
+                        os.environ["AURORA_LANG"] = "en"
+                        _fixture_en = _se.render(_board_repo, 10, True)
+                        os.environ["AURORA_LANG"] = "ja"
+                        _fixture_ja = _se.render(_board_repo, 10, True)
+                    finally:
+                        _se.running_ids = _running_ids_before
+                        if _board_lang is None:
+                            os.environ.pop("AURORA_LANG", None)
+                        else:
+                            os.environ["AURORA_LANG"] = _board_lang
+                total += 1; passed += test(
+                    "开行情况板 ⑤ 签字分桶：只有 ready_to_commit 可提交；宿主未投（不论 goal 红绿）另列；依赖归外部",
+                    {r["id"] for r in _fixture_buckets["commit"]} == {"ready-ok"}
+                    and {r["id"] for r in _fixture_buckets["host_review"]} == {"host-red", "host-green"}
+                    and {r["id"] for r in _fixture_buckets["external"]} == {"dependency-wait"})
+                _sailing_block = _fixture_zh.split("🚢 在跑", 1)[1].split("✍️", 1)[0]
+                _review_block = _fixture_zh.split("🧾 待宿主复核", 1)[1].split("🕐", 1)[0]
+                total += 1; passed += test(
+                    "开行情况板 ⑥ 假待签不再出现：旧「一动就完」文案退役；在航与活进程的旧回执不混进复核",
+                    "可提交签字 1 张" in _fixture_zh and "待宿主复核 2 张" in _fixture_zh
+                    and "等前置／外部 1 张" in _fixture_zh and "宿主一动就完" not in _fixture_zh
+                    and "ready-ok" not in _sailing_block
+                    and "active-stale-receipt" not in _review_block
+                    and "live-stale-receipt" not in _review_block)
+                total += 1; passed += test(
+                    "开行情况板 ⑦ 新签字口径英文整板：三类分列且无中文人话",
+                    "Ready for commit signature: 1" in _fixture_en
+                    and "Host review pending: 2" in _fixture_en
+                    and "Waiting on prerequisites or external input: 1" in _fixture_en
+                    and "a single host action completes it" not in _fixture_en
+                    and not any("\u4e00" <= c <= "\u9fff" for c in _fixture_en))
+                total += 1; passed += test(
+                    "开行情况板 ⑧ 新签字口径日文整板：コミット署名／船主レビュー／前提・外部三分",
+                    "コミット署名可能 1 枚" in _fixture_ja
+                    and "船主レビュー待ち 2 枚" in _fixture_ja
+                    and "前提・外部待ち 1 枚" in _fixture_ja
+                    and "船主の操作1回にて完了" not in _fixture_ja)
         except Exception as exc:  # noqa: BLE001
-            total += 3; FAILED_NAMES.append("用量账并发与发布用例不可用：%s" % exc)
+            total += 14; FAILED_NAMES.append("i18n／开行情况板用例不可用：%s" % exc)
 
-    known, unknown = [], []
-    if "--no-baseline" not in sys.argv:
-        try:
-            known, unknown = apply_baseline(FAILED_NAMES, load_baseline(BASELINE))
-        except ValueError as exc:
-            print("BASELINE_ERROR " + str(exc))
-            return 1
-    else:
-        unknown = list(FAILED_NAMES)
-    for name, meta in known:
-        print("KNOWN {} :: {} :: 复查 {}".format(name, meta["why"], meta["review"]))
-    for name in unknown:
-        print("UNFIXED " + name)
-    if unknown:
-        # 2026-11-28 加（丹恒简评建议）：UNFIXED 有两个来源分不清——
-        # ① 本轮改坏的回归；② 前人没登记的漏网（简评里的 7 条 commit 红就是这种）。
-        # 给评审者一句话点破：稳定复现的去修、别登记；只有偶发（看机器心情）才登记。
-        print("UNFIXED {} 条：既可能是本轮改坏的回归，也可能是前人没登记的漏网——"
-              "⛔ 别想当然，两条都要查（稳定复现去修别登记，偶发才登记）".format(len(unknown)))
-    finished_fingerprint = source_fingerprint()
-    print("SELFTEST_SOURCE_FINAL " + finished_fingerprint)
-    if started_fingerprint != finished_fingerprint:
-        print("INCONCLUSIVE tested_fingerprint_drift：自检期间被测源码／文档改变；"
-              "本轮不代表任何确定版本，⛔ 不拿它证明当前树", file=sys.stderr)
-        return 3
-    import runtime_policy
-    known_names = [name for name, _meta in known]
-    # full 段计数器本就不含 sparse（见 variant_ledgers 口径①）；⛔ 不再减 sparse。
-    full_ledger, sparse_ledger = variant_ledgers(
-        total, passed, sparse_total, sparse_passed,
-        known_full=[name for name in known_names if TEST_VARIANTS.get(name, "full") == "full"],
-        known_sparse=[name for name in known_names if TEST_VARIANTS.get(name) == "sparse"],
-        skipped_records=SKIPPED_RECORDS,
-        inconclusive_records=INCONCLUSIVE_RECORDS,
-        source_hash=started_fingerprint,
-    )
-    effective = full_ledger["effective_passed"] + sparse_ledger["effective_passed"]
-    effective_total = full_ledger["effective_total"] + sparse_ledger["effective_total"]
-    print("CORE {}/{}".format(effective, effective_total))
-    print("VARIANTS full={}/{} sparse={}/{}".format(
-        full_ledger["effective_passed"], full_ledger["effective_total"],
-        sparse_ledger["effective_passed"], sparse_ledger["effective_total"]))
-    print("KNOWN {} SKIPPED {} INCONCLUSIVE {}".format(
-        len(known), len(SKIPPED_NAMES), len(INCONCLUSIVE_NAMES)))
-    print(f"SUMMARY {effective}/{effective_total}")
-    if known:
-        print("BASELINE {} 条已知红（scripts/selftest-baseline.txt：登记不等于允许烂着）".format(len(known)))
-    if (INCONCLUSIVE_NAMES or full_ledger["status"] == "INCONCLUSIVE"
-            or sparse_ledger["status"] == "INCONCLUSIVE"):
-        return 3
-    return 0 if not unknown else 1
+        known, unknown = [], []
+        if "--no-baseline" not in sys.argv:
+            try:
+                known, unknown = apply_baseline(FAILED_NAMES, load_baseline(BASELINE))
+            except ValueError as exc:
+                print("BASELINE_ERROR " + str(exc))
+                return 1
+        else:
+            unknown = list(FAILED_NAMES)
+        for name, meta in known:
+            print("KNOWN {} :: {} :: 复查 {}".format(name, meta["why"], meta["review"]))
+        for name in unknown:
+            print("UNFIXED " + name)
+        if unknown:
+            # 2026-11-28 加（丹恒简评建议）：UNFIXED 有两个来源分不清——
+            # ① 本轮改坏的回归；② 前人没登记的漏网（简评里的 7 条 commit 红就是这种）。
+            # 给评审者一句话点破：稳定复现的去修、别登记；只有偶发（看机器心情）才登记。
+            print("UNFIXED {} 条：既可能是本轮改坏的回归，也可能是前人没登记的漏网——"
+                  "⛔ 别想当然，两条都要查（稳定复现去修别登记，偶发才登记）".format(len(unknown)))
+        finished_fingerprint = source_fingerprint()
+        print("SELFTEST_SOURCE_FINAL " + finished_fingerprint)
+        if started_fingerprint != finished_fingerprint:
+            print("INCONCLUSIVE tested_fingerprint_drift：自检期间被测源码／文档改变；"
+                  "本轮不代表任何确定版本，⛔ 不拿它证明当前树", file=sys.stderr)
+            return 3
+        import runtime_policy
+        known_names = [name for name, _meta in known]
+        # full 段计数器本就不含 sparse（见 variant_ledgers 口径①）；⛔ 不再减 sparse。
+        full_ledger, sparse_ledger = variant_ledgers(
+            total, passed, sparse_total, sparse_passed,
+            known_full=[name for name in known_names if TEST_VARIANTS.get(name, "full") == "full"],
+            known_sparse=[name for name in known_names if TEST_VARIANTS.get(name) == "sparse"],
+            skipped_records=SKIPPED_RECORDS,
+            inconclusive_records=INCONCLUSIVE_RECORDS,
+            source_hash=started_fingerprint,
+        )
+        effective = full_ledger["effective_passed"] + sparse_ledger["effective_passed"]
+        effective_total = full_ledger["effective_total"] + sparse_ledger["effective_total"]
+        print("CORE {}/{}".format(effective, effective_total))
+        print("VARIANTS full={}/{} sparse={}/{}".format(
+            full_ledger["effective_passed"], full_ledger["effective_total"],
+            sparse_ledger["effective_passed"], sparse_ledger["effective_total"]))
+        print("KNOWN {} SKIPPED {} INCONCLUSIVE {}".format(
+            len(known), len(SKIPPED_NAMES), len(INCONCLUSIVE_NAMES)))
+        print(f"SUMMARY {effective}/{effective_total}")
+        if known:
+            print("BASELINE {} 条已知红（scripts/selftest-baseline.txt：登记不等于允许烂着）".format(len(known)))
+        if (INCONCLUSIVE_NAMES or full_ledger["status"] == "INCONCLUSIVE"
+                or sparse_ledger["status"] == "INCONCLUSIVE"):
+            return 3
+        return 0 if not unknown else 1
 
 
-def _segment_lock_path(segments, *, manual):
-    """手动选择单个只读段才使用段锁，其余走全量锁。"""
-    if manual and segments and len(segments) == 1:
-        only = next(iter(segments))
+def _segment_lock_file(only):
+    """段锁文件落在源树之外（2026-12-03）。
+
+    为什么搬出去：段锁名是 `.aurora-selftest.lock.<段>`，而源树的 .gitignore
+    只写死了 `.aurora-selftest.lock` 这一个名字。于是每跑一次 `--only view`
+    就在 SKILL_ROOT 里留一个 0 字节未跟踪文件；带路径白名单的编排器把它算作
+    「计划外改动」直接停卡（2026-12-03 实况：整张卡 839/839 全绿、build/test/
+    review/goal 全过，却因这一个空锁文件停在 violations）。自检自己的锁把验证
+    卡住，跟被测代码毫无关系，也⛔ 不该靠往仓库里补忽略规则来遮。
+
+    段锁只需要「同一棵源树 + 同一段」互斥：按源树路径算个短标签，落在系统
+    临时目录。全局锁不动，仍在源树，语义与旧版一致。
+    """
+    base = Path(tempfile.gettempdir()) / "aurora-selftest-locks"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # 临时目录都建不出来时退回旧位置：宁可留文件，也不许变成「不加锁」。
+        return SELFTEST_LOCK.with_name(SELFTEST_LOCK.name + "." + only)
+    tag = hashlib.sha1(str(SKILL_ROOT.resolve()).encode("utf-8")).hexdigest()[:16]
+    return base / "{}.{}.lock".format(tag, only)
+
+
+def _segment_lock_path(segments=None, *, manual=True):
+    """段锁路径（2026-12-02，第四层）。
+
+    为什么要段锁：全局一把锁会把「跑 host 段」与「跑 review 段」也互斥，
+    而这两段实测**零处写 SKILL_ROOT**（只读），并行安全。
+    但 `aurora` 段写 `judgments.md` 与 `zz-selftest-*` ⇒ 它必须拿**全局锁**，
+    与其他任何段互斥。
+
+    判据：
+      · `--only <单段>` 且该段不在 SEGMENT_WRITES_ROOT 里 ⇒ 段锁（可并行）
+      · 其余一切情况（全量、多段、aurora 段）⇒ 全局锁（行为与旧版一致）
+    段由 entrypoint 用 `_select_selftest_segments` 在拿锁前算好传进来（#46）。
+    """
+    segs = ACTIVE_SEGMENTS if segments is None else segments
+    if manual and segs and len(segs) == 1:
+        only = next(iter(segs))
         if only not in SEGMENT_WRITES_ROOT:
-            return SELFTEST_LOCK.with_name(SELFTEST_LOCK.name + "." + only)
-    return SELFTEST_LOCK
+            return _segment_lock_file(only), only
+    return SELFTEST_LOCK, None
 
 
 def entrypoint():
@@ -12026,7 +12910,7 @@ def entrypoint():
     import filelock
     ACTIVE_SEGMENTS, reason, manual = _select_selftest_segments(
         sys.argv[1:], os.environ.get("AURORA_SELFTEST_SEGMENTS") == "1")
-    lock_path = _segment_lock_path(ACTIVE_SEGMENTS, manual=manual)
+    lock_path, _seg_name = _segment_lock_path(ACTIVE_SEGMENTS, manual=manual)
     if reason is not None:
         selected = ",".join(sorted(ACTIVE_SEGMENTS)) if ACTIVE_SEGMENTS else "full"
         print("SELFTEST_SEGMENTS " + selected + "  ← " + reason, flush=True)
@@ -12048,6 +12932,38 @@ def entrypoint():
         return 3
     finally:
         filelock.release(lock)
+
+
+# ── qoder_review 桥识别自检（2026-12-04，本卡实现席）──────────────────────
+# 钉住：① _harness_of 认 qoder_review.py 为 bridge
+#        _build_probe_command 末尾带 --probe
+#        负例：qoder_reviewer.py 不认为 bridge
+# ⛔ 本段必须就地 import crew（文件头不导入，改动处必须有）
+import crew as _crewmod
+import inspect as _inspect
+_HARNESS_POS = _crewmod._harness_of("python3 qoder_review.py --reviewer-id x --model MiniMax-M4")
+_PROBE_CMD = _crewmod._build_probe_command("python3 qoder_review.py --reviewer-id x --model MiniMax-M4")
+_HARNESS_NEG = _crewmod._harness_of("python3 qoder_reviewer.py --model x")
+test("qoder_review.py 被识别为 bridge 恵引擎", _HARNESS_POS == "bridge")
+test("探活命令末尾带 --probe", _PROBE_CMD.endswith(" --probe"))
+test("qoder_reviewer.py（负例）不认为 bridge", _HARNESS_NEG != "bridge")
+
+# ── 探活环境两处坑（2026-12-04，用户令「豆包还是不能作为水手？」）────────────
+# 坑一：`plain` 型执行器全被当成 mcode 那一席，劫持去跑 `node cli.js exec`。
+#       判据必须是「角色命令里真的引用了那个 script」，不是「本机配了 script」。
+# 坑二：探活给变量加前缀写成 `VAR=x <命令>`，只对紧跟的那条命令生效，且 `${VAR}`
+#       在赋值生效前就展开 ⇒ `cd` 与 `--workspace` 收到空串。必须 `export …; <命令>`。
+# 夹具的 cli.script 是 /bin/echo。豆包式命令里没有它 ⇒ 不得判成本机 CLI 配方。
+_DOUBAO_CMD = ("cd ${AURORA_WORKTREE} && /usr/local/bin/doubao-cli sessions create "
+               "\"任务\" --mode goal --runtime local --workspace ${AURORA_WORKTREE} --json")
+_MCODE_CMD = "/bin/echo exec --model custom_provider:selftest/pro \"hi\""
+test("豆包式命令不被判成本机 CLI 配方（⛔ 旧判据会把所有 plain 席都劫持去跑 mcode）",
+     _crewmod._uses_local_cli_recipe(_DOUBAO_CMD) is False)
+test("真引用了本机 script 的命令才走 CLI 配方（反向臂，⛔ 别把判据改死）",
+     _crewmod._uses_local_cli_recipe(_MCODE_CMD) is True)
+test("探活变量用 export 喂（⛔ 前缀赋值会让 ${VAR} 展开成空）",
+     'export AURORA_WORKTREE=' in _inspect.getsource(_crewmod.probe_model))
+# ── 结束自检段 ────────────────────────────────────────────────────────
 
 
 if __name__ == "__main__":

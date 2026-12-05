@@ -56,6 +56,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -284,21 +285,62 @@ def missing_roles(crew: dict | None) -> list[str]:
 
 
 def _first_token(command: str) -> str:
-    """按 shell 引号和转义读取可执行文件名，略过前置的环境变量赋值。
+    """按 shell 引号和转义读取**真正要跑的可执行文件**，跳过前置包装。
 
     2026-11-25 修：relay 命令形如 `AUR_PROMPT="含空格与 $PWD 的长串" python3 -c '...'`。
     旧版 `cmd.split()` 会把引号串拆碎，`$PWD` 被当首词 ⇒ 判「找不到可执行文件」。
     2026-12-03：改走 shlex，装到带空格的目录（`Application Support`）也能认出来。
+    2026-12-04 修（真事故）：只剥 `VAR=…` 不够。装具命令为了钉住工作区写成
+    `cd ${AURORA_WORKTREE} && /opt/homebrew/bin/opencode run …`，`cd` 是 shell 内建，
+    于是 exe 被读成 `cd`（主仓里根本不存在），探活恒判 false、整条水手席被拦在发船前。
+    现在按 shell 语义跳过前置包装：`VAR=…`、`cd …`、`env`、`timeout`／`gtimeout`、
+    `nohup`／`exec`／`command`／`time`／`builtin`，剥完再取首词。
     """
     words = shlex.shlex(command or "", posix=True)
     words.whitespace_split = True
     words.commenters = ""
     try:
-        for word in words:
-            if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word):
-                return word
+        tokens = list(words)
     except ValueError:  # 命令名前的引号或转义不完整
         return ""
+    sep = {"&&", "||", ";", "&", "|"}
+    i, n = 0, len(tokens)
+    while i < n:
+        word = tokens[i]
+        if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word):
+            i += 1
+            continue
+        if word in ("nohup", "exec", "command", "time", "builtin"):
+            i += 1
+            continue
+        if word == "env":
+            i += 1
+            while i < n and (re.match(r"[A-Za-z_][A-Za-z0-9_]*=", tokens[i])
+                             or tokens[i].startswith("-")):
+                # `env -u NAME` / `env --unset=NAME` 这类带值的开关要多吞一格
+                if tokens[i] in ("-u", "-C", "--unset", "--chdir"):
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if word in ("timeout", "gtimeout"):
+            i += 1
+            while i < n and tokens[i].startswith("-"):
+                if tokens[i] in ("-s", "-k", "--signal", "--kill-after"):
+                    i += 2
+                else:
+                    i += 1
+            if i < n:      # 时长
+                i += 1
+            continue
+        if word == "cd":
+            i += 1
+            while i < n and tokens[i] not in sep:
+                i += 1
+            if i < n:      # 跳过 && / ; 之类分隔符
+                i += 1
+            continue
+        return word
     return ""
 
 
@@ -354,7 +396,22 @@ def probe_role(slot: dict) -> dict:
     # ② 模型级探活（仅在角色声明了 model 时）
     declared = (slot or {}).get("model") or None
     if declared:
-        declared = dict(declared)
+        # 2026-12-05 修：`model` 允许两种写法——dict {"provider","model"}（探活能核落档），
+        # 或裸字符串 "wb/hy4flash-free"（人手写 crew.json 时最自然的写法）。
+        # 旧代码直接 `dict(declared)`，遇到字符串抛 ValueError，整个探活线程炸掉，
+        # 界面只显示「探活线程炸了」——人以为是通道坏了，其实是配置形状没设防。
+        # ⛔ 字符串不猜 provider：拆不出 provider 就如实说「核不了落档」，不假装核过。
+        if isinstance(declared, str):
+            _raw = declared.strip()
+            _prov, _, _mod = _raw.partition("/")
+            if _mod:
+                declared = {"provider": _prov, "model": _mod}
+            else:
+                declared = {"provider": "", "model": _raw}
+        elif isinstance(declared, dict):
+            declared = dict(declared)
+        else:
+            declared = {"provider": "", "model": str(declared)}
         declared["_role"] = str((slot or {}).get("role") or "")
         model_result = probe_model(command, declared)
         result["model"] = model_result
@@ -637,8 +694,21 @@ def _harness_of(command: str) -> str:
     if "AUR_GUI=1" in cmd:
         # GUI 席：一席一会话，档位在界面里选；判据只看环境变量前缀。
         return "doubao_gui"
-    if "review_bridge.py" in cmd or "host_seat.py" in cmd:
-        # 评审桥／宿主席：命令本身是桥，落档由桥打印 `__AUR_LANDING__`。
+    # 桥名单按**词**比，不按子串比（2026-12-04，aurora-qoder-review-harness-p1-p2 实现席）。
+    # 子串比会把 `qoder_reviewer.py`（多一个 er）也认成桥——名字像不等于同一个脚本，
+    # 认错了就等于让一个不存在的桥去签落档。切词后逐个比，负例自然不中。
+    # 按 basename 比：命令里可能是绝对路径（`/Users/x/.aurora/bin/oc_sailor.py`），
+    # 切词后 token 是整条路径，直接比文件名会漏。取最后一段再比。
+    _tokens = {t.rsplit("/", 1)[-1] for t in re.split(r"[\s;&|]+", cmd) if t}
+    if _tokens & {"review_bridge.py", "host_seat.py", "oc_review.py",
+                  "qoder_review.py", "oc_sailor.py", "wb_sailor.py",
+                  "wb_review.py"}:
+        # 评审桥／宿主席／水手桥：命令本身是桥，落档由桥打印 `__AUR_LANDING__`。
+        # 2026-12-04 加 oc_sailor.py：opencode 那批免费档（nemotron 等）有手能写，
+        # 但命令形状与 qoder2／豆包都不同，只能走桥；桥自己打落档标记。
+        # 2026-12-05 加 wb_sailor.py：wb 直连 SSE（绕开 oc run 挂死）。同形——桥自己
+        # 2026-12-05 加 wb_review.py：评审侧同一条直连路（qoder 403、relay URLError 时兜底）。
+        # 打 `__AUR_LANDING__`，落档由桥代做（直连模型没有手）。
         return "bridge"
     # 直发端点：只认本机配置里出现过的主机/端口（仓里不写 8993／8994 这类指纹）。
     relay = str(channels.cli_spec().get("relay") or "")
@@ -707,6 +777,16 @@ def _landing_from_output(harness: str, output: str) -> tuple[str, str, bool]:
                 return (str(obj.get("provider") or default_provider),
                         str(obj.get("model") or ""), True)
         return "", "", False
+
+    if harness == "opencode":
+        # opencode 的正文是给人看的，不带结构化回执；它把**实际**模型打在一行
+        # `> build · <model>` 上（实测 2026-12-04：`> build · nemotron-3.5-lightning-free`）。
+        # 只认这一行——⛔ 不把「命令里写了 --model」当成「落档核到了」。
+        for line in reversed(text.splitlines()):
+            m = re.match(r"^\s*>\s*build\s*[·•]\s*(\S+)\s*$", line.strip())
+            if m:
+                return "opencode", m.group(1), True
+        return "opencode", "", bool(text.strip())
 
     if kind == "json_snapshot":
         payload = _extract_json(text)
@@ -780,6 +860,29 @@ def _probe_cli(declared: dict, timeout: int) -> dict:
                        f"（回话「{text.splitlines()[0][:20]}」），但「落档对不对」不能自证")}
 
 
+def _uses_local_cli_recipe(command: str) -> bool:
+    """这条命令是不是**本机 CLI 席**（mcode 那一套 `node <script> exec`）的配方。
+
+    2026-12-04 修（用户令「豆包还是不能作为水手？」）：旧判据是「kind==plain 且本机配了
+    cli.script 就走 _probe_cli」。它把**所有** plain 型执行器都当成 mcode 那一席，于是
+    豆包（doubao-cli，也是 plain）被劫持去跑 `node cli.js exec`，报的是 mcode 的错
+    （rc=4 npm rebuild），豆包自己的命令一次都没被执行 ⇒ 好席被判死。
+
+    ⛔ 判据必须是「这条命令里真的引用了那个 script／解释器」，不是「本机配了 script」——
+    后者是本机配置，不是这一席的命令。抽成独立函数是为了自检能直接钉它（自检用夹具
+    通道，读不到使用者本机的 harness 表）。
+    """
+    cmd = command or ""
+    spec = channels.cli_spec()
+    script = str(spec.get("script") or "")
+    node = str(spec.get("node") or "")
+    if not script and not node:
+        return False
+    if script and (script in cmd or os.path.basename(script) in cmd):
+        return True
+    return bool(node) and node in cmd
+
+
 def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
     """真跑一次，比对回执里的落档模型与声明是否一致。
 
@@ -794,7 +897,7 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
         return {"ok": False, "reason": "model 声明缺 provider 或 model"}
 
     harness = _harness_of(command)
-    if _kind_of(harness) == "plain" and channels.cli_spec().get("script"):
+    if _kind_of(harness) == "plain" and _uses_local_cli_recipe(command):
         # 1.30.41：本机 CLI 席不再「一律判不可用」。2026-11-27 实测，经本机 OAuth 桥
         # （:8994，吃桌面 App 的额度）配成 custom provider 之后，
         # `node cli.js exec --model <本机 provider 前缀>/<模型>` 能真派活；
@@ -819,6 +922,18 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
     cmd = _build_probe_command(command)
     if cmd is None:
         return {"ok": False, "reason": "无法从角色命令构造探活命令（找不到可替换的任务串）"}
+
+    # 2026-12-04：装具命令为了钉工作区会写 `cd ${AURORA_WORKTREE}`。探活是独立进程，
+    # 没人在它前面导出这些变量 ⇒ `cd` 到空路径、零输出、好席被判死。给一个一次性草稿
+    # 目录把变量喂上，⛔ 不去改命令本身（探活必须走和真跑同一条命令）。
+    # 2026-12-04 二次修（用户令「豆包还是不能作为水手？」）：旧写法是
+    # `VAR="x" VAR2="y" <命令>`——那是**只对紧跟的那一条命令生效**的临时赋值，
+    # 而且 `${VAR}` 在赋值生效之前就被 shell 展开 ⇒ `cd` 与 `--workspace` 都收到空串，
+    # 豆包直接报 `--workspace requires a directory path`。改成 `export …; <命令>`，
+    # 变量才是真 shell 变量，`${AURORA_WORKTREE}` 在命令任意位置都能展开。
+    _scratch = tempfile.mkdtemp(prefix="aurora-probe-")
+    cmd = (f'export AURORA_WORKTREE="{_scratch}" AURORA_REPO="{_scratch}" '
+           f'AURORA_TASK_ID="probe"; ' + cmd)
 
     tag = (str(declared.get("_role") or "").strip() or "?")
     _say(f"[{tag}] 探活 {harness} {expect_provider}/{expect_model}（最多 {timeout}s，边跑边报）")
@@ -942,7 +1057,10 @@ def _build_probe_command(command: str) -> str | None:
         # 最长的那个就是任务串
         start, end = max(spans, key=lambda se: se[1] - se[0])
         rebuilt = cmd[:start] + f'"{PROBE_PROMPT}"' + cmd[end:]
-        if "--json" not in rebuilt:
+        # `--json` 只给吃它的执行器（json_cli／json_snapshot 已在上面各自分支处理）。
+        # marked／plain 型（qoder2、qoder、豆包）不认这个开关：qoder2 实测直接
+        # `error: unknown option '--json'`、零正文 ⇒ 探活判「无输出」把好席判死。
+        if _kind_of(harness) in ("json_cli", "json_snapshot") and "--json" not in rebuilt:
             rebuilt += " --json"
         if "< /dev/null" not in rebuilt and "</dev/null" not in rebuilt:
             rebuilt += " < /dev/null"
@@ -1132,6 +1250,24 @@ def probe_cached(crew: dict | None, ttl_seconds: int = 900, repo: Path | None = 
     return result, False
 
 
+def reviewer_id_in_command(command: str) -> str:
+    """从命令里抠 `--reviewer-id <id>` / `--reviewer-id=<id>`；没有就返回空串。
+
+    为什么以命令为准：票面 reviewer_id 是命令里的那段 JSON 自报的，
+    注册值必须与它同源，⛔ 不能靠上一次留下的字段。
+    """
+    try:
+        args = shlex.split(str(command or ""))
+    except ValueError:
+        return ""
+    for index, arg in enumerate(args):
+        if arg == "--reviewer-id" and index + 1 < len(args):
+            return args[index + 1].strip()
+        if arg.startswith("--reviewer-id="):
+            return arg.split("=", 1)[1].strip()
+    return ""
+
+
 def rotate_on_assign(slot: dict, new_command: str, new_model: dict | None = None) -> dict:
     """换首选时旧首选自动降为 fallback[0]，旧 fallback 顺位后移（2026-11-29 教师令）。
 
@@ -1171,6 +1307,15 @@ def rotate_on_assign(slot: dict, new_command: str, new_model: dict | None = None
     if new_model:
         slot["model"] = dict(new_model)
     slot["fallback"] = dedup[:FALLBACK_CAP]
+    # reviewer_id 跟着命令走（2026-12-04）。教训（61203NE）：换了命令里的 --reviewer-id，
+    # 但 slot 里旧 id 没动，落卡时旧 id 优先 ⇒ 票面自报新 id、注册仍是旧 id ⇒
+    # review_invalid，白烧一轮。这里改成：命令声明了就刷新；没声明就清空，
+    # 落卡时再从命令里解析（⛔ 不拿上一次的 id 当这次的口径）。
+    declared = reviewer_id_in_command(new_command)
+    if declared:
+        slot["reviewer_id"] = declared
+    elif slot.get("reviewer_id"):
+        slot.pop("reviewer_id", None)
     return slot
 
 
@@ -1520,21 +1665,15 @@ def apply_to_task(crew: dict, task: dict) -> dict:
                         reviewer_ids.append(declared.strip() if isinstance(declared, str) and declared.strip()
                                             else role + "-host")
                         continue
-                    declared = slot.get("reviewer_id")
-                    reviewer_id = declared.strip() if isinstance(declared, str) else ""
+                    # 顺序反过来（2026-12-04）：**命令里声明的优先**，slot 里的是兜底。
+                    # 票面 reviewer_id 是命令那段 JSON 自报的，注册值必须与它同源；
+                    # 旧版让 slot 优先，换席后旧 id 压住新命令 ⇒ review_invalid（61203NE 实测）。
+                    reviewer_id = reviewer_id_in_command(slot.get("command") or "")
                     if not reviewer_id:
-                        try:
-                            args = shlex.split(str(slot.get("command") or ""))
-                        except ValueError:
-                            args = []
+                        declared = slot.get("reviewer_id")
+                        reviewer_id = declared.strip() if isinstance(declared, str) else ""
+                    if not reviewer_id:
                         reviewer_id = role
-                        for index, arg in enumerate(args):
-                            if arg == "--reviewer-id" and index + 1 < len(args):
-                                reviewer_id = args[index + 1]
-                                break
-                            if arg.startswith("--reviewer-id="):
-                                reviewer_id = arg.split("=", 1)[1]
-                                break
                     reviewer_ids.append(reviewer_id)
                 task["reviewer_ids"] = reviewer_ids
             filled.append("review_commands")
