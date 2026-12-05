@@ -1,6 +1,6 @@
 # Tianmingdu Aurora
 
-> 🔴 **Beta | 1.35.4-beta, with unreleased changes still accumulating | Known bugs — do not treat as stable.**
+> 🔴 **Beta | 1.35.5-beta | Known bugs — do not treat as stable.**
 > This release folds the "sailing discipline" into the engine and is being validated on the author's own machines first. The main chain (worktree → implement → build/test → dual review → stop at `ready_to_commit`) works,
 > but edge cases are still shaking out — notably sparse checkout, preemption when several overnight runs share one host, and **review channels going entirely unavailable** (exhausted quota / 403 paywall): a broken channel surfaces as `review_quorum_not_reached` even though the work was already done, and the remedy is switching seats or waiting for the reset, ⛔ not treating the artifact as unqualified.
 > Before pointing it at your real repository: run one full chain in a scratch repo (`aurora status` → `aurora run --task`) and confirm the sign-off gate and receipts behave as you expect.

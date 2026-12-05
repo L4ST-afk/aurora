@@ -22,7 +22,7 @@ from typing import Optional
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STORE = ".aurora"
-VERSION = "1.35.3"
+VERSION = "1.35.5"
 
 # 跨平台文件锁（2026-11-24 加）：同目录模块，直接按路径导入，⛔ 不依赖包结构。
 sys.path.insert(0, str(Path(__file__).resolve().parent))

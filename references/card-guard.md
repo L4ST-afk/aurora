@@ -15,4 +15,4 @@
 
 `intake` 撞已存在非 pending id 时复述**同一套话术**（不再只说「已在库」），且 `--force` 对它无效。
 三状态写面表、supersede 命名、撞号处置四步（发现→`codes --fix`→`codes` 复扫→CHANGELOG 留痕）
-见 [references/card-lifecycle.md](references/card-lifecycle.md)。
+见 [references/card-lifecycle.md](card-lifecycle.md)。
