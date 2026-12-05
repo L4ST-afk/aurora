@@ -1,8 +1,8 @@
 # Tianmingdu Aurora
 
-> 🔴 **Beta | 1.35.3-beta | Known bugs — do not treat as stable.**
+> 🔴 **Beta | 1.35.4-beta, with unreleased changes still accumulating | Known bugs — do not treat as stable.**
 > This release folds the "sailing discipline" into the engine and is being validated on the author's own machines first. The main chain (worktree → implement → build/test → dual review → stop at `ready_to_commit`) works,
-> but edge cases are still shaking out — notably sparse checkout, review-channel degradation, and preemption when several overnight runs share one host.
+> but edge cases are still shaking out — notably sparse checkout, preemption when several overnight runs share one host, and **review channels going entirely unavailable** (exhausted quota / 403 paywall): a broken channel surfaces as `review_quorum_not_reached` even though the work was already done, and the remedy is switching seats or waiting for the reset, ⛔ not treating the artifact as unqualified.
 > Before pointing it at your real repository: run one full chain in a scratch repo (`aurora status` → `aurora run --task`) and confirm the sign-off gate and receipts behave as you expect.
 > Issues are welcome. We would rather publish slowly than pretend this is stable.
 
@@ -59,6 +59,7 @@ Rules that keep this honest:
 - **Preflight check (reject before spending)**: Incomplete cards that can "never become ready"—such as missing implement/build/test or empty `review_commands`—are rejected (`preflight_refused`) **before creating a worktree or launching the sailor**, with every refusal carrying a `fix:` remedy. A `goal` without `goal_check` is not rejected, only logged as a `goal_without_check` warning; `approval_policy: "none"` is an explicit exemption.
 - **Append-only ledger**: Every command is written to `evidence/ledger.jsonl` (`source: live` + `counts_toward_ready`); `receipt.fingerprint` computes a sha256 prefix over actual worktree changes and untracked file contents—a fingerprint of the content under test, not an easily forged commit hash.
 - **Dawn manual gate**: Does not merge or push by default; the final `commit` must be confirmed on an interactive terminal (non-interactive environments must explicitly set `AURORA_MANUAL_COMMIT=1`).
+- **"Commit" means landing in the source of truth**: `committed` only means the commit reached the task branch; landing is shown by `landed: true`. There is exactly one criterion — the commit is visible in the source repo's `git log`. With a dirty index, someone else's uncommitted changes to the same file, or a conflict, the commit still succeeds but does **not** land; the branch is kept as-is and `aurora land --task <id>` can finish the job later.
 - **Usage ledger (per-call accounting)**: Every model call appends one row to `evidence/usage.jsonl`—purpose (implement/fix/review/organize/probe), model, input/output tokens kept apart, cost fixed at write time, and a missing price recorded as **unpriced** rather than guessed as `0`. `scripts/usage_ledger.py` writes atomically (temp file + rename, never a half row) and can reconcile; a deliberately dropped row must make the total disagree. See `references/usage-ledger.md`. *(per aurora-cost-proof-p1)*
 - **Deterministic fake model**: `scripts/fake_model.py` derives its reply only from `sha256(prompt, model)`—same input, same output and same tool-call sequence; it never reads the clock or a random source. Every reply is double-marked `fake: true` / `model.fake` and **must not** enter real card artifacts or evidence as if it were a real reading. Real git, subprocess and filesystem operations still run for real. *(per aurora-cost-proof-p1)*
 
@@ -71,6 +72,12 @@ Roles in the system are concrete external commands (Command), not merely model n
 | **Sailor (implementer)** | `implement_command` / `fix_command` | Round 1 implementation; Round 2+ fixes with failure context |
 | **Captain (lead reviewer)** | `review_commands` | Routine voyage code and outcome review; holds the passing vote |
 | **Mate / second mate (disagreement seats)** | `panel_commands` (≤3 seats) | **No passing vote**; intervenes for re-check only when the disagreement gate triggers |
+
+All four roles are **external commands**, not model names: the engine only dispatches them and reads the landing record from their receipts. Their defaults live in the **global crew config** `~/.config/aurora/crew.json` (one shared copy, deliberately ⛔ not kept inside the repository); the same-named card fields are **override entries only** — leave them empty when authoring a card, and fill them only when the user explicitly names a role for that card. Change the config with `aurora crew assign` (it understands casual phrasings like "captain uses X, mate whatever"), which probes each seat before writing; `aurora crew probe` re-checks all four seats on demand.
+
+A review seat may be **the host itself**: `--captain-host` / `--mate-host` / `--second-mate-host` make that seat run `host_seat.py`, which never decides for you — it only checks whether `evidence/host-verdict.json` carries a signature from the current host, and abstains (waits, without blocking fixes) when nobody has signed. A review seat ⛔ cannot be configured to run nothing: that would make `reviews_pass` permanently false and `ready` unreachable. When two or more review seats are both host-signed the CLI emits a soft reminder — legitimate, but it collapses independent cross-checking into a single human and dilutes disagreement signal (warn only, never blocks).
+
+**Probing verifies "the channel is up and the landing record matches" — not remaining quota.** Bridge-style channels still print a landing line when they return 403, so `probe_model` scans the body for hard channel faults (403 / quota / retired model) before calling a seat usable, and reports it unusable on a hit. ⛔ Do not read a green tick from `crew probe` as "this card will definitely run" — a real run can still hit an exhausted quota, which is not an implementation failure: switch seats or wait for the reset.
 
 - **L0 · In-card self-iteration**: `max_attempts` is a real closed loop that includes review and goal checks in the cycle. Round 1 runs `implement_command`, and each subsequent round runs `fix_command`; each round runs build then test, proceeding to review and `goal_check` only if both pass (no point running review when tests are already red—save spend first), recording each round in `attempts[]`. Without `fix_command`, there is only 1 attempt rather than spinning on the same code.
 - **L1 · Disagreement gate**: Escalates to the review panel only when one of three computable contradiction signals occurs:
@@ -150,7 +157,9 @@ The three older tiers keep byte-identical behaviour (`tests/fixtures/review_verd
                   └─ human reply provided ⇒ inject $AURORA_REPLY
 ```
 
-Landing in `stuck` is not failure: the receipt includes `resume_kind` (`fix_card` / `awaiting_budget` / `rework` / `awaiting_panel` / `unknown`) and `waiting_on` (who/what it is waiting on). `cancelled` can be entered from any state.
+Landing in `stuck` is not failure: the receipt includes `resume_kind` (`fix_card` / `awaiting_budget` / `awaiting_channel` / `awaiting_lane` / `awaiting_host` / `awaiting_panel` / `awaiting_agent` / `rework` / `unknown`) and `waiting_on` (who/what it is waiting on). `cancelled` can be entered from any state.
+
+`awaiting_channel` means a **channel fault, not an implementation failure**: this round produced zero worktree changes and the error matched the channel-fault signature table (403 / quota / retired model / CDP not running), so the implementer never entered the arena — such stops record `budget_consumed: false` and ⛔ do not consume an attempt. The remedy is to repair the channel (re-login / switch model tier / `crew assign` a different seat) and then `run --resume`; **do not edit the code**. Three consecutive zero-change runs plus a signature hit escalate to `channel_fault_persistent` and moor the ship instead of spinning.
 
 ## Getting Underway
 

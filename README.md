@@ -1,8 +1,9 @@
 # 天明渡Aurora
 
-> 🔴 **beta 版｜1.35.3-beta｜有已知缺陷，勿当稳定版用。**
+> 🔴 **beta 版｜1.35.4-beta 之后仍在未发版累积｜有已知缺陷，勿当稳定版用。**
 > 这一版把「开航纪律」补进引擎，先在自用机器上打标验证：主链（建 worktree → 实现 → 构建测试 → 双评审 → 停 `ready_to_commit`）可跑，
-> 但边界情形仍有未收敛的 bug——尤其稀疏检出、评审通道降级、以及并发多趟夜航时的抢占判定。
+> 但边界情形仍有未收敛的 bug——尤其稀疏检出、并发多趟夜航时的抢占判定，以及**评审通道会整条不可用**（额度耗尽／403 付费墙）：
+> 通道坏了表现为 `review_quorum_not_reached` 而活其实早干完了，处置是换席或等重置，⛔ 不是产物不合格。
 > 用在你的真实仓之前：先在临时仓跑一趟 `aurora status` → `aurora run --task` 全链，确认签字门与回执符合预期。
 > 踩到问题欢迎开 issue；我们宁可慢一点公开，也不假装它是稳定的。
 
@@ -18,6 +19,11 @@
 > 天明十六铺，东海已渡港。
 
 **一句话定位**：受控工程任务的可恢复长程执行工位——夜里跨会话继续实现、测试、修复和审查，每趟停在 `ready_to_commit` 等你签字。约束来自你写在卡上的验收命令与人工 commit 门，而不是模型自觉。签字后默认提交并接入本地正本；⛔ 不自动提交、不 push、不远端 merge。
+
+> **「提交」＝进正本**：`committed` 只说明提交到了任务分支；落地看 `landed: true`。
+> 判据只有一个——正本 `git log` 里能看到。暂存区脏／同文件有他人未提交改动／冲突三种
+> 情形下提交仍成功但**不接入**，分支原样保留，可 `aurora land --task <id>` 续
+> （详见 [card-fields.md](references/card-fields.md)「提交口径」）。
 
 **三句话看懂它**：
 
@@ -60,6 +66,23 @@
 | **水手（执行）** | `implement_command` / `fix_command` | 第 1 轮实现；第 2 轮起带报错现场修复。默认留空并继承全局，用户明确点名本卡角色才覆盖 |
 | **船长（主评审）** | `review_commands` | 常规航次的代码与结果审查，拥有通过权 |
 | **大副 / 二副（分歧席）** | `panel_commands`（≤3 席） | **无通过权**，仅在触发分歧闸时介入复核 |
+
+四个角色都是**外部命令**，不是模型名：引擎只负责把它们派出去、读回执里的落档。
+角色与命令的默认值来自**全局船员配置** `~/.config/aurora/crew.json`（全局共用一份，
+⛔ 不跟着仓走），卡上同名字段只是**覆盖入口**——写卡时默认留空，用户明确点名本卡用
+某角色才填。改配置走 `aurora crew assign`（支持「船长用 X、大副随便」这类随口说法），
+落盘前自动探活；`aurora crew probe` 单独复核四席是否都活着。
+
+评审席可以是**宿主**本人：`--captain-host` / `--mate-host` / `--second-mate-host` 让该席
+跑 `host_seat.py`，它不替人判、只看 `evidence/host-verdict.json` 有没有当前宿主的签字，
+没签就 abstain（等，不阻塞修复）。评审席⛔ 不能设成「什么都不跑」——那样 `reviews_pass`
+恒 False，`ready` 永不成立。评审席 ≥2 席同为宿主时 CLI 会软提醒一句：机制上合法，但
+独立互核被折叠成单点人工，分歧信号被稀释（只报不拦）。
+
+**探活只核「通道在、落档对」，不核额度。** 桥类通道报 403 时仍会打落档行，所以
+`probe_model` 在判可用之前先扫一遍正文有没有通道级硬错（403／额度／模型下线）；
+命中就报不可用。⛔ 别把 `crew probe` 的绿勾读成「这张卡发上去一定能跑」——真跑仍可能
+撞额度，那不是实现失败，换席或等重置。
 
 - **L0 · 卡内自迭代**：`max_attempts` 是真实闭环，评审与目标也在循环里。首轮跑 `implement_command`，其后每轮交 `fix_command`；每轮先 build＋test，都过了才跑评审与 `goal_check`（测试就红时评审没意义，先省钱），逐轮记入 `attempts[]`。没配 `fix_command` 就只有 1 次机会，不拿同一份代码空转。
 - **L1 · 分歧闸（Split Gate）**：仅当出现三种可计算的矛盾信号时升级评审席：
@@ -141,7 +164,9 @@ $$
                   └─ 人给了答复 ⇒ 注入 $AURORA_REPLY
 ```
 
-停 `stuck` 不等于失败：回执带 `resume_kind`（`fix_card`／`awaiting_budget`／`rework`／`awaiting_panel`／`unknown`）与 `waiting_on`（在等谁做什么）。`cancelled` 可从任意状态进入。
+停 `stuck` 不等于失败：回执带 `resume_kind`（`fix_card`／`awaiting_budget`／`awaiting_channel`／`awaiting_lane`／`awaiting_host`／`awaiting_panel`／`awaiting_agent`／`rework`／`unknown`）与 `waiting_on`（在等谁做什么）。`cancelled` 可从任意状态进入。
+
+`awaiting_channel` 是**通道故障，不是实现失败**：本轮 worktree 零改动＋报错命中通道故障签名表（403／额度／模型下线／CDP 没起），实现器根本没进场——这类停因记 `budget_consumed: false`、⛔ 不消耗 attempt。修法是修通道（重新登录／换模型档／`crew assign` 换一席）再 `run --resume`，**别去改代码**；连续 3 次零改动＋签名命中会升级成 `channel_fault_persistent` 停船，不再空转。
 
 ## 起航接入
 
