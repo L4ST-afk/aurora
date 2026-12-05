@@ -75,7 +75,7 @@ python3 scripts/status_emoji.py --full     # 要看全量卡名；--limit N 控�
 
 **回收判据（2026-12-04）**：`clean --report` 只看三件，顺序固定——① 有没有活引用（在航段的卡、命令里带该树路径的进程）② 卡还在不在（无 `task.json` 即无主）③ 卡是不是终态（`committed`／`cancelled`）。⛔ 不按天数判：停了三周的 `stuck` 卡，树里就是它卡住的现场。`--reap` 默认干跑，`--yes` 且交互终端才动盘；脏树先 `add -A` 后 `diff --cached --binary HEAD` 存 `.aurora/archives/<id>.patch`（含未跟踪文件，可 `git apply` 还原）再把树清干净走常规回收，⛔ 靠 `--force` 丢证据。每次回收落一行 `.aurora/reap.jsonl`；`status --json` 的 `reclaimable` 给概览。
 
-**判据层验证闸（1.25.0）**：`verify-lite` 校验「判据层快照」这类仓库——它自己按规矩不放运行层代码，所以验证器住在本 skill，校验对象用 `--repo` 指过去。七道机判闸：五段结构、原编号与风险等级、卷首计数、README 声明总量、中英目录表逐卷条数、外发指纹扫描、中英同步。全绿 rc=0，任一漂移逐条点名。
+**判据层验证闸（1.25.0）**：`verify-lite` 校验「判据层快照」这类仓库——它自己按规矩不放运行层代码，所以验证器住在本 skill，校验对象用 `--repo` 指过去。七道机判闸：四段结构（正文含可反查指纹者另须「脱敏说明」）、原编号与风险等级、卷首计数、README 声明总量、中英目录表逐卷条数、外发指纹扫描、中英同步。全绿 rc=0，任一漂移逐条点名。
 ⛔ 只报不改——它不替你修文档。验证器自身可证伪：selftest 的 G 批逐闸注入漂移，确认每道闸真会红。
 
 **从 agy-swarm-forge 借鉴的两级有界验证**（2026-12-04 加）：
@@ -86,7 +86,7 @@ python3 scripts/status_emoji.py --full     # 要看全量卡名；--limit N 控�
 
 两级共同点：⛔ 均不替作者修文档/代码；⛔ 均只报不改；⛔ 均有自身 selftest（inject drift → 确认每道闸真会红）。
 
-**通用 skill 体检入口（1.26.0）**：`verify-skill` 体检**普通 skill 目录**——外发、打包、交给别人之前，先知道「到了别人机器上会不会坏」。它把 `--repo` 指向的目录转给 同族体检器的 `scripts/delivery_check.py` 的八项交付面（P1 触发面／P3 链可达／P4 自检可跑／P6 无凭据／P7 无宿主残留／P8 说明自足／P9 无捆绑资产／P10 无过程件），判据一行不复制、仍归体检器（写代码的不批自己）。
+**通用 skill 体检入口（1.26.0）**：`verify-skill` 体检**普通 skill 目录**——外发、打包、交给别人之前，先知道「到了别人机器上会不会坏」。它把 `--repo` 指向的目录转给同族体检器的 `scripts/delivery_check.py` 的八项交付面（P1 触发面／P3 链可达／P4 自检可跑／P6 无凭据／P7 无宿主残留／P8 说明自足／P9 无捆绑资产／P10 无过程件），判据一行不复制、仍归体检器（写代码的不批自己）。
 
 ```sh
 aurora verify-skill --repo <skill目录> [--report <回执.json>] [--internal]

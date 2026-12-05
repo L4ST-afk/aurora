@@ -4311,6 +4311,76 @@ def last_stuck_history(repo, task_id):
     return {"days": age_days(at), "reason": reason, "at": at or None}
 
 
+def _stuck_reflight_probe(directory, record, evidence):
+    """「尝试用尽」的 stuck 卡：先看 worktree 里的活是不是已经达标了。
+
+    2026-12-05 人工分诊 34 张 stuck 的结果（14 张 attempts_exhausted 里）：
+      · 6 张的红灯是**旧底座探针**（`FAIL 探活命令末尾带 --probe`／`i18n ④`），
+        同一把测试在今天的正本全绿——这些卡只差一次 resume；
+      · 2 张 build/test/goal 全绿却停着（评审红在通道或已豁免）——最接近能签；
+      · 其余红灯指向 worktree 里的真实现——那才需要人改代码。
+    ⛔ 本探测**只读不跑**：不跑 worktree 里的测试（可能是任意命令、真花钱），
+    只对着回执里的既有证据与 worktree 的在盘状态说话。结论分三档：
+      `ready`  回执末轮 build+test 全过（goal 非红）⇒ 直接 run --resume；
+      `stale`  末轮红灯但 worktree 未动（指纹一致）⇒ 底座已变，重跑测试再定；
+      `rework` 红灯且 worktree 脏／指纹不符 ⇒ 人改实现，别硬 resume。
+    """
+    lines = []
+    wt = record.get("worktree")
+    # 回执末轮的三盏灯（receipt 是 run 写正本，比 task.json.evidence 新）
+    receipt_path = directory / "evidence" / "receipt.json"
+    rec = {}
+    if receipt_path.is_file():
+        try:
+            rec = read_json(receipt_path)
+        except (json.JSONDecodeError, OSError):
+            rec = {}
+    b = (rec.get("build") or {})
+    t = (rec.get("test") or {})
+    g = (rec.get("goal") or {})
+    build_ok = b.get("ok") is True
+    test_ok = t.get("ok") is True
+    goal = g.get("status")
+    if build_ok and test_ok and goal == "pass":
+        lines.append("再启航探测  ✅ 回执末轮 build/test/goal 全绿——直接 run --resume（标准没改就重开预算）")
+        return lines
+    red_lines = []
+    for l in str(t.get("output") or "").splitlines():
+        s = l.strip()
+        if s.startswith("FAIL"):
+            red_lines.append(s)
+    # 红灯里认「旧底座探针」：这三条在 2026-12-05 的正本 selftest 全绿
+    stale_markers = ("探活命令末尾带 --probe", "被识别为 bridge", "AURORA_LANG=en 真出英文")
+    only_stale = bool(red_lines) and all(any(m in x for m in stale_markers) for x in red_lines)
+    if build_ok and test_ok and goal in (None, "", "not_declared"):
+        lines.append("再启航探测  ⚠️ build/test 绿但 goal 未声明——看 evidence/result.md 补验收口径后 run --resume")
+    elif build_ok and test_ok:
+        lines.append("再启航探测  ⚠️ build/test 绿但 goal 红——先定 goal 判据再 resume，别直接重跑")
+    elif not red_lines and t.get("exit") not in (0, None):
+        # 2026-12-05 复核修正：cieyogium 一张的「无 FAIL 行」其实是测试代码自己炸
+        # （TypeError 在 import 阶段），不是环境/底座——措辞不能再一口咬定「多半是环境」。
+        crash_lines = [l.strip() for l in str(t.get("output") or "").splitlines()
+                       if "Error" in l or "Traceback" in l]
+        if crash_lines:
+            lines.append(f"再启航探测  🔧 末轮 exit≠0 且输出里有异常（{crash_lines[0][:60]}…）"
+                         "——测试代码自己炸了，人修完再 resume")
+        else:
+            lines.append("再启航探测  ⚠️ 末轮测试 exit≠0 但输出里没有 FAIL 行——多半是环境/底座炸了，"
+                         "worktree 未动的话 run --resume 重测即可")
+    elif only_stale:
+        lines.append(f"再启航探测  🔄 末轮红灯全是旧底座探针（{red_lines[0][:40]}…），"
+                     "同一把测试今天的全正本已绿——run --resume 重测，⛔ 别改实现")
+    else:
+        head = red_lines[0][:70] if red_lines else "（无 FAIL 行，看 result.md）"
+        lines.append(f"再启航探测  🔧 末轮红灯指向实现本身：{head}——人改完再 run --resume")
+    # worktree 在不在盘：不在的话以上全作废，只能重跑实现器
+    if wt and not Path(wt).is_dir():
+        lines.append("再启航探测  ⛔ worktree 已不在盘——探测结论作废，只能换卡集或 --rework 重来")
+    elif wt:
+        lines.append(f"再启航探测  锚地    {wt}")
+    return lines
+
+
 def status(repo, task_id, as_json=False, voice=None):
     """看一张卡现在什么样（2026-11-24 改，DX 批）。
 
@@ -4332,6 +4402,19 @@ def status(repo, task_id, as_json=False, voice=None):
 
     state = record.get("state", "pending")
     evidence = record.get("evidence") or {}
+
+    # ── 再启航探测（2026-12-05 加，stuck 盘反哺）──────────────────────────────
+    # 停因说「尝试用尽」，但 worktree 里的活可能已经达标了：测试后来修绿了、
+    # 评审红其实停在评审通道、或 worktree 根本不在。2026-12-05 人工分诊 34 张
+    # stuck 时发现 14+ 张属于这类——人被告知「先分诊再动手」，可分诊本身引擎
+    # 一条命令就能做完。⛔ 只探测、不自动 run：自动重跑实现器真花钱，且 qoder
+    # 仍 403 的窗口里重跑只会再烧一轮。探测结论进 status，人照着敲。
+    reflight_lines = []
+    if state == "stuck" and evidence.get("reason") == "attempts_exhausted":
+        try:
+            reflight_lines = _stuck_reflight_probe(directory, record, evidence)
+        except Exception as _exc:  # 探测坏了不许拖垮 status 本身
+            reflight_lines = [f"再启航探测  ⚠️ 探测失败（{_exc}）——按停因原样处理"]
     # 状态 → 一句话人话 + 下一步该敲什么。⛔ 不猜：没有对应动作的就明说「等」。
     NEXT_STEP = {
         "pending": ("还没开始", f"run --task {task_id}"),
@@ -4356,7 +4439,9 @@ def status(repo, task_id, as_json=False, voice=None):
         print("执航  {} · 航次 {}".format(vessel, code) if code
               else "执航  {} · 航次号不可考（无建卡时间）".format(vessel))
     print(f"状态  {state}  —— {label}")
-    if state == "ready_to_commit":
+    # 无证渔获提醒（2026-12-05 改）：终态也要报——b 类·超期鱼鲞等的正是「人来拍板捡哪些」，
+    # 卡作废后存档还在，只在 ready_to_commit 报就会漏掉最该看见它的人。
+    if state in ("ready_to_commit",) or state in TERMINAL_STATES:
         for line in quarantine_notice(directory):
             print(line)
 
@@ -4426,6 +4511,8 @@ def status(repo, task_id, as_json=False, voice=None):
         for item in pending[:5]:
             print(f"        ⚠️ 待核 {item.get('key')}（{item.get('at')}）")
 
+    for line in reflight_lines:
+        print(line)
     if next_cmd:
         print(f"下一步  {next_cmd}")
     # 交接（2026-11-24 加）：换 agent／换机器时，读到的第一样东西就是这条——卡在仓库里，不在宿主目录。
@@ -11709,20 +11796,31 @@ def quarantine_catches(directory):
 
 
 def quarantine_notice(directory, heading="无证渔获"):
-    """人读提醒：越界不放行，但质量与潜在价值必须让用户看见。"""
+    """人读提醒：越界不放行，但质量与潜在价值必须让用户看见。
+
+    分两类报（2026-12-05 用户令）：a·越界海产＝超范围，存档待用户决定；
+    b·超期鱼鲞＝干得对但底座已往前走，处置是「捡成品、重做过程」，⛔ 不是存档等采纳。
+    """
     catches = quarantine_catches(directory)
     if not catches:
         return []
-    lines = [f"{heading}  {len(catches)} 件（无证捕捞已拦，未进本次提交；有时会有意外惊喜）"]
+    a_items = [c for c in catches if c.get("kind", "a") == "a"]
+    b_items = [c for c in catches if c.get("kind") == "b"]
+    lines = [f"{heading}  {len(catches)} 件（越界海产 {len(a_items)}／超期鱼鲞 {len(b_items)}；"
+             f"无证捕捞已拦，未进本次提交；有时会有意外惊喜）"]
     for item in catches[-5:]:
         quality = (item.get("quality") or {}).get("one_line") or "质量待核"
-        lines.append(f"      · {item.get('path')}｜{quality}")
+        kind_tag = item.get("kind_label") or "越界海产"
+        lines.append(f"      · [{kind_tag}] {item.get('path')}｜{quality}")
         target = item.get("diff") or item.get("archive")
         if target:
             lines.append(f"        查看  {target}")
     if len(catches) > 5:
         lines.append(f"      其余 {len(catches) - 5} 件见 evidence/quarantine/manifest.jsonl")
-    lines.append("      存档不等于采纳；要收进哪件，请查看后明确选择。")
+    if b_items:
+        lines.append("      超期鱼鲞：⛔ 不整件采纳——捡成品逐件验货，针对旧底座的改动重做；原卡记 cancelled。")
+    else:
+        lines.append("      存档不等于采纳；要收进哪件，请查看后明确选择。")
     return lines
 
 

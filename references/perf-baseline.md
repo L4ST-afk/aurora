@@ -168,8 +168,8 @@ def run(repo, *args, env=None):
 
 ### 4.3 改前／改后同批对比（2026-12-01 实测）
 
-**方法**：`git archive HEAD` 取一份未改的整棵 `scripts/`（`/tmp/ab/old/`），当前工作树再取一份
-（`/tmp/ab/new/`）。**交替跑**（old,new,old,new…）而不是先跑完一批再跑另一批——交替能把后台负载漂移
+**方法**：`git archive HEAD` 取一份未改的整棵 `scripts/`（`<tmp>/ab/old/`），当前工作树再取一份
+（`<tmp>/ab/new/`）。**交替跑**（old,new,old,new…）而不是先跑完一批再跑另一批——交替能把后台负载漂移
 摊到两边，先跑完一批会把「跑的时候机器正好在忙」算成改动的功劳。N=9，取中位数。
 `stdout` 逐字节比对；`preflight` 里的 1 分钟负载／可用内存／空闲盘是**活机器读数**，比对前先掩码。
 
@@ -233,7 +233,7 @@ profile 只用来找热点位置，不用来报耗时。
 
 | 树 | 怎么来的 | CORE | VARIANTS | SUMMARY |
 |---|---|---:|---|---:|
-| 改前 | `git archive HEAD` 解到 `/tmp/ab/head/` | 680/683 | full=673/676 sparse=7/7 | **680/683** |
+| 改前 | `git archive HEAD` 解到 `<tmp>/ab/head/` | 680/683 | full=673/676 sparse=7/7 | **680/683** |
 | 改后 | 当前工作树 | 680/683 | full=673/676 sparse=7/7 | **680/683** |
 
 **逐条比 FAIL 名字，不是只比总数**：

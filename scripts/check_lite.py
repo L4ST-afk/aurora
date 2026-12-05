@@ -12,7 +12,7 @@
 
 ## 七道闸（全机判，逐项 PASS/FAIL，全绿 rc=0）
 
-1. 结构闸   每条判据必须有「问题/机制/证据/判据/脱敏说明」五段，缺段逐条点名
+1. 结构闸   每条判据必须有「问题/机制/证据/判据」四段；正文仍含可反查指纹（精确日期／本机路径／精确读数／小数百分比）的，另须「脱敏说明」。缺段或该解释没解释，逐条点名
 2. 编号闸   每条必须有「原编号 §N · 脱敏风险 X」注释，X 只能取 低/中/高
 3. 计数闸   每卷卷首「本卷 N 条」必须等于实际条目数
 4. 总量闸   各卷实际条目之和 == README 中英声明总数
@@ -33,8 +33,23 @@ import re
 import sys
 from pathlib import Path
 
-# 判据条目必备的五段
-REQUIRED_SECTIONS = ("**问题**", "**机制**", "**证据**", "**判据**", "**脱敏说明**")
+# 判据条目必备的四段（卷首声明与之一致）
+REQUIRED_SECTIONS = ("**问题**", "**机制**", "**证据**", "**判据**")
+# 第五段「脱敏说明」按需：只有条目正文里还留着可反查的指纹时才必需。
+# 2026-12-05 改（用户令「全批」）：原判据要求每条都写五段，实测 zojuta-lite 459 条里
+# 272 条缺该段，而缺的 272 条**没有一条**含日期／路径／精确读数——全是纯通用判据。
+# 硬补就是 272 段「已脱敏、无指纹」的套话，正是形式主义；而直接删掉该段又丢了
+# 「脱敏时有没有把判据逻辑一起删空」这条防线。故改成：四段必需，指纹在则第五段必需。
+# ⛔ 别把这条改回「五段一律必需」——那会让 272 条通用判据被迫写套话。
+OPTIONAL_SECTION = "**脱敏说明**"
+# 「这条还留着可反查指纹」的形状：精确日期、本机路径、精确百分比、带单位的精确读数。
+# 只认这些强信号，⛔ 不认「提到了数字」——判据里的阈值（如 0.6、20%）是判据本身，不是指纹。
+FINGERPRINT_PATTERN = re.compile(
+    r"20\d{2}-\d{2}-\d{2}"                      # 精确日期
+    r"|/Users/|/home/[a-z]|~/[a-zA-Z]"          # 本机路径
+    r"|\d{3,}\s*(?:行|条|个|次|MB|KB|GB)"        # 带单位的精确读数
+    r"|\d+\.\d+\s*%"                            # 精确到小数的百分比
+)
 # 脱敏风险合法取值
 RISK_LEVELS = ("低", "中", "高")
 # 定名卷不是判据条目，不参与结构/脱敏闸
@@ -73,9 +88,16 @@ def check_structure(repo: Path):
             miss = [s for s in REQUIRED_SECTIONS if s not in entry]
             if miss:
                 bad.append(f"{p.name} :: {_title(entry)} 缺 {', '.join(miss)}")
+            # 第五段按需：正文里还留着可反查指纹（日期／路径／精确读数）却没写
+            # 「脱敏说明」⇒ 红。这是本条改动的实质：闸不再数段数，改判「该解释的
+            # 有没有解释」。⛔ 纯通用判据不触发——它们本来就没有可解释的变换。
+            elif OPTIONAL_SECTION not in entry and FINGERPRINT_PATTERN.search(entry):
+                fp = FINGERPRINT_PATTERN.search(entry).group(0)
+                bad.append(f"{p.name} :: {_title(entry)} 正文含指纹 {fp!r} 却无 {OPTIONAL_SECTION}")
     if bad:
         return False, [f"{len(bad)} 条结构不全："] + ["  " + b for b in bad]
-    return True, [f"{sum(len(_entries(p)) for p in _criteria_files(repo))} 条五段齐全"]
+    total = sum(len(_entries(p)) for p in _criteria_files(repo))
+    return True, [f"{total} 条四段齐全（含指纹者另附脱敏说明）"]
 
 
 def check_numbering(repo: Path):

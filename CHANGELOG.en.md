@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (2026-12-05) · Catch triage (a/b), stuck-card re-flight probe, structure gate down to four sections
+
+- **New `scripts/prompt_ledger.py` and `references/prompt-ledger.md`**: what was stored, why, and who read it when — recorded as a searchable ledger instead of a volume to load whole.
+- **Two kinds of unlicensed catch**: a — out-of-bounds (artifact outside `allowed_paths`), archived pending a human signature; b — stale (the base the work was built against has moved on), handled by **keeping the artifact and redoing the process**, with the card marked `cancelled` and the receipt saying "artifact kept, process redone". `status` now reports b even on terminal states — the archive outlives the card.
+- **Stuck-card re-flight probe**: when the stop reason is `attempts_exhausted`, `status` reads only the last receipt and whether the worktree is still on disk, then sorts into `ready` / `stale` / `rework` with the next command. Read-only; never retries on its own.
+- **Structure gate requires four sections**: `check_lite` moves from "five sections present" to "problem / mechanism / evidence / criteria required, redaction note on demand (only when the text carries a back-searchable fingerprint)", matching the actual criteria-set style.
+- **Two P7 false reds fixed**: temporary paths in docs are written `<tmp>/…` (an absolute path is judged host residue by the delivery audit); `cards/` is a local runtime artifact and is excluded from the outward scan.
+- **NOTICE gains the font licence**: SIL OFL 1.1 text and copyright lines for `assets/fonts/ShanWeiZhouHei-16.ttf`.
+
 ## Unreleased (2026-12-05) · Reclaim gate: non-terminal cards are refused, not silently cancelled
 
 - **Incident**: a single `clean --all-clean` at 12:25:53–12:26:14 local wrote `cancelled` onto 14 cards, including the eight Chime dual-endpoint review cards. Each `reason` field was stale vocabulary copied from that card's previous evidence (`lane_unavailable`, `review_identity_mismatch`, `waiting_host_signature`), so the record looked like a considered verdict while it was a side effect of "anything not `committed` becomes `cancelled`".

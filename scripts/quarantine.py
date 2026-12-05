@@ -5,6 +5,12 @@
 改动的行为叫「无证捕捞」。名字轻松，边界不松：无证渔获仍不直接进提交；但它可能
 对用户有意外价值，所以待签字时必须点名质量亮点与查看路径。
 
+**两类渔获（2026-12-05 用户令）**：
+- a·越界海产＝干超了范围（allowed_paths 外／碰 protected 与禁忌）⇒ 本器存档，裁决照旧。
+- b·超期鱼鲞＝干得对但放久了，底座已往前走 ⇒ ⛔ 不归本器管：捡成品逐件验货后拷进正本，
+  针对旧底座的改动重做不搬 diff，原卡记 cancelled。判据与现场见 references/card-fields.md §渔获。
+  ⛔ 别把 b 类塞进 quarantine——存档解决的是「超范围」，不是「过期」。
+
 为什么要有它（2026-11-28 用户令）：
 「对于你觉得超出修改范围、应该拦下的内容，有一个存档（不要全部自动删除），
 然后提醒用户有个违规修改，但是质量如何如何，达到了什么什么效果（简述），需要查看吗？」
@@ -130,11 +136,17 @@ def _one_line(rel_path, effects, good, risk):
     return f"{name}——" + ("；".join(bits) if bits else "无显著特征")
 
 
-def quarantine(evidence_dir, repo, rel_path, reason, note=None):
+def quarantine(evidence_dir, repo, rel_path, reason, note=None, kind="a"):
     """把一个被拦的改动存进 evidence/quarantine/，返回存档记录。
 
+    kind（2026-12-05 用户令）：`a`＝越界海产（超范围，本器的本职）；
+    `b`＝超期鱼鲞（干得对但底座已往前走，捡成品重做过程——登记进来只为让 GUI 看得见，
+    ⛔ b 类不因此放行，处置走 card-fields.md §渔获 的「捡成品、重做过程」）。
+    默认 `a`，既有调用零改动。
     ⛔ 只读源文件、不删源文件：删不删由人决定（回执里给 restore 命令）。
     """
+    if kind not in ("a", "b"):
+        raise ValueError("kind 只许 a（越界海产）／b（超期鱼鲞）")
     evidence_dir = Path(evidence_dir)
     repo = Path(repo)
     qdir = evidence_dir / QUARANTINE_DIR
@@ -161,8 +173,11 @@ def quarantine(evidence_dir, repo, rel_path, reason, note=None):
     record = {
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "label": "无证渔获",
+        "kind": kind,
+        "kind_label": "越界海产" if kind == "a" else "超期鱼鲞",
         "behavior": "无证捕捞",
-        "disposition": "已存档，未放行；待用户查看后决定是否采纳",
+        "disposition": ("已存档，未放行；待用户查看后决定是否采纳" if kind == "a"
+                        else "已登记，未放行；处置＝捡成品、重做过程（见 card-fields.md §渔获）"),
         "repo": str(repo),
         "path": str(rel_path),
         "reason": reason,
@@ -188,10 +203,12 @@ def main():
     ap.add_argument("--path", required=True, help="被拦的相对路径")
     ap.add_argument("--reason", default="protected_path")
     ap.add_argument("--note", default=None)
+    ap.add_argument("--kind", default="a", choices=("a", "b"),
+                    help="a=越界海产（超范围）；b=超期鱼鲞（底座已变，捡成品重做）")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    rec = quarantine(args.task_dir, args.repo, args.path, args.reason, args.note)
+    rec = quarantine(args.task_dir, args.repo, args.path, args.reason, args.note, kind=args.kind)
     if args.json:
         print(json.dumps(rec, ensure_ascii=False, indent=2))
     else:

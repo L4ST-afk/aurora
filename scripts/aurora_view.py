@@ -422,6 +422,14 @@ def _collect_state_uncached(repo: Path) -> dict:
                        for field in _RECEIPT_STOP_FIELDS}
         # 整轮只读一次 ps：run 进程存活（等用户回答时进程挂着，状态却仍是 implementing）
         _alive = _run_alive(repo, tid, process_lines=process_lines)
+        # 无证渔获 a/b 各数一次（2026-12-05 用户令）：⛔ 不重复读 manifest；坏行由 quarantine_catches 跳过
+        try:
+            import aurora as _qar
+            _catches = _qar.quarantine_catches(task_dir(repo, tid))
+        except Exception:
+            _catches = []
+        _q_a = sum(1 for c in _catches if c.get("kind", "a") == "a")
+        _q_b = sum(1 for c in _catches if c.get("kind") == "b")
         out.append({
             "id": tid,
             "name": rec.get("name") or card.get("name") or tid,
@@ -471,6 +479,9 @@ def _collect_state_uncached(repo: Path) -> dict:
             "changes": len(receipt.get("changes") or []),
             "violations": len(receipt.get("violations") or []),
             "warnings": len(receipt.get("warnings") or []),
+            # 无证渔获 a/b（2026-12-05 用户令）：GUI 横幅与右栏要看得见「有几件、哪类」。
+            # 判据在 Python（quarantine_catches 只读 manifest），前端只上色不下结论。
+            "quarantine_a": _q_a, "quarantine_b": _q_b,
             "read_errors": read_errors,
             "fingerprint": (receipt.get("fingerprint") or "")[:19],
             "elapsed": round(elapsed, 1),
@@ -3687,6 +3698,8 @@ function renderState(d){
   var costCell='<div class="stat cost'+(costKnown||observedKnown?'':' unk')+'" title="'+esc(costNote)+'"><span class="k">成本</span><span class="v">'+esc(costValue)+(ceiling!=null?' / '+esc(String(ceiling)):'')+'</span></div>';
   var cls=stateClass(t.state);$('stage').dataset.state=cls;
   var b=$('banner');var txt=t.card_error?('卡定义无效 · '+t.card_error):(bannerText(t.state)+(t.state==='stuck'&&t.reason?' · '+t.reason:''));
+  /* 无证渔获 a/b（2026-12-05 用户令）：横幅尾部挂角标，b 类更显眼（它等的是人拍板捡哪些）。 */
+  if(t.quarantine_a||t.quarantine_b){txt+=' · 🐟 渔获 a'+(t.quarantine_a||0)+' b'+(t.quarantine_b||0);}
   if(b.textContent!==txt){b.textContent=txt;b.className=cls+' pop';setTimeout(function(){b.classList.remove('pop');},300);}else b.className=cls;
   updateBannerEvidence();
   $('tname').textContent=t.name;
@@ -3836,7 +3849,9 @@ function renderState(d){
     if(S[k]===html)return;
     S[k]=html;$(id).innerHTML=html;
   }
-  paintHTML('stats',[['轮次',currentAttempts+' / '+(t.max_attempts||'—')],['改动',t.changes+' 文件']].map(function(kv){return '<div class="stat"><span class="k">'+esc(kv[0])+'</span><span class="v">'+esc(kv[1])+'</span></div>';}).join('')+costCell);
+  /* 三格标头统一两字（改动文件→改件），值位不再被单位挤：两字标题左缘齐、值位留宽；
+     全称落 title，⛔ 靠读者猜「改件」是名词还是动词（1.30.49）。 */
+  paintHTML('stats',[['轮次',currentAttempts+' / '+(t.max_attempts||'—')],['改件',String(t.changes),'改动文件数']].map(function(kv){return '<div class="stat"'+(kv[2]?' title="'+esc(kv[2])+'"':'')+'><span class="k">'+esc(kv[0])+'</span><span class="v">'+esc(kv[1])+'</span></div>';}).join('')+costCell);
   /* 票与尝试都是「n / m」的离散计数（1.30.28）：⛔ 不画进度条——条暗示连续比例，和航迹用同一种方块。
      票：绿块＝通过，虚框＝其余；尝试：中性实块＝已用，⛔ 不染绿（用掉不等于通过）。
      m>10 时只留数字不画方块（⛔ 画一半的方块等于说谎）；数字顶在方块原位，一个读数只说一次（1.30.47）。 */

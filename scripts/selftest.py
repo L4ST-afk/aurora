@@ -418,6 +418,143 @@ def _library_manifest_probe(root):
     return checks
 
 
+def _doc_discipline_probe():
+    """文档纪律闸：注释只描述当前行为（aurora-ledger-p1 底线七）。
+
+    口径（2026-12-05 用户拍板改）：change_history 硬拦＋基线制；attribution 是决策溯源，
+    只提示不拦。所以验的是三件：① 当前仓**没有基线以外的新增**（存量允许在基线里）；
+    ② 闸**真会红**——基线外写一句变更史必须进 new_blocking；③ 不误报——只讲当前行为的判干净。
+    ⛔ 旧探针那条「当前仓 0 处」已作废：仓里本来就有 181 处存量，按旧口径永远红＝噪音。
+    """
+    checks = []
+    sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+    import check_doc_discipline as cdd
+
+    baseline = cdd.load_baseline()
+    new_blocking, stock, advisory = cdd.split_findings(cdd.scan(), baseline)
+    checks.append(("文档纪律：基线外 0 处新增（存量 %d／归属提示 %d 不拦）"
+                   % (len(stock), len(advisory)), not new_blocking))
+
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="aurora-docdisc-") as tmp:
+        fake = Path(tmp) / "fake.py"
+        fake.write_text(
+            "# 以前这里是别的写法，现在改了\n"
+            "def f():\n"
+            "    \"\"\"按用户要求加的这一层。\"\"\"\n"
+            "    return 1\n",
+            encoding="utf-8")
+        found = cdd.scan_python(fake)
+        kinds = {item["kind"] for item in found}
+        checks.append(("文档纪律闸有牙：故意写变更史／归属 ⇒ 两类都被扫出",
+                       kinds == {"attribution", "change_history"}))
+        # 分档有牙：基线为空时，那句变更史必须落进 new_blocking（真红），归属只进提示
+        nb, _, adv = cdd.split_findings(found, {})
+        checks.append(("分档有牙：基线外的变更史⇒新增红；归属⇒只提示",
+                       any(i["kind"] == "change_history" for i in nb)
+                       and all(i["kind"] != "attribution" for i in nb)
+                       and any(i["kind"] == "attribution" for i in adv)))
+
+        clean = Path(tmp) / "clean.py"
+        clean.write_text(
+            "# 这行只说此刻必须成立什么\n"
+            "def g():\n"
+            "    \"\"\"返回 1。\"\"\"\n"
+            "    return 1\n",
+            encoding="utf-8")
+        checks.append(("文档纪律闸不误报：只讲当前行为的注释判干净",
+                       cdd.scan_python(clean) == []))
+    return checks
+
+
+def _prompt_ledger_probe(root):
+    """提示词装配账：三问可答、确定性、反向用例（故意漏段／故意给坏原因）。
+
+    ⛔ 只测「账存在」——要测「账说真话」。核心那条拿**卡当参照系**：
+    把卡上点名的一行从账里删掉、再把摘要改圆，账必须仍报出该段消失。
+    """
+    checks = []
+    sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+    import prompt_ledger as pl
+
+    refs = Path(root) / "references"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "here.md").write_text("# 在的\n正文\n", encoding="utf-8")
+    (refs / "empty.md").write_text("   \n", encoding="utf-8")
+
+    card = {
+        "id": "ledger-probe",
+        "description": "改一处",
+        "acceptance": ["改好了"],
+        "forbidden": ["别动保护路径"],
+        "allowed_paths": ["references/here.md", "references/empty.md",
+                          "references/absent.md", "scripts/"],
+        "skills": [{"name": "X", "path": "/x", "relation": "applies"}],
+        "sources": [{"name": "s"}],
+        "worktree": str(root),
+        "implement_command": "python3 scripts/x.py --mode agents",
+    }
+    tracked = {"references/here.md", "references/empty.md"}
+
+    def build(command=None, tracked_set=None):
+        return pl.build(dict(card, **({"implement_command": command} if command else {})),
+                        repo_root=root, skill_root=root,
+                        tracked=tracked if tracked_set is None else tracked_set)
+
+    first, second = build(), build()
+    checks.append(("装配账：同一输入两次生成逐字相同",
+                   pl._canonical(first) == pl._canonical(second)))
+    blob = pl._canonical(first)
+    checks.append(("装配账：账里没有时间戳、没有绝对临时路径",
+                   not re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", blob)
+                   and str(root) not in blob))
+
+    rows = {row["segment"]: row for row in first["segments"]}
+    checks.append(("装配账三问：给没给／为什么没给／哪一版写的",
+                   rows["references/here.md"]["delivered"] is True
+                   and rows["references/absent.md"]["reason"] == "file_missing"
+                   and rows["references/empty.md"]["reason"] == "no_content"
+                   and first.get("prompt_version") == pl.PROMPT_VERSION))
+
+    blind = {row["segment"]: row for row in build("python3 scripts/x.py --mode ask")["segments"]}
+    checks.append(("装配账能力画像：无工具通道不递 references，窗口给粗档",
+                   blind["references/here.md"]["reason"] == "capability_no_tools"
+                   and build()["capability"]["window"] in
+                   (pl.WINDOW_LARGE, pl.WINDOW_MEDIUM, pl.WINDOW_SMALL)))
+
+    uncommitted = {row["segment"]: row
+                   for row in build(tracked_set=set())["segments"]}
+    checks.append(("装配账仓库现状：未 committed 的卷不递",
+                   uncommitted["references/here.md"]["reason"] == "not_committed"))
+
+    dropped = json.loads(json.dumps(first))
+    dropped["segments"] = [row for row in dropped["segments"]
+                           if row["segment"] != "references/here.md"]
+    dropped["summary"]["total"] = len(dropped["segments"])
+    dropped["summary"]["delivered"] = sum(1 for row in dropped["segments"] if row["delivered"])
+    checks.append(("装配账反向用例：故意漏一段（摘要改圆）⇒ 账仍报出该段消失",
+                   any(p["code"] == "segment_silently_dropped"
+                       for p in pl.validate(dropped, card, repo_root=root, skill_root=root))))
+
+    bad = json.loads(json.dumps(first))
+    for row in bad["segments"]:
+        if row["segment"] == "references/absent.md":
+            row["reason"] = "按需"
+    checks.append(("装配账反向用例：故意给「按需」这种空话 ⇒ 账报红",
+                   any(p["code"] == "reason_not_specific" for p in pl.validate(bad))))
+
+    mute = json.loads(json.dumps(first))
+    for row in mute["segments"]:
+        if row["segment"] == "references/absent.md":
+            row["reason"] = None
+    checks.append(("装配账反向用例：未交付又不给原因 ⇒ 账报红",
+                   any(p["code"] == "withheld_without_reason" for p in pl.validate(mute))))
+
+    checks.append(("装配账：干净账通过自检",
+                   pl.validate(first, card, repo_root=root, skill_root=root) == []))
+    return checks
+
+
 def _linkage_degrade_probe(root):
     """连读变调的降级三支与透传：缺件／坏 JSON／无本船条目一律 None，⛔ 不抛。
 
@@ -2690,6 +2827,12 @@ def main():
         with tempfile.TemporaryDirectory(prefix="aurora-linkage-") as linkage_tmp:
             linkage_checks = _linkage_degrade_probe(Path(linkage_tmp))
         for name, ok in linkage_checks:
+            total += 1; passed += test(name, ok)
+        with tempfile.TemporaryDirectory(prefix="aurora-ledger-") as ledger_tmp:
+            ledger_checks = _prompt_ledger_probe(Path(ledger_tmp))
+        for name, ok in ledger_checks:
+            total += 1; passed += test(name, ok)
+        for name, ok in _doc_discipline_probe():
             total += 1; passed += test(name, ok)
         total += 1; passed += test(
             "排队：验靶命令里出现 aurora.py 不算「写天明渡」（用装置≠改装置）",
@@ -7542,12 +7685,16 @@ def main():
         import check_lite as lite
 
         def _mk_lite_repo(base: Path):
-            """一条合格条目 + 一卷 + 中英 README，全绿基线。"""
+            """一条合格条目 + 一卷 + 中英 README，全绿基线。
+
+            2026-12-05 改：基线改成**四段、无指纹、不带脱敏说明**——那才是
+            「纯通用判据」的真实形态，也正是新判据下该绿的样子。
+            """
             crit = base / "criteria"
             crit.mkdir(parents=True, exist_ok=True)
             entry = ("## 测试判据标题\n\n<!-- 原编号 §2.999 · 脱敏风险 低 -->\n\n"
                      "**问题**：p\n\n**机制**：m\n\n**证据**：e\n\n"
-                     "**判据**：c\n\n**脱敏说明**：d\n")
+                     "**判据**：c\n")
             write(crit / "01a-阈值与对照.md", "> 本卷 1 条。\n\n" + entry)
             readme = ("17 卷 1 条。\n\n## 四、目录（17 卷 / 1 条）\n\n"
                       "| 卷 | 条 | 管什么 |\n|---|---|---|\n"
@@ -7562,13 +7709,30 @@ def main():
             ok, res = lite.run_all(base)
             total += 1; passed += test("check_lite: clean snapshot passes all seven gates", ok and len(res) == 7)
 
-            # 结构闸：删掉脱敏说明
+            # 结构闸：删掉「判据」段（四段之一）⇒ 必须红
             p = crit / "01a-阈值与对照.md"
             good = p.read_text(encoding="utf-8")
-            p.write_text(good.replace("\n**脱敏说明**：d\n", "\n"), encoding="utf-8")
+            p.write_text(good.replace("\n**判据**：c\n", "\n"), encoding="utf-8")
             ok_s, res_s = lite.run_all(base)
             struct_red = any(n == "结构闸" and not o for n, (o, _) in res_s)
-            total += 1; passed += test("check_lite: missing section turns structure gate red", struct_red)
+            total += 1; passed += test("check_lite: missing required section turns structure gate red", struct_red)
+            p.write_text(good, encoding="utf-8")
+
+            # 结构闸（2026-12-05 新判据）：正文含指纹却没写「脱敏说明」⇒ 必须红。
+            # 这是本条改动的实质：闸不再数段数，改判「该解释的有没有解释」。
+            p.write_text(good.replace("**证据**：e", "**证据**：2026-11-18 实测改了 1234 行"),
+                         encoding="utf-8")
+            ok_fp, res_fp = lite.run_all(base)
+            fp_red = any(n == "结构闸" and not o for n, (o, _) in res_fp)
+            total += 1; passed += test("check_lite: fingerprint without 脱敏说明 turns structure gate red", fp_red)
+
+            # 反向臂：同一指纹，补上「脱敏说明」⇒ 必须转绿（⛔ 别把判据改成「有指纹就红」）
+            p.write_text(good.replace("**证据**：e", "**证据**：2026-11-18 实测改了 1234 行")
+                             .replace("**判据**：c\n", "**判据**：c\n\n**脱敏说明**：日期已换相对量\n"),
+                         encoding="utf-8")
+            ok_fp2, res_fp2 = lite.run_all(base)
+            fp_green = any(n == "结构闸" and o for n, (o, _) in res_fp2)
+            total += 1; passed += test("check_lite: fingerprint WITH 脱敏说明 passes (反向臂)", fp_green)
             p.write_text(good, encoding="utf-8")
 
             # 编号闸：风险等级写非法值

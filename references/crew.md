@@ -234,7 +234,7 @@ perch auto 进卡会话后 implementing 约 22 分钟 worktree `git status` 全�
 ### 6.0.2 卡的 `allowed_paths` 写绝对路径，等于把水手请去改正本（2026-12-04 复现）
 
 钉死 cwd 只能管住「命令从哪儿起」，管不住「卡里告诉它改哪儿」。实测：卡上
-`allowed_paths` 写成 `/Users/nath/dia-skills/skills/禅院塔Zojuta/SKILL.md`，水手照卡里的
+`allowed_paths` 写成 `<repo>/skills/禅院塔Zojuta/SKILL.md`，水手照卡里的
 绝对路径 Read／Edit，改动全落正本，worktree 零改动——`repo_dirty` 抓到了，但这一轮照样白跑。
 
 写卡一律用**相对仓根**的路径（`skills/禅院塔Zojuta/SKILL.md`）。存量卡改法：

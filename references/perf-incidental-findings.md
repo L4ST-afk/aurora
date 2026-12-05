@@ -5,7 +5,7 @@
 
 ## 1. 三条 resume／run-identity 自检 FAIL（前人未登记的漏网）
 
-**怎么撞见的**：为了给改动做回归对比，把 `git archive HEAD` 解到 `/tmp/ab/head/` 跑了一遍完整
+**怎么撞见的**：为了给改动做回归对比，把 `git archive HEAD` 解到 `<tmp>/ab/head/` 跑了一遍完整
 `selftest.py`——**在未改动的 HEAD 上**就红了三条：
 
 ```
@@ -70,7 +70,7 @@ FAIL resume plan preserves logical identity and reruns every gate
 不是自检的 bug，是**测量装置没自证**。
 
 **规矩（已写进 `perf-baseline.md` §6）**：基线必须在**冻结的树**上跑。做法是
-`git archive HEAD <路径> | tar -x -C /tmp/ab/head/`，对着那份跑，别对着正在编辑的工作树跑。
+`git archive HEAD <路径> | tar -x -C <tmp>/ab/head/`，对着那份跑，别对着正在编辑的工作树跑。
 
 ## 3. `preflight` 的输出天然不可逐字节比对
 

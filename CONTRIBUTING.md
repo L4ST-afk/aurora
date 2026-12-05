@@ -18,7 +18,7 @@ shape of the checkout:
   shapes); CI checks out under `/home/runner/work/...`, so nothing matches, the gate
   stays green and the case turns falsely red. Inject a literal fingerprint the rule
   really recognises.
-- **Temporary worktrees go under a path with no spaces** (e.g. `/tmp/<name>/`), and
+- **Temporary worktrees go under a path with no spaces** (e.g. `<tmp>/<name>/`), and
   the checkout must stay **two levels deep**: `SKILL_ROOT = Path(__file__).parents[1]`,
   so a one-level clone pushes the root up to `/`.
 - **A shallow clone changes what `git log`／`merge-base` can see**: gate logic that
