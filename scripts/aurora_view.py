@@ -647,12 +647,17 @@ def attempt_dots(attempts, max_attempts=None):
     return {"used": len(slots), "max": max_attempts, "slots": slots}
 
 
-def _berth_scan(repo: Path):
+def _berth_scan(repo: Path, alive_ids=None):
     """只读扫一遍坞位（复用并行器里那一条判据，⛔ 不在这里另写一份）。
 
     返回 (clusters, unknown, scanned, pairs, error)。error 非空＝这轮没扫成，
     调用方必须把它报成一条告警，⛔ 不许静默当「没冲突」。
     1.30.7：按「处」聚簇后再给页面（12 张卡撞同一文件时，两两清单是 66 行，报一次就够）。
+
+    2026-12-05 两处收窄（用户令：撞坞提醒已被 tide 与预检兜住，GUI 上可静默）：
+      ① 只扫**未终结**的卡（committed／cancelled 不再动文件，扫它们只会把历史噪音算进来）；
+      ② 用 `file_level_only=True`：目录级坞位会把「都写 skills/天明渡Aurora/」的 96 张卡聚成一簇，
+         读数看着吓人其实无意义；文件级才是真会互踩的那几处。
     """
     try:
         sys.path.insert(0, str(HERE))
@@ -661,14 +666,20 @@ def _berth_scan(repo: Path):
         return [], [], 0, 0, "并行器读不进来：{}".format(exc)
     try:
         cards = _par.load_store(repo)
+        if alive_ids is not None:
+            cards = [c for c in cards if str(c.get("id")) in alive_ids]
     except Exception as exc:
         return [], [], 0, 0, "任务卡读不出来：{}".format(exc)
     try:
-        hit = _par.berth_clusters(cards)
+        hit = _par.berth_clusters(cards, file_level_only=True)
     except Exception as exc:
         return [], [], 0, 0, "坞位扫描抛错：{}".format(exc)
     return (hit.get("clusters") or [], hit.get("unknown") or [], int(hit.get("scanned") or 0),
             int(hit.get("pairs") or 0), "")
+
+
+# 撞坞出声阈值：一处涉及多少张卡才算「拆分可能有问题」。低于此值一律静默。
+BERTH_LOUD_CLUSTER = 10
 
 
 def _notice(kind, severity, title, desc):
@@ -687,27 +698,43 @@ def collect_notices(repo: Path, tasks, crew, now=None):
     """
     now = time.time() if now is None else now
     out = []
-    clusters, unknown, scanned, pairs, error = _berth_scan(repo)
+    # 在航集：committed／cancelled 已不动文件，不进撞坞扫描。
+    alive = None
+    if tasks:
+        alive = set()
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            if str(task.get("state") or "") in ("committed", "cancelled"):
+                continue
+            alive.add(str(task.get("id")))
+    clusters, unknown, scanned, pairs, error = _berth_scan(repo, alive)
     if error:
         out.append(_notice("berth", "info", "同坞 · 这轮没扫",
                            "{}。⛔ 没扫 ≠ 没冲突：别拿这一栏空白当放行依据。".format(error)))
     else:
-        if clusters:
+        # 2026-12-05 用户令：tide 排批 + 航卡预检已接管并发，撞坞日常不吭声；
+        # 只有「一处 ≥ BERTH_LOUD_CLUSTER 张卡在排队改同一份文件」（拆分可能有问题的信号）
+        # 或显式 AURORA_BERTH_NOTICE=1 时才出声。
+        loud_env = str(os.environ.get("AURORA_BERTH_NOTICE", "")).strip().lower() in ("1", "on", "true")
+        big = [c for c in clusters if len(c["cards"]) >= BERTH_LOUD_CLUSTER]
+        show = clusters if loud_env else big
+        if show:
             lines = []
-            for cluster in clusters[:4]:
+            for cluster in show[:4]:
                 lines.append("{} 被 {} 张卡声明（{}、…）：并行会撞同一处。".format(
                     cluster["berth"], len(cluster["cards"]), "、".join(cluster["cards"][:4])))
                 lines.append("要串行：各写一段相同的 resource_group=\"{}\"。".format(cluster["group"]))
                 for group in cluster["merges"][:2]:
                     shown = "、".join(group[:3]) + ("等 {} 张".format(len(group)) if len(group) > 3 else "")
                     lines.append("疑似同一件事（acceptance 指纹同）：{}，要不要并卡由人定。".format(shown))
-            if len(clusters) > 4:
-                lines.append("还有 {} 处没列出来。".format(len(clusters) - 4))
-            caught = sum(len(cluster["cards"]) for cluster in clusters)
+            if len(show) > 4:
+                lines.append("还有 {} 处没列出来。".format(len(show) - 4))
+            caught = sum(len(cluster["cards"]) for cluster in show)
             out.append(_notice(
                 "berth", "warning",
                 "同坞 · {} 处撞坞（{} 张卡，{} 对；扫了 {} 张）".format(
-                    len(clusters), caught, pairs, scanned),
+                    len(show), caught, pairs, scanned),
                 " ".join(lines) + " ⛔ 只提醒：并行器不改批次；本处不代改卡，也不并卡。"))
         if unknown:
             out.append(_notice(
@@ -760,19 +787,15 @@ def collect_notices(repo: Path, tasks, crew, now=None):
         out.append(_notice("crew", "info", "船员 · 探活过期",
                            "最近一次探活是 {}，超过 {} 分钟就不该当「刚探过」；发船前会自动重探。".format(
                                _ago(oldest), PROBE_STALE_S // 60)))
-    # 豆包席位（2026-11-27 实测，三次复现）：CLI 起手要点侧栏「新工作任务」回首页；App 不在这页
-    # 就直接 EXIT=2，不会自己导航。⇒ 只要船员里有豆包席，界面上就得先把这条说清，别等人发完船才看见。
+    # 豆包席位两条起手须知（2026-11-27 实测三次复现；2026-11-28 补两条边界）。
+    # 2026-12-05 用户令（告警疲劳）：原为两条 warning，只要配了豆包席就常驻——
+    # 常驻 warning 会被当背景，等于告警失效。合并为一条 info，措辞压到一段。
     if any(str(s.get("provider") or "") == "doubao" for s in seats):
-        out.append(_notice("crew", "warning", "船员 · 豆包席起手要「工作」首页",
-                           "豆包 GUI 席的 CLI 一上手就去点「新工作任务」；App 若不在「工作」首页，"
-                           "它不会自己切过去，直接 EXIT=2（三次实测）。发船前把豆包 App 停在「工作」首页并保持不动，"
-                           "或让宿主接管点一次——在航期间别切走这一页。"))
-        # 2026-11-28 两条实测边界：进「本地电脑」只有一句话的门道；进去了也不落盘。
-        out.append(_notice("crew", "warning", "船员 · 豆包席进「本地电脑」要靠一句话",
-                           "网页形态点不进「本地电脑」：要先开会话的「云电脑」，再在对话里明写"
-                           "「切到本地电脑，然后<要做的事>」，才会触发豆包自带的云→本地切换（作者口径，已实测）。"
-                           "而且工作档 agent 一轮只回一句规划就收尾、不落盘（三张卡复验）——"
-                           "豆包席只当「纯文本判定」或「宿主接管时的桌面手」，别指望它当实现器。"))
+        out.append(_notice("crew", "info", "船员 · 豆包席两条起手须知",
+                           "① 起手必须停在「工作」首页：CLI 一上手就点「新工作任务」，App 不在这一页会直接 EXIT=2，"
+                           "不会自己导航（三次实测）；在航期间别切走。"
+                           "② 进「本地电脑」只有一句话的门道：先开会话的「云电脑」，再在对话里明写"
+                           "「切到本地电脑，然后<要做的事>」，才会触发自带切换（作者口径，已实测）。"))
     return out
 
 

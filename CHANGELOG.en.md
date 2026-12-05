@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (2026-12-05) · Reclaim gate: non-terminal cards are refused, not silently cancelled
+
+- **Incident**: a single `clean --all-clean` at 12:25:53–12:26:14 local wrote `cancelled` onto 14 cards, including the eight Chime dual-endpoint review cards. Each `reason` field was stale vocabulary copied from that card's previous evidence (`lane_unavailable`, `review_identity_mismatch`, `waiting_host_signature`), so the record looked like a considered verdict while it was a side effect of "anything not `committed` becomes `cancelled`".
+- **Fix**: `clean_task` now gates on state. Only `committed` and `cancelled` are reclaimable; `pending`, `stuck`, `testing`, `waiting` and `ready_to_commit` are refused with the worktree left intact. New `EXIT_CLEAN_NOT_TERMINAL=12`; `clean_all` counts every non-zero result as skipped instead of relaxing the check in bulk.
+- **Rule**: reclaiming means "the work no longer needs this tree", never "this voyage is off". Cancelling is a human decision; `clean` no longer makes it. To pause a card, use `hold`, which leaves state untouched.
+- **Verified**: a fleet-wide dry run skipped all 30 worktrees and reclaimed none; a single `pending` card dry run returns rc=12.
+
 ## Unreleased (2026-12-05) · Crossing board no longer reports false signature readiness
 
 - The old board merged every `waiting` card and every `waiting_host_signature` receipt into "a single host action completes it". In the observed nine cards, one was waiting on a prerequisite and eight still had red goals, violations, no effective changes, or abstaining votes; none was merely awaiting a signature.

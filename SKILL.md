@@ -71,6 +71,8 @@ python3 scripts/status_emoji.py --full     # 要看全量卡名；--limit N 控�
 
 把输出**原样贴出**——纯文字＋emoji 的打印板。⛔ 不改写成 Markdown 表格、⛔ 不加颜色码、⛔ 不在板子前面加自己的铺陈（真要补，补在板子后面一两句）。板子只读：不改状态、不发船、不探活；「在跑」以进程表为准，账面状态只是旁证。停因按**同一类病**归并（烧完轮次／等签字／航道没排上／通道坏／交接单不合格），⛔ 不把通道故障和实质红混作一档。
 
+**签字口径（2026-12-05）**：「可提交签字」只认 `ready_to_commit`；`waiting_host_signature` 只表示宿主席尚未投票，单列「待宿主复核」，⛔ 写成「宿主一动就完」——goal 红、越界、其他席弃权时它也照样存在。`waiting` 归「等前置／外部」，⛔ 混进待签；当前在航或进程表仍活的卡即使留着上一轮 `waiting_host_signature` 回执，也不再列入复核。
+
 **回收判据（2026-12-04）**：`clean --report` 只看三件，顺序固定——① 有没有活引用（在航段的卡、命令里带该树路径的进程）② 卡还在不在（无 `task.json` 即无主）③ 卡是不是终态（`committed`／`cancelled`）。⛔ 不按天数判：停了三周的 `stuck` 卡，树里就是它卡住的现场。`--reap` 默认干跑，`--yes` 且交互终端才动盘；脏树先 `add -A` 后 `diff --cached --binary HEAD` 存 `.aurora/archives/<id>.patch`（含未跟踪文件，可 `git apply` 还原）再把树清干净走常规回收，⛔ 靠 `--force` 丢证据。每次回收落一行 `.aurora/reap.jsonl`；`status --json` 的 `reclaimable` 给概览。
 
 **判据层验证闸（1.25.0）**：`verify-lite` 校验「判据层快照」这类仓库——它自己按规矩不放运行层代码，所以验证器住在本 skill，校验对象用 `--repo` 指过去。七道机判闸：五段结构、原编号与风险等级、卷首计数、README 声明总量、中英目录表逐卷条数、外发指纹扫描、中英同步。全绿 rc=0，任一漂移逐条点名。
@@ -355,10 +357,17 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 `fix_command`、`goal_check`、`panel_commands`、`approval_policy`、`risk`、`smoke_command`、`falsifier` 这些是可选的，按需加（`falsifier`＝非空字符串数组，写「什么情况这张卡应判失败」的反向用例，只校验形状、⛔ 不进 `ready` 合取，进 `verdict.md` 缺口栏标「卡上判负条件」，旧卡兼容；**快道**：卡显式 `risk:low`＋`smoke_command` 且改动全在 docs/注释白名单、无 CI/构建/配置/Schema/安全红线、≤3 文件时，前台只跑 smoke 就放行，全量 test 后台补跑落 `evidence/deferred_test.json`；⛔ 判据链不变、smoke 红照旧重试；回执记 `risk`/`fast_lane`/`deferred_full_test`）。全部字段、默认值、容易踩的坑见[任务卡字段速查](#任务卡字段速查)。
 
 > **写测试命令：多根／慢测试写 `test_groups`，⛔ 不要写内联 `python3 -c` 串扫。**
-> 三条会把卡跑死的写法预检会警告：`capture_output=True`（「在拼命跑」与「卡死」同形）、
-> `timeout=600`（与静默看门狗阈值撞在同一秒）、一条命令串扫多个根（一根慢拖死整张卡）。
+> 三条会把卡跑死的写法里，`capture_output=True`（「在拼命跑」与「卡死」同形）**预检直接阻断**；
+> `timeout=600`（与静默看门狗阈值撞在同一秒）、一条命令串扫多个根（一根慢拖死整张卡）仍只警告。
 > 实测 83 张有 `test_command` 的卡里，26／22／31 张分别踩这三条。
 > 编排细节与判据见 [card-fields.md](references/card-fields.md) 的「测试编排」与「三条阻塞写法」。
+
+> **卡面命令在发船前会被真跑一次（2026-12-04）**：`build_command` 与 `goal_check` 各跑一遍
+> （仓根、超时 ≤120s），起不来（可执行文件不存在／shell 语法错／Python 抛异常／rc=127／126）
+> ⇒ 预检拒，码 `card_command_fault`，回执写明字段名与报错尾行，⛔ 不建 worktree、⛔ 不跑实现器。
+> `test_command`／`test_groups` 只做浅检（shell 语法＋首个可执行文件），⛔ 不跑完整测试。
+> 测试阶段 `test_command` 自己炸 ⇒ 记 `card_command_fault`，`attempts` 不加一、⛔ 不进 fix。
+> `AURORA_CARD_COMMAND_PREFLIGHT=0` 整段关闭。详见 card-fields.md「发船前试跑与测试自炸分诊」。
 
 ### 任务卡字段速查
 

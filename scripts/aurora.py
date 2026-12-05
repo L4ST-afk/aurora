@@ -65,6 +65,7 @@ EXIT_STATE_GATE = 8
 EXIT_ACCEPTANCE_CHANGED = 9
 EXIT_CLEAN_DIRTY = 10  # clean 遇到脏 worktree，原样保留（D3）
 EXIT_DELIVERY_PARTIAL = 11  # commit 已成功，但尚未接入正本
+EXIT_CLEAN_NOT_TERMINAL = 12  # clean 遇到非终态卡，拒收并原样保留（2026-12-05 补，见 clean_task）
 EXIT_WAIT_TIMEOUT = 4  # `wait` 等到超时仍未到终态（与 EXIT_PREFLIGHT 同值：都是「外部条件没到位」）
 
 # 停因 → 退出码。⛔ 未列出的停因落 EXIT_FAIL，不猜。
@@ -74,6 +75,8 @@ REASON_EXIT = {
     "acceptance_commands_missing": EXIT_PREFLIGHT,
     "review_quorum_invalid": EXIT_PREFLIGHT,
     "reviews_never_pass": EXIT_PREFLIGHT,
+    # 2026-12-04：卡面命令自己炸了（不是实现席的活没干好）⇒ 与预检拒同一档。
+    "card_command_fault": EXIT_PREFLIGHT,
     "attempts_exhausted": EXIT_ATTEMPTS,
     "violations": EXIT_VIOLATIONS,
     "tests_fail": EXIT_ATTEMPTS,
@@ -1432,7 +1435,7 @@ def init(repo, source, force=False):
             # 一张卡预检不过就把整批拦下来，是改坏既有行为（底线二）；而且「预检拒」
             # 本身就是 `run` 要落成 receipt 的一种停因（`preflight_refused`），
             # 在 init 就拦掉等于让那条路永远跑不到。收单张卡的硬拒在 `intake`。
-            blocking, _warnings = preflight_refusals(task, repo=repo)
+            blocking, _warnings = preflight_refusals(task, repo=repo, card_gate=False)
             if blocking:
                 warned_new.append((task_id, "；".join(
                     "{}：{}".format(item["code"], item["detail"]) for item in blocking)))
@@ -1642,7 +1645,9 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
                 print("规范化 {} 的 {}：{} → 花括号形态（防 sh 咬字节）".format(
                     card.get("id"), _field, "、".join(_changes)), file=sys.stderr)
             validate_task(task_with_default_roles(card, repo))
-            blocking, warnings = preflight_refusals(card, repo=repo)
+            # 入库阶段不试跑（card_gate=False）：这条命令刚从外部文件读进来，
+            # 在正本仓根真跑它等于替一张未审的卡执行副作用。发船前试跑在 `preflight`／`run` 里做。
+            blocking, warnings = preflight_refusals(card, repo=repo, card_gate=False)
             if blocking:
                 refused.append((label, "；".join("{}：{}".format(item["code"], item["detail"])
                                                 for item in blocking)))
@@ -2691,6 +2696,7 @@ NAUTICAL_STATE = {
 }
 NAUTICAL_HAZARD = {
     "preflight_refused": "出港文书没齐，拦门沙外只能候着",
+    "card_command_fault": "卡面写的命令自己起不来，船没出港就得先改卡",
     "attempts_exhausted": "连着触浅，得派人下水看船底",
     "cost_ceiling": "煤仓见了底，风顺也开不动",
     "violations": "误入禁航区，先退出来再说",
@@ -2706,6 +2712,7 @@ NAUTICAL_UNKNOWN = "海图上没画这一带，先抛锚测深"
 #   触礁／触浅＝真撞上了底；候潮＝等条件；缺煤＝钱不够；越界＝越权；候裁＝等人判。
 NAUTICAL_HAZARD_LABEL = {
     "preflight_refused": "候潮",
+    "card_command_fault": "改卡",
     "attempts_exhausted": "触浅",
     "cost_ceiling": "缺煤",
     "violations": "越界",
@@ -5014,6 +5021,232 @@ def _test_command_probe_hint(text):
     return None
 
 
+# ── 卡面命令发船前试跑（2026-12-04，aurora-card-command-preflight-p1）────────
+# 病灶：写卡的人在 build_command／test_command／goal_check 里手写 shell 或 Python，
+# 没有任何执行反馈——要等开船后跑了才知道对不对。2026-12-04 实况：宿主连写三版
+# test_command 都错（指向不存在的路径／忘了 capture_output／加了又被升级器删掉），
+# 两轮 attempt 全烧在卡面自己的 bug 上。
+CARD_COMMAND_PREFLIGHT_ENV = "AURORA_CARD_COMMAND_PREFLIGHT"
+# 发船前试跑的时间上限：只看「起没起得来」，⛔ 不等它把活干完。
+TRIAL_RUN_TIMEOUT = 120.0
+
+# shell 自己报的起手错（要求行首是 shell 前缀：⛔ 不把测试正文里碰巧出现的
+# "command not found" 当成卡面命令起不来）。
+_SHELL_FAULT_LINE_RE = re.compile(
+    r"^\s*(?:/[\w./-]*)?(?:sh|bash|zsh|dash)\s*:\s*(?:line\s+\d+\s*:\s*)?.*"
+    r"(?:command not found|not found|syntax error|unexpected end of file|bad substitution)",
+    re.IGNORECASE)
+_TRACEBACK_FRAME_RE = re.compile(r'File "([^"]+)", line (\d+)')
+# 「活还没干完」那一族异常：发船前实现还不存在，它们红得正常，⛔ 不算卡面命令的错。
+_NOT_CARD_FAULT_EXCEPTIONS = (
+    "AssertionError", "FileNotFoundError", "CalledProcessError", "SystemExit",
+    "PermissionError", "IsADirectoryError", "NotADirectoryError",
+)
+_SHELL_BUILTINS = frozenset((
+    "cd", "export", "set", "unset", "source", ".", "eval", "exec", "exit", "return",
+    "shift", "read", "trap", "local", "declare", "typeset", "alias", "time", "test",
+    "[", ":", "{", "}", "!", "if", "then", "else", "elif", "fi", "for", "while", "do",
+    "done", "case", "esac", "function",
+))
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WORD_RE = re.compile(r"^[A-Za-z0-9._@+-][A-Za-z0-9._@+/-]*$")
+
+
+def card_command_preflight_enabled():
+    """发船前试跑与测试自炸分诊的总开关（默认开；`AURORA_CARD_COMMAND_PREFLIGHT=0` 关）。"""
+    raw = str(os.environ.get(CARD_COMMAND_PREFLIGHT_ENV, "1")).strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+def _tail_line(text):
+    lines = [line.rstrip() for line in str(text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def command_start_fault(exit_code, output):
+    """命令「起不来」⇒ (报错尾行, 原因)；起得来（哪怕 rc=1）⇒ None。
+
+    只认三类：可执行文件起不来（126／127）、shell 语法错、Python 抛异常。
+    ⛔ rc 非零但没这三类 ⇒ 它起来了，只是判据没过 ⇒ 不是卡面命令的错。
+
+    ⛔ 「活还没干完」那一族异常不算起不来（2026-12-04）：发船前试跑时实现席的产物
+    还不存在，goal_check／build_command 去读它必然 FileNotFoundError／AssertionError。
+    拦下这种卡等于逼写卡的人把判据改写成退码形态才准发船——那是卡面在替实现席背锅。
+    """
+    text = str(output or "")
+    tail = _tail_line(text)
+    if exit_code in (126, 127):
+        return tail or ("exit=%s" % exit_code), "可执行文件起不来（exit=%s）" % exit_code
+    if "Traceback (most recent call last)" in text:
+        if any(tail.startswith(name) for name in _NOT_CARD_FAULT_EXCEPTIONS):
+            return None
+        return tail or "（Python 抛异常，输出里没有尾行）", "Python 抛异常"
+    for line in text.splitlines():
+        if _SHELL_FAULT_LINE_RE.search(line):
+            return line.strip()[:200], "shell 起不来"
+    return None
+
+
+def card_command_trial_runs(task, repo=None):
+    """发船前把 `build_command` 与 `goal_check` 各真跑一次（仓根、带超时）。
+
+    返回 [(字段, 报错尾行, 原因)]；空表＝都起得来。
+
+    ⛔ 不跑 `test_command`：全量自检 8 分钟，会拖慢每张卡——它只做浅检
+      （见 `card_test_command_shallow_faults`）。
+    ⛔ 超时不算起不来：它已经起来了，只是慢。
+    """
+    cwd = str(repo) if repo else os.getcwd()
+    env = _command_env("", None)
+    env["AURORA_REPO"] = cwd
+    env["AURORA_WORKTREE"] = cwd
+    faults = []
+    for field in ("build_command", "goal_check"):
+        command = task.get(field)
+        if not isinstance(command, str) or not command.strip():
+            continue
+        argv, use_shell = _shell_invocation(command)
+        try:
+            proc = subprocess.run(
+                argv, shell=use_shell, cwd=cwd, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                encoding="utf-8", errors="replace", timeout=TRIAL_RUN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            continue          # 起得来，只是慢
+        except OSError as exc:
+            faults.append((field, str(exc), "起不来"))
+            continue
+        fault = command_start_fault(proc.returncode, proc.stdout)
+        if fault:
+            faults.append((field, fault[0], fault[1]))
+    return faults
+
+
+def _first_command_word(command):
+    """命令的首个可执行词；认不出（变量开头／取不出）⇒ None（⛔ 不猜）。"""
+    try:
+        tokens = shlex.split(str(command or ""), posix=True)
+    except ValueError:
+        return None
+    for token in tokens:
+        if _ENV_ASSIGNMENT_RE.match(token):
+            continue
+        return token if _WORD_RE.match(token) else None
+    return None
+
+
+def _executable_missing(word, cwd):
+    if not word or word.startswith("$") or word in _SHELL_BUILTINS:
+        return False
+    if "/" in word:
+        path = Path(word) if os.path.isabs(word) else Path(cwd) / word
+        return not path.exists()
+    return shutil.which(word) is None
+
+
+def _shell_syntax_fault(command):
+    """`sh -n` 只解析不执行：语法过不去 ⇒ 尾行；检查器自己起不来 ⇒ None（⛔ 不猜）。"""
+    argv, use_shell = _shell_invocation(command)
+    argv = ["/bin/sh", "-n", "-c", command] if use_shell else [argv[0], "-n", argv[1], argv[2]]
+    try:
+        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return _tail_line(proc.stdout) or "shell 语法检查未过"
+    return None
+
+
+def _shallow_fault(command, cwd):
+    syntax_tail = _shell_syntax_fault(command)
+    if syntax_tail:
+        return ("shell 语法检查未过：{}".format(syntax_tail),
+                "卡面命令按 /bin/sh 解释（引擎就是这么跑的）；"
+                "先在仓根 `sh -n -c '<命令>'` 验一遍，改好再发船")
+    word = _first_command_word(command)
+    if _executable_missing(word, cwd):
+        return ("首个可执行文件 `{}` 在本机找不到：发船时同一条 PATH，会以 127 直接退出".format(word),
+                "写绝对路径，或确认它在引擎子进程的 PATH 里；改完在仓根单跑一遍")
+    return None
+
+
+def card_test_command_shallow_faults(task, repo=None):
+    """`test_command`／`test_groups` 只浅检：shell 语法 + 首个可执行文件在不在。
+
+    ⛔ 不在发船前跑完整测试。返回 [(字段, 说明, 修法)]。
+    """
+    cwd = str(repo) if repo else os.getcwd()
+    faults = []
+    command = task.get("test_command")
+    if isinstance(command, str) and command.strip():
+        fault = _shallow_fault(command, cwd)
+        if fault:
+            faults.append(("test_command", fault[0], fault[1]))
+    for idx, group in enumerate(task.get("test_groups") or [], 1):
+        if not isinstance(group, dict):
+            continue
+        label = "test_groups[{}]({})".format(idx, group.get("name") or "?")
+        group_cwd = str(group.get("cwd") or cwd)
+        cmd = group.get("cmd")
+        if isinstance(cmd, list):
+            word = str(cmd[0]) if cmd else ""
+            if _executable_missing(word, group_cwd):
+                faults.append((label,
+                               "首个可执行文件 `{}` 在本机找不到：发船时会以 127 直接退出".format(word),
+                               "写绝对路径，或确认它在引擎子进程的 PATH 里；改完单跑这一组"))
+        elif isinstance(cmd, str) and cmd.strip():
+            fault = _shallow_fault(cmd, group_cwd)
+            if fault:
+                faults.append((label, fault[0], fault[1]))
+    return faults
+
+
+def test_command_fault(result, changed_files=None):
+    """测试阶段自己炸了 ⇒ {"field", "why", "tail", "line"}；实现席的失败 ⇒ None。
+
+    ⛔ 把实现席代码导致的失败也分诊成卡面错，比不分诊更坏（人会去改卡而不是改代码）。
+    所以只在三条同时成立时才认：
+      ① 退出码 126／127（shell 根本起不来）；
+      ② 或 shell 自己报起手错（行首是 shell 前缀）；
+      ③ 或 Python Traceback 的**每一帧**都指向内联代码（`<string>`）或本机不存在的路径，
+         且异常不属于「活还没干完」那一族（AssertionError／FileNotFoundError…）。
+    只要有一帧指向真实存在的文件，就可能是实现席改坏的 ⇒ 照旧记 tests_fail。
+    """
+    if not isinstance(result, dict) or result.get("ok") or result.get("skipped"):
+        return None
+    # 超时／被看门狗掐死／自检抢锁：命令**已经起来了**，只是慢或撞了闸 ⇒ 不是卡面错。
+    if result.get("timeout") or result.get("silence_timeout") or result.get("stall_timeout") \
+            or result.get("selftest_busy"):
+        return None
+    exit_code = result.get("exit")
+    text = str(result.get("output") or "")
+    tail = _tail_line(text)
+    if exit_code in (126, 127):
+        return {"field": "test_command", "why": "可执行文件起不来（exit=%s）" % exit_code,
+                "tail": tail or ("exit=%s" % exit_code), "line": ""}
+    if "Traceback (most recent call last)" in text:
+        frames = _TRACEBACK_FRAME_RE.findall(text)
+        if not frames:
+            return None
+        for path, _lineno in frames:
+            if path.startswith("<"):
+                continue
+            if Path(path).exists():
+                return None      # 指向真实存在的文件 ⇒ 可能是实现席改坏的
+        if any(tail.startswith(name) for name in _NOT_CARD_FAULT_EXCEPTIONS):
+            return None          # 「活还没干完」那一族 ⇒ 照旧 tests_fail
+        return {"field": "test_command",
+                "why": "Python 抛异常，且 Traceback 每一帧都指向卡面内联代码",
+                "tail": tail,
+                "line": 'File "{}", line {}'.format(*frames[-1])}
+    for line in text.splitlines():
+        if _SHELL_FAULT_LINE_RE.search(line):
+            return {"field": "test_command", "why": "shell 起不来",
+                    "tail": tail, "line": line.strip()[:200]}
+    return None
+
+
 # ---------------------------------------------------------------- shell 变量安全化
 # 2026-12-02 定位到字节层（三次复现）：`$VAR` 后**紧贴非 ASCII 字符**时，`/bin/sh -c`
 # 会把多字节字符的头几个字节咬进变量名解析，剩下的字节成了孤立代理码位，子进程落盘时抛
@@ -5465,7 +5698,7 @@ def hold_for(task, hold=None, repo=None, now=None):
     return None
 
 
-def preflight_refusals(task, repo=None):
+def preflight_refusals(task, repo=None, card_gate=None):
     """甲批（2026-11-23 加）：在花钱之前就拒掉「按真值表永远不可能 ready」的卡。
 
     这些缺项以前都在实现+测试跑完之后才被发现（`goal` 无症状缺 `goal_check` 要等到 review 之后、
@@ -5475,9 +5708,14 @@ def preflight_refusals(task, repo=None):
 
     放宽（2026-11-23 晚）：`goal` 缺 `goal_check` 从阻断降为警告——goal 本来就不进裁决，
     缺验证手段不该让整张卡在夜间报废；`approval_policy=none` 是显式豁免，不再要求 review_commands。
+
+    `card_gate`（2026-12-04 加）：发船前试跑这一整套的总开关。缺省按
+    `AURORA_CARD_COMMAND_PREFLIGHT` 取；只读的调用点（`init`／`intake`／`dry-run`）
+    显式传 False——它们不该替人执行卡面命令，也不该因此改掉既有的收卡口径。
     """
     task = task_with_default_roles(task, repo)
     blocking, warnings = [], []
+    card_gate = card_command_preflight_enabled() if card_gate is None else bool(card_gate)
     # 临时停航（2026-12-01）：命中就拒发，并说清用哪条解的禁。
     _hold = hold_for(task, repo=repo) if repo else None
     if _hold:
@@ -5622,8 +5860,51 @@ def preflight_refusals(task, repo=None):
     # 阻塞写法（2026-12-02）：文档里写了两条禁令，但从来没人检查。
     # ⛔ 不拦——有些写法确实能跑通，预检不替人判「你这测试快不快」；
     # 但必须在花钱前把代价说清，否则炸的时候看起来像「测试失败」。
+    #
+    # 2026-12-04 提示分档：`capture_output=True` 从警告升成阻断——它是「会让命令跑不起来」
+    # 那一族（看门狗把心跳饿死在内存里），不再只是打一行字。升级器已经删掉的不重复拦：
+    # 这里看的是**字段里现在还有没有**。其余两条照旧只警告。
     for _field, _code, _detail, _fix in card_blocking_command_issues(task):
-        warnings.append({"code": _code, "detail": f"{_field}：{_detail}", "fix": _fix})
+        item = {"code": _code, "detail": f"{_field}：{_detail}", "fix": _fix}
+        if card_gate and _code == "card_command_capture_output" \
+                and _field in ("build_command", "test_command"):
+            blocking.append(item)
+        else:
+            warnings.append(item)
+    if card_gate:
+        # 升级器只删 build／test 两处的 capture_output；goal_check 里的没人碰。
+        if "capture_output=True" in str(task.get("goal_check") or ""):
+            blocking.append({
+                "code": "card_command_capture_output",
+                "detail": "goal_check：用了 capture_output=True：子进程的输出全被吞在内存里，"
+                          "「在拼命跑」与「卡死」在父进程侧完全同形，静默看门狗只能判死",
+                "fix": "去掉 capture_output，改成逐行转发（Popen + 读 stdout）",
+            })
+        # 发船前试跑：build_command 与 goal_check 各真跑一次（仓根、超时 ≤120s）。
+        # 起不来就拒，⛔ 不建 worktree、⛔ 不跑实现器。
+        for _field, _tail, _why in card_command_trial_runs(task, repo=repo):
+            blocking.append({
+                "code": "card_command_fault",
+                "detail": f"{_field} 起不来（发船前试跑）：{_why}；报错尾行：{_tail}",
+                "fix": f"改 {_field}：先在仓根单跑一遍（`{str(task.get(_field) or '')[:60]}`）"
+                       "确认它起得来再发船；实现席的改动此刻还不存在，"
+                       "所以只判「起没起得来」（Traceback／127／126），rc=1 不算阻断",
+            })
+        # test_command 只浅检：shell 语法 + 首个可执行文件在不在。
+        # ⛔ 不在发船前跑完整测试（全量自检 8 分钟，会拖慢每张卡）。
+        for _field, _detail, _fix in card_test_command_shallow_faults(task, repo=repo):
+            blocking.append({
+                "code": "card_command_fault",
+                "detail": f"{_field} 起不来（发船前浅检）：{_detail}",
+                "fix": _fix,
+            })
+    else:
+        warnings.append({
+            "code": "card_command_preflight_off",
+            "detail": "AURORA_CARD_COMMAND_PREFLIGHT=0：发船前试跑与测试自炸分诊已关闭，"
+                      "capture_output 退回警告（按旧行为发船）",
+            "fix": "确认这是你要的：卡面命令写错时要等开船后才知道，会白烧一轮 attempt",
+        })
     # 改动落在 worktree 之外（1.30.40，2026-11-27 真事故）：卡的 allowed_paths 指向**另一个仓**时，
     # worktree 永远是空的 ⇒ 回执写「改动 0 个文件」、指纹是空集，diff 范围与保护路径这两类证据对它全瞎。
     # 不拦（这类卡确实存在，且 build/test/goal 读绝对路径照样真验），但必须在花钱前说清「哪几类证据不覆盖」。
@@ -5736,6 +6017,15 @@ CHANNEL_FAULT_SIGNATURES = (
     "invalid api key",
     "token expired",
     "no available channel",
+    # ── 付费墙／额度 403（2026-12-05 加，现场：qoder MiniMax-M4／Step-5 全 403）──
+    # 报错原文 `inference.remoteChat.stream failed (403): {"pricingUrl":...}`。
+    # 旧表只有 `401 unauthorized`，403（额度尽／付费墙）一条不中 ⇒ 评审席投 abstain
+    # ⇒ review_quorum_not_reached，活全干完的卡死在票数上。认句式 `(403)` 与 `failed (403)`，
+    # ⛔ 不认厂商、不认模型名。注意：403 也可能是真鉴权失败，但都属「通道不可用」，
+    # 该换席或等额度，⛔ 不当实现失败。
+    "failed (403)",
+    "(403)",
+    "pricingurl",
     # ── 模型档下线／不可用（2026-12-05 加）────────────────────────────────
     # 现场：卡上写死 `--model promo-model`，该档解析到 "Kimi K3.1 Pro (Promo)" 并已下线，
     # 引擎回 `"error": "Kimi K3.1 Pro (Promo) isn't available right now. Pick another model."`。
@@ -5748,6 +6038,12 @@ CHANNEL_FAULT_SIGNATURES = (
     "model not available",
     "model_not_found",
     "invalid model",
+    # ── 浏览器自动化后端没起（2026-12-05 加，现场：deleg 卡实现席报 CDP is unavailable）──
+    # doubao-cli 类实现席走 CDP 连浏览器；后端进程没起或掉线时吐这类句。
+    # 与「模型档不可用」同理：插座没电，不是实现失败。修法是拉起后端再 resume。
+    "cdp is unavailable",
+    "browser is not running",
+    "devtools not reachable",
 )
 
 # 坏输出签名（2026-12-02 加，卡 aurora-evidence-honesty-p1）：实现器把**协议标记**当正文吐出来，
@@ -5828,12 +6124,17 @@ DOCTRINE_TEXT = (
 
 STUCK_META = {
     "preflight_refused": ("fix_card", "改卡：按 refusals[].fix 补齐后再 run（这张卡还没花过钱）"),
+    # 2026-12-04：卡面命令自己炸了 ⇒ 改卡，⛔ 别去改实现（attempts 没被扣）。
+    "card_command_fault": ("fix_card", "改卡：卡面命令自己起不来（见 receipt.card_command_fault "
+                                       "里的字段与报错尾行）。⛔ 不吃 attempt、⛔ 不进 fix 阶段——"
+                                       "先在仓根单跑一遍那条命令，改好再 run"),
     "adapter_missing": ("fix_card", "改卡：补 implement_command"),
     "acceptance_commands_missing": ("fix_card", "改卡：补 build_command 与 test_command"),
     "cost_ceiling": ("awaiting_budget", "等额度：提高 cost_ceiling 或另立预算后 run --resume"),
-    "attempts_exhausted": ("rework", "人接手：看 evidence/attempts 与 result.md，改实现、补 fix_command，"
-                                       "或写答复后 run --resume（尝试次数用尽后：改标准（验收/路径/命令/席次/max_attempts）会自动重开一段预算；"
-                                       "--rework 丢弃 worktree 重来）"),
+    "attempts_exhausted": ("rework", "人接手：先分诊再动手——worktree 有改动且测试真红⇒改实现或补 fix_command；"
+                                       "worktree 零改动（评审席报零交付/实现器空转）⇒不是代码坏，改 task.json 的 max_attempts（+1 即可）"
+                                       "自动重开一段预算后 run --resume，别急着改代码。"
+                                       "（改标准（验收/路径/命令/席次/max_attempts）会自动重开一段预算；--rework 丢弃 worktree 重来）"),
     "violations": ("rework", "人接手：改动越过 allowed_paths／protected_paths，先决定这些路径该不该动"),
     "tests_fail": ("rework", "人接手：build/test 没过，看 ledger 定位哪一步红"),
     # 2026-12-04 加：自检锁被占不是红（见 selftest_busy_result）。
@@ -10417,6 +10718,81 @@ def _run_task_locked(repo, task, from_disk, cost, resume, rework, as_json):
                         % step.get("exit"),
                         event="step_exit_ignored", exit=step.get("exit"))
             round_ok = step_ok and tests_ok and reviews_pass and acceptance_pass and goal_pass and not violations
+            # 2026-12-04（底线四）：test_command 自己炸了（Traceback／command not found／rc 127／126）
+            # ⇒ 记 `card_command_fault`：这是卡面命令有错，不是实现席的活没干好。
+            # ⛔ 不记 tests_fail、⛔ attempts 不加一、⛔ 不进 fix 阶段。
+            # 关闭开关（AURORA_CARD_COMMAND_PREFLIGHT=0）时整段不判，退回旧行为。
+            _card_fault = (test_command_fault(test_result, changed_files=changes)
+                           if card_command_preflight_enabled() else None)
+            if _card_fault:
+                _fault_cost, _fault_reported = measure_round_cost(
+                    step, build_result, test_result,
+                    *review_outputs(review_results), *review_outputs(acceptance_reviews),
+                    goal_result or {},
+                )
+                ledger["cost"] = round(float(ledger.get("cost") or 0.0) + _fault_cost, 6)
+                write_ledger(directory, ledger)
+                _fault_receipt = {
+                    "task_id": task_id,
+                    "state": "stuck",
+                    "reason": "card_command_fault",
+                    "blocking_stage": "card_command_fault",
+                    "card_command_fault": _card_fault,
+                    "run_id": run_identity["run_id"],
+                    "launch_id": run_identity["launch_id"],
+                    "attempt_id": run_identity["attempt_id"],
+                    "episode": run_identity["episode"],
+                    "episode_id": run_identity["episode_id"],
+                    "policy_version": run_identity["policy_version"],
+                    "build": build_result,
+                    "test": test_result,
+                    "changes": changes,
+                    "cost": cost_so_far,
+                    "cost_source": "caller" if cost_so_far is not None else "unknown",
+                    "cost_measured": round(float(ledger.get("cost") or 0.0), 6),
+                    # ⛔ 这一轮**没有**记账：attempts_used 与 attempts_total 都不含它。
+                    "attempts_used": attempts_used + len(attempts),
+                    "attempts_total": len(ledger.get("attempts") or []),
+                    "updated_at": utc_now(),
+                }
+                write_receipt(directory / "evidence" / "receipt.json", _fault_receipt)
+                (directory / "evidence" / "result.md").write_text(
+                    "# 天明渡航次报告（卡面命令自炸）\n\n"
+                    f"- Task: `{task_id}`\n"
+                    "- State: `stuck`\n"
+                    "- Blocked: `card_command_fault`（卡面命令有错，⛔ 不吃 attempt、⛔ 不进 fix）\n"
+                    f"- 字段：`{_card_fault['field']}`\n"
+                    f"- 判据：{_card_fault['why']}\n"
+                    + (f"- 位置：第 {_card_fault['line']} 行\n" if _card_fault.get("line") else "")
+                    + f"- 报错尾行：`{_card_fault['tail']}`\n"
+                    f"- Attempts: {len(attempts)}/{max_attempts}（本轮未计入）\n"
+                    f"- Build: {'PASS' if build_result['ok'] else 'FAIL'}\n"
+                    f"- Test: FAIL（命令自身起不来）\n",
+                    encoding="utf-8",
+                )
+                save_task(repo, task, "stuck",
+                          evidence={"reason": "card_command_fault",
+                                    "blocking_stage": "card_command_fault",
+                                    "card_command_fault": _card_fault,
+                                    "attempts": attempts,
+                                    "run_id": run_identity["run_id"],
+                                    "launch_id": run_identity["launch_id"],
+                                    "attempt_id": run_identity["attempt_id"],
+                                    "episode": run_identity["episode"],
+                                    "episode_id": run_identity["episode_id"],
+                                    "policy_version": run_identity["policy_version"]},
+                          worktree=worktree, branch=branch)
+                log(directory,
+                    "STOP card_command_fault：%s 起不来（%s）——卡面命令有错，⛔ 不吃 attempt、⛔ 不进 fix"
+                    % (_card_fault["field"], _card_fault["why"]),
+                    event="stop", reason="card_command_fault",
+                    blocking_stage="card_command_fault",
+                    attempts_used=len(attempts), max_attempts=max_attempts)
+                print("⛔ 卡面命令自炸：{}（{}）——改卡再 run，本轮不消耗 attempt".format(
+                    _card_fault["field"], _card_fault["why"]), file=sys.stderr)
+                if as_json:
+                    print(json.dumps(_fault_receipt, ensure_ascii=False, indent=2))
+                return REASON_EXIT["card_command_fault"]
             # 真实推进清零通道故障 streak（2026-12-02）：实现器真跑起来了、或这轮真动了文件，
             # 都算「插座通了」，⛔ 不把三天前那两次故障累加到今天。
             if (step_ok or changes) and reset_channel_fault_streak(ledger):
@@ -11903,6 +12279,16 @@ def autocommit_task(repo, task_id, message=None, land=None):
     return rc
 
 
+# ── 提交口径（2026-12-05 用户令明确）────────────────────────────────────────
+#
+# 本库语境里，用户说的「提交」**一律指提交到正本**（当前检出分支），不是只落在
+# worktree 分支上。所以下游表述与回执文案禁止把「已提交」与「已落地」混用：
+#   · 「commit 到分支」≠ 交付；落地前 result.md 一律写「已提交到分支，待 land 进正本」；
+#   · 「提交到正本」才指 cherry-pick/land 完成；`landed: true` 才算数；
+#   · 人说的「这批提交了」若 worktree 分支有货而正本没有，先 land 再报账，⛔ 不报「已提交」。
+# 判据：看正本 `git log` 有没有这笔改动，不看分支。
+
+
 # ── 落地 land：把卡上已提交的活直接接入正本（2026-11-30 教师令）──────────────
 #
 # 现场：`commit` 只往 worktree 的分支上提交，卡进 `committed` 就停在那里，正本
@@ -12312,6 +12698,33 @@ def clean_task(repo, task_id, force=False, interactive=None, dry_run=False, quie
             log(directory, "clean blocked: ready_to_commit needs commit signature",
                 event="clean_blocked", reason="awaiting_commit")
             return EXIT_CLEAN_DIRTY
+        # 2026-12-05 补（真事故）：`clean_all` 原先不看状态，把**所有**带 worktree 的卡都交给
+        # 本函数；而本函数对非 `committed` 的卡一律 `save_task(..., "cancelled")`——
+        # 于是一次「清磁盘」把 14 张 pending 卡静默写成已作废（12:25:53–12:26:14，pid 17241），
+        # 卡上的 `reason` 还是它们各自上一轮 evidence 的残留文案，看起来像有人判过。
+        # 回收的语义是「活已不需要这棵树」，不是「这趟不干了」：只有终态才成立。
+        # ⛔ 不要把这一条降级成提示——state 是账，写错一次就要靠人肉复原。
+        # 位置有两处讲究（2026-12-05 自检红灯后调整）：
+        #   - 在脏保护与待签字闸**之后**：这两道更急（会丢活），它们该先说话；
+        #   - `--force` 是人的显式否决，仍可穿过本闸（与待签字闸同口径）；
+        #   - 唯一的例外是「ready_to_commit 且分支已有提交」：活已落盘、只差归位，
+        #     按既有路径回收，不属于本事故。
+        if (state not in RECLAIM_TERMINAL_STATES and not force
+                and not (state == "ready_to_commit" and _branch_has_commits)):
+            shown = state or "未知"
+            if dry_run:
+                if not quiet:
+                    print("DRY 跳过 {}：state={} 不是终态，树里可能还有活".format(task_id, shown),
+                          file=sys.stderr)
+                return EXIT_CLEAN_NOT_TERMINAL
+            print("clean 拒收 {}：state={} 不是终态（只有 committed／cancelled 可回收）。".format(
+                task_id, shown), file=sys.stderr)
+            print("  卡还在等活：要停一趟用 `aurora hold --task {}`（⛔ 不动 state）；"
+                  "真要作废得人工改 state 并写清理由——clean 不替人做这个决定。".format(task_id),
+                  file=sys.stderr)
+            log(directory, "clean blocked: not terminal (state={})".format(shown),
+                event="clean_blocked", reason="not_terminal", state=shown)
+            return EXIT_CLEAN_NOT_TERMINAL
         if dry_run:
             if not quiet:
                 target = "目录"
@@ -12369,6 +12782,11 @@ def autoclean_enabled(repo):
 
 
 AUTOCLEAN_STATES = ("committed", "cancelled")
+
+# 2026-12-05：`clean_task` 的唯一合法入口态。回收＝「活已不需要这棵树」，
+# 只有这两态成立；pending／stuck／testing 等一律拒收，⛔ 不再顺手改 state。
+# 事故背景见 clean_task 内的注释（14 张 pending 被一次批量回收写成 cancelled）。
+RECLAIM_TERMINAL_STATES = ("committed", "cancelled")
 
 # ⛔ 为什么 `ready_to_commit` 不在自动回收名单里（与卡面文字的一处有意偏差，2026-11-27）：
 # 卡面写的是「ready_to_commit／committed／cancelled 且 worktree 干净就回收」，但 `ready_to_commit`
@@ -12462,7 +12880,8 @@ def clean_all(repo, dry_run=True, interactive=None):
         code = clean_task(repo, task_id, force=False, interactive=interactive, dry_run=dry_run)
         if code == 0:
             cleaned.append(task_id)
-        elif code == EXIT_CLEAN_DIRTY:
+        else:
+            # 10＝脏树，12＝非终态；两者都原样保留，⛔ 不因为「批量」就降格处理。
             skipped.append(task_id)
     verb = "可收" if dry_run else "已收"
     print("{} {} 张：{}".format(verb, len(cleaned), "、".join(cleaned) if cleaned else "（无）"))
@@ -14349,6 +14768,11 @@ def cmd_crew(repo: Path, args) -> int:
         for a, b, m in crew.model_conflicts(state):
             print(f"⚠️ {a} 与 {b} 用了同一个模型 {m}——两席同源会稀释分歧信号，"
                   f"建议换掉一个（软限制，不拦）", file=sys.stderr)
+        # 2026-12-05 用户令：宿主坐评审席（船长／大副／二副）≥2 席时软提醒——
+        # 独立互核被折叠成单点人工。只报不拦。
+        _hosted, _hint = crew.host_seat_conflicts(state)
+        if _hint:
+            print(_hint, file=sys.stderr)
 
         miss = crew.missing_roles(state)
         if miss:

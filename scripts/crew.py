@@ -820,6 +820,41 @@ def _landing_from_output(harness: str, output: str) -> tuple[str, str, bool]:
     return "", "", False
 
 
+# ── 探活正文故障扫描（2026-12-05 加，假阳性修复）────────────────────────────
+# 现场：qoder 通道实测 403（`inference.remoteChat.stream failed (403): {"pricingUrl":…}`），
+# 但桥仍打 `__AUR_LANDING__{…model…}` 行 ⇒ `_landing_from_output` 读到落档就 ran_ok=True
+# ⇒ `_model_ok` 匹配上 ⇒ probe_model 报 `ok: True`。于是 crew probe 印「全员可用」，
+# 真跑却 403，卡发上去白烧 attempt。**「桥打了落档行」≠「通道可用」。**
+# 这里在判 ok 之前扫一眼正文：命中通道级硬错就压成不可用。
+# ⛔ 正本签名表在 aurora.py::CHANNEL_FAULT_SIGNATURES（全表，含模型下线／CDP 等运行期签名）；
+#    探活只核「通道级硬错」这一窄类，且 crew 被 aurora import、不能反向 import（循环），
+#    故此处持一份探活子集。改 aurora 主表时记得同步这子集的对应项。
+PROBE_FAULT_SIGNATURES = (
+    "failed (403)", "(403)", "pricingurl",
+    "401 unauthorized", "invalid api key", "token expired",
+    "usage limit reached", "free usage limit reached", "quota exceeded",
+    "rate limit exceeded", "fair-use limit reached",
+    "credential_missing", "no available channel", "your session needs a refresh",
+    "isn't available right now", "is not available right now", "pick another model",
+    "model not available", "model_not_found", "invalid model",
+)
+
+
+def _probe_fault_hit(output: str) -> str | None:
+    """探活正文命中通道级硬错就返回命中的那一条；没命中返回 None。
+
+    与 aurora.channel_fault_signature 同源口径：认报错原文子串，⛔ 不看退出码、
+    ⛔ 不认厂商／模型名。探活正文是错误回执 ⇒ 这一席「现在不可用」，不是「核过」。
+    """
+    low = (output or "").lower()
+    if not low.strip():
+        return None
+    for sig in PROBE_FAULT_SIGNATURES:
+        if sig in low:
+            return sig
+    return None
+
+
 def _probe_cli(declared: dict, timeout: int) -> dict:
     """本机 CLI 席探活：真派一句最小问，判它能不能把话送出去。
 
@@ -883,14 +918,19 @@ def _uses_local_cli_recipe(command: str) -> bool:
     return bool(node) and node in cmd
 
 
-def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
+def probe_model(command: str, declared: dict, timeout: int = 180, say=None) -> dict:
     """真跑一次，比对回执里的落档模型与声明是否一致。
 
     做法：把角色命令里的任务替换成最小提示，按 harness 构造探活命令，
     从**该 harness 自己的回执字段**读落档，与声明比对。
     ⛔ 不改角色的其它参数（--model / --mode 原样保留）。
     ⛔ 不看退出码、不看 ok:true——只看落档（本地AI通道 45 号档）。
+
+    `say` 可注入：自检里的**夹具探活**不该把横幅打进被测卡的 test 日志。
+    12-05 荣新号 61202QC 实测：自检三段夹具探活把「探活 sx gemini/gemini-4-hydrogen」
+    原样写进卡日志三次，看起来像这趟卡在测 gemini，实际一次网络请求都没发。
     """
+    _emit = say or _say
     expect_provider = str(declared.get("provider") or "")
     expect_model = str(declared.get("model") or "")
     if not expect_provider or not expect_model:
@@ -936,14 +976,14 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
            f'AURORA_TASK_ID="probe"; ' + cmd)
 
     tag = (str(declared.get("_role") or "").strip() or "?")
-    _say(f"[{tag}] 探活 {harness} {expect_provider}/{expect_model}（最多 {timeout}s，边跑边报）")
+    _emit(f"[{tag}] 探活 {harness} {expect_provider}/{expect_model}（最多 {timeout}s，边跑边报）")
     try:
         _out, _err, _rc = _run_streaming(cmd, timeout, f"[{tag}] probe")
     except subprocess.TimeoutExpired:
-        _say(f"探活超时（{timeout}s）")
+        _emit(f"探活超时（{timeout}s）")
         return {"ok": False, "reason": f"模型探活超时（{timeout}s）"}
     except Exception as exc:  # noqa: BLE001
-        _say(f"探活起不来：{exc}")
+        _emit(f"探活起不来：{exc}")
         return {"ok": False, "reason": f"模型探活起不来：{exc}"}
 
     actual_provider, actual_model, ran_ok = _landing_from_output(harness, _out or "")
@@ -957,6 +997,16 @@ def probe_model(command: str, declared: dict, timeout: int = 180) -> dict:
         head = (_out or "").strip().splitlines()
         hint = head[0][:120] if head else "（无输出）"
         return {"ok": False, "reason": f"探活没回可解析的落档：{hint}"}
+
+    # 2026-12-05 假阳性修复：桥打了落档行 ≠ 通道可用。先扫正文有没有通道级硬错
+    # （403／额度／下线），命中就压成不可用，⛔ 不让 403 席报「全员可用」。
+    _fault = _probe_fault_hit(_out or "")
+    if _fault:
+        head = (_out or "").strip().splitlines()
+        hint = head[0][:120] if head else "（无输出）"
+        return {"ok": False, "channel_fault": _fault,
+                "reason": (f"探活正文是通道错误回执（命中 {_fault!r}），不是可用回话："
+                           f"这一席现在不可用，去换席或等额度重置，⛔ 别改代码。原文首行：{hint}")}
 
     if not actual_model and _kind_of(harness) in ("plain", "json_cli") or (
             not actual_model and harness in ("doubao", "bridge")):
@@ -1333,6 +1383,31 @@ def model_conflicts(crew_state: dict, pairs=(("captain", "mate"),)) -> list:
         if ma.get("provider") and ma.get("model") and ma == mb:
             out.append((a, b, f"{ma.get('provider')}/{ma.get('model')}"))
     return out
+
+
+# 评审席里可被指定为宿主的那几席（水手⛔不在内：水手＝宿主是「当前执行 agent
+# 亲自改文件」的另一形态，不涉及投票同源问题）。2026-12-05 用户令：开箱选角时
+# 宿主坐评审席要**适时软提醒**——机制上合法（host_seat 只递票不替人判、不触发
+# 修复），但多席全宿主＝独立互核折叠成单点人工，分歧信号被稀释。
+REVIEW_HOST_SEATS = ("captain", "mate", "second_mate")
+
+
+def host_seat_conflicts(crew_state: dict) -> list:
+    """软提醒检查：评审席被指定为宿主的有几席；≥2 时提醒独立性稀释。
+
+    返回 ([hosted_roles], 提示文案 or None)。文案 None＝不用提醒（0 或 1 席宿主
+    是常态：宿主坐船长席正是 2026-12-05 用户令 B 的定案形态）。
+    ⛔ 只报不拦——用户要全宿主也合法，那是裁决质量问题不是健壮性问题。
+    """
+    hosted = [r for r in REVIEW_HOST_SEATS
+              if ((crew_state.get(r) or {}).get("model") or {}).get("provider") == "host"]
+    if len(hosted) < 2:
+        return hosted, None
+    return hosted, (
+        f"⚠️ 软提醒：{'、'.join(hosted)} 三席里 {len(hosted)} 席都是宿主签字——机制上合法"
+        "（host_seat 只递票、不替人判，闸一道不少），但多席全宿主等于把独立互核折叠成"
+        "单点人工：同一双眼看三遍，分歧信号被稀释，quorum 实际只剩一个人。建议至少留一席"
+        "给活通道机器席（软提醒，不拦）。")
 
 
 def resolve_fallback(crew: dict, role: str, probe_result: dict | None = None) -> dict:

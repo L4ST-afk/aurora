@@ -1319,7 +1319,12 @@ def _run_terminal_guard_probe(root, aurora_script=AURORA):
             "exclusive": True, "cost_ceiling": 1,
             "implement_command": python_command(
                 "from pathlib import Path; " + implementation + "Path('product.txt').write_text('done')"),
-            "build_command": python_command("from pathlib import Path; assert Path('product.txt').is_file()"),
+            # 2026-12-04：发船前试跑会真跑 build_command，断言式写法在仓根必抛
+            # AssertionError（实现席的产物此刻还不存在）⇒ 会被 card_command_fault 拦。
+            # 改成「不满足就退 1」——语义不变（缺产物照样红），只是不再抛异常。
+            "build_command": python_command(
+                "import sys; from pathlib import Path; "
+                "sys.exit(0 if Path('product.txt').is_file() else 1)"),
             "test_command": python_command(
                 "from pathlib import Path; " + check + "assert Path('product.txt').read_text() == 'done'"),
         }
@@ -1570,7 +1575,11 @@ def _usage_ledger_race_probe(root, aurora_script=AURORA):
         "implement_command": command(
             "from pathlib import Path; Path('docs').mkdir(exist_ok=True); "
             "Path('docs/fixture.md').write_text('fixture')"),
-        "build_command": command("from pathlib import Path; assert Path('docs/fixture.md').is_file()"),
+        # 2026-12-04：发船前试跑会真跑 build_command；断言式写法在仓根必抛 AssertionError
+        # （产物由实现席产出，此刻还不存在）⇒ 会被 card_command_fault 拦。改成退码形态，语义不变。
+        "build_command": command(
+            "import sys; from pathlib import Path; "
+            "sys.exit(0 if Path('docs/fixture.md').is_file() else 1)"),
         "smoke_command": command(
             "from pathlib import Path; assert Path('docs/fixture.md').read_text() == 'fixture'"),
         "test_command": command("print('local full test')"),
@@ -2400,6 +2409,32 @@ def main():
             and receipt.get("goal", {}).get("check") is None
         )
 
+        # 测试命令自炸分诊（2026-12-04，底线四）：test_command 自己抛异常 ⇒ 记 card_command_fault，
+        # ⛔ 不记 tests_fail、⛔ attempts 不加一、⛔ 不进 fix 阶段（给了 max_attempts=2 也只用 0 次）。
+        cmd_fault = dict(base, id="cmdfault", name="CmdFault", max_attempts=2,
+                         test_command="python3 -c \"print(None[0])\"")
+        write(repo / "tasks.json", json.dumps({"tasks": [cmd_fault]}))
+        run(repo, "init", "--file", "tasks.json")
+        cmd_fault_run = run(repo, "run", "--task", "cmdfault")
+        cmd_fault_receipt = json.loads(
+            (repo / ".aurora" / "tasks" / "cmdfault" / "evidence" / "receipt.json").read_text())
+        cmd_fault_ledger = json.loads(
+            (repo / ".aurora" / "tasks" / "cmdfault" / "ledger.json").read_text())
+        total += 1; passed += test(
+            "测试命令自炸 ⇒ 回执记 card_command_fault，且写明是哪个字段",
+            cmd_fault_receipt.get("reason") == "card_command_fault"
+            and (cmd_fault_receipt.get("card_command_fault") or {}).get("field") == "test_command",
+        )
+        total += 1; passed += test(
+            "测试命令自炸 ⇒ attempts 不加一（账本里 0 条），⛔ 不烧实现席的重试次数",
+            cmd_fault_receipt.get("attempts_used") == 0
+            and not (cmd_fault_ledger.get("attempts") or []),
+        )
+        total += 1; passed += test(
+            "测试命令自炸 ⇒ 退出码走预检档（4），⛔ 不是 attempts 用尽（5）",
+            cmd_fault_run.returncode == 4,
+        )
+
         # 反馈层（2026-11-23 加）
         fb_side = dict(base, id="fbside", goal_check="python3 -c \"print('goal ok')\"",
                        feedback_command="python3 -c \"open('src/sneak.txt','w').write('x')\"")
@@ -2992,10 +3027,18 @@ def main():
         # run 就先撞 adapter_missing／acceptance_commands_missing，目标卡连 receipt 都没有。
         notice_repo = repo / "notice-fixture"
         _git_init(notice_repo)
+        # 2026-12-05：撞坞判据收窄成**文件级**（同一个文件才算撞），目录级不再聚簇。
+        # 夹具跟着改成「两张卡声明同一个文件」，否则这条用例测的是空集。
+        write(notice_repo / "src" / "shared.py", "x = 1\n")
         write(notice_repo / ".aurora" / "tasks.json", json.dumps({"tasks": [
-            {"id": "n1", "name": "甲", "allowed_paths": ["src/"]},
-            {"id": "n2", "name": "乙", "allowed_paths": ["src/search/"]},
+            {"id": "n1", "name": "甲", "allowed_paths": ["src/shared.py"]},
+            {"id": "n2", "name": "乙", "allowed_paths": ["src/shared.py"]},
         ]}))
+        # 2026-12-05：撞坞告警按用户令改成「日常不吭声」（只有一处 ≥ BERTH_LOUD_CLUSTER
+        # 张卡、或显式 AURORA_BERTH_NOTICE=1 才出声）。这组用例验的是**告警条怎么组装**，
+        # 不是静默策略，所以显式把它叫醒；策略本身另有专门用例钉住。
+        _berth_env_prev = os.environ.get("AURORA_BERTH_NOTICE")
+        os.environ["AURORA_BERTH_NOTICE"] = "1"
         notices = view.collect_notices(
             notice_repo,
             [{"id": "n1", "vessel": "甲", "cost_measured": 1.2, "cost_ceiling": 1.0},
@@ -3020,6 +3063,10 @@ def main():
             view.collect_notices(notice_repo, [], [], now)[0]["id"]
             == view.collect_notices(notice_repo, [], [], now)[0]["id"],
         )
+        if _berth_env_prev is None:
+            os.environ.pop("AURORA_BERTH_NOTICE", None)
+        else:
+            os.environ["AURORA_BERTH_NOTICE"] = _berth_env_prev
 
         # 豆包 GUI 席的起手前提（2026-11-27 加，用户令）：实测三次都是 EXIT=2，
         # 因为 CLI 起手要点「新工作任务」回首页，App 不在这页它不会自己切。
@@ -3038,8 +3085,9 @@ def main():
         )
         total += 1; passed += test(
             "船员有豆包席时界面要提醒「本地电脑靠一句话、且不落盘」",
-            any("本地电脑" in n["title"] for n in view.collect_notices(
-                notice_repo, [], [{"seat": "sailor", "provider": "doubao", "model": "自动"}], now)),
+            any("豆包席两条起手须知" in n["title"] and "本地电脑" in n["desc"]
+                for n in view.collect_notices(
+                    notice_repo, [], [{"seat": "sailor", "provider": "doubao", "model": "自动"}], now)),
         )
         _b3, _w3 = aurora.preflight_refusals({
             "id": "gb3", "implementer": "crew",
@@ -3176,18 +3224,149 @@ def main():
             "approval_policy": "none", "cost_ceiling": 1.0,
         })
         _blk_codes = [w.get("code") for w in _wb]
+        _blk_block = [b.get("code") for b in _bb]
         total += 1; passed += test(
-            "阻塞写法：capture_output=True 要警告（「在拼命跑」与「卡死」同形，看门狗只能判死）",
-            "card_command_capture_output" in _blk_codes,
+            "提示分档（2026-12-04）：capture_output=True 从警告升成阻断——它会让命令跑不起来",
+            "card_command_capture_output" in _blk_block,
         )
         total += 1; passed += test(
-            "阻塞写法：timeout=600 要警告（与静默看门狗阈值撞在同一秒）",
-            "card_command_timeout_at_watchdog" in _blk_codes,
+            "阻塞写法：timeout=600 仍只警告（命令起得来，只是与看门狗撞秒）",
+            "card_command_timeout_at_watchdog" in _blk_codes
+            and "card_command_timeout_at_watchdog" not in _blk_block,
+        )
+        # 底线五：开关关掉 ⇒ 阻断与分诊一并退回旧行为，回执里留一行说明。
+        _gate_bak = os.environ.get("AURORA_CARD_COMMAND_PREFLIGHT")
+        try:
+            os.environ["AURORA_CARD_COMMAND_PREFLIGHT"] = "0"
+            _boff, _woff = aurora.preflight_refusals({
+                "id": "blkoff", "implementer": "host", "build_command": "true",
+                "test_command": 'python3 -c "import subprocess;subprocess.run([\'x\'],capture_output=True,timeout=600)"',
+                "approval_policy": "none", "cost_ceiling": 1.0,
+            })
+        finally:
+            if _gate_bak is None:
+                os.environ.pop("AURORA_CARD_COMMAND_PREFLIGHT", None)
+            else:
+                os.environ["AURORA_CARD_COMMAND_PREFLIGHT"] = _gate_bak
+        total += 1; passed += test(
+            "AURORA_CARD_COMMAND_PREFLIGHT=0：capture_output 退回警告、⛔ 不再阻断，并留一行说明",
+            "card_command_capture_output" in [w.get("code") for w in _woff]
+            and not [b for b in _boff if b.get("code") == "card_command_capture_output"]
+            and "card_command_preflight_off" in [w.get("code") for w in _woff],
+        )
+        # goal_check 里的 capture_output 升级器不碰（它常靠 .stdout 解析），所以预检直接拦。
+        _bgc, _wgc = aurora.preflight_refusals({
+            "id": "gc", "implementer": "host", "build_command": "true", "test_command": "true",
+            "approval_policy": "none", "cost_ceiling": 1.0,
+            "goal_check": 'python3 -c "import subprocess;subprocess.run([\'true\'],capture_output=True)"',
+        })
+        total += 1; passed += test(
+            "goal_check 里的 capture_output=True 也阻断（码 card_command_capture_output）",
+            "card_command_capture_output" in [b.get("code") for b in _bgc],
+        )
+        # ── 发船前试跑（底线一）：build_command／goal_check 各真跑一次，起不来就拒 ──
+        _bok, _ = aurora.preflight_refusals({
+            "id": "trial-ok", "implementer": "host", "build_command": "true",
+            "test_command": "true", "goal_check": "true",
+            "approval_policy": "none", "cost_ceiling": 1.0,
+        })
+        total += 1; passed += test(
+            "发船前试跑·正例：好命令 rc=0 放行（⛔ 不误拦）",
+            not [b for b in _bok if b.get("code") == "card_command_fault"],
+        )
+        _bbad, _ = aurora.preflight_refusals({
+            "id": "trial-bad", "implementer": "host",
+            "build_command": "python3 -c \"print(None[0])\"",
+            "test_command": "true", "goal_check": "true",
+            "approval_policy": "none", "cost_ceiling": 1.0,
+        })
+        _bad_faults = [b for b in _bbad if b.get("code") == "card_command_fault"]
+        total += 1; passed += test(
+            "发船前试跑·负例：python3 -c \"print(None[0])\" 被拒，回执写明字段与报错尾行",
+            bool(_bad_faults) and "build_command" in _bad_faults[0]["detail"]
+            and "TypeError" in _bad_faults[0]["detail"],
+        )
+        _bmiss, _ = aurora.preflight_refusals({
+            "id": "trial-miss", "implementer": "host",
+            "build_command": "definitely-not-a-real-binary-xyz --flag",
+            "test_command": "true", "goal_check": "true",
+            "approval_policy": "none", "cost_ceiling": 1.0,
+        })
+        total += 1; passed += test(
+            "发船前试跑·负例：不存在的可执行文件被拒（127 在花钱前就现形）",
+            any(b.get("code") == "card_command_fault" and "build_command" in b["detail"]
+                for b in _bmiss),
+        )
+        # ── test_command 只浅检（底线二）：语法 + 首个可执行文件，⛔ 不跑完整测试 ──
+        _bsh, _ = aurora.preflight_refusals({
+            "id": "shallow-miss", "implementer": "host", "build_command": "true",
+            "test_command": "definitely-not-a-real-binary-xyz", "goal_check": "true",
+            "approval_policy": "none", "cost_ceiling": 1.0,
+        })
+        total += 1; passed += test(
+            "浅检·负例：test_command 首个可执行文件不存在 ⇒ 阻断（⛔ 不跑完整测试也能现形）",
+            any(b.get("code") == "card_command_fault" and "test_command" in b["detail"]
+                for b in _bsh),
+        )
+        _bsyn, _ = aurora.preflight_refusals({
+            "id": "shallow-syntax", "implementer": "host", "build_command": "true",
+            "test_command": "python3 -c \"print(1\" &&", "goal_check": "true",
+            "approval_policy": "none", "cost_ceiling": 1.0,
+        })
+        total += 1; passed += test(
+            "浅检·负例：test_command shell 语法过不去 ⇒ 阻断",
+            any(b.get("code") == "card_command_fault" for b in _bsyn),
+        )
+        _btgb, _ = aurora.preflight_refusals({
+            "id": "tg-miss", "implementer": "host", "build_command": "true",
+            "test_groups": [{"name": "a", "cmd": ["definitely-not-a-real-binary-xyz"], "tier": "fast"}],
+            "approval_policy": "none", "cost_ceiling": 1.0,
+        })
+        total += 1; passed += test(
+            "浅检·负例：test_groups 里某一组首词不存在 ⇒ 逐组同样阻断",
+            any(b.get("code") == "card_command_fault" and "test_groups" in b["detail"]
+                for b in _btgb),
+        )
+        # ── 测试命令自炸分诊（底线四）：卡面错 ≠ 实现席没干好 ──
+        _fault127 = aurora.test_command_fault(
+            {"ok": False, "exit": 127, "output": "sh: 1: nope: not found\n"})
+        total += 1; passed += test(
+            "分诊·正例：rc=127 ⇒ 记 card_command_fault（卡面命令有错）",
+            bool(_fault127) and _fault127["field"] == "test_command",
+        )
+        _fault_tb = aurora.test_command_fault({
+            "ok": False, "exit": 1,
+            "output": ("Traceback (most recent call last):\n"
+                       '  File "<string>", line 1, in <module>\n'
+                       "TypeError: 'NoneType' object is not subscriptable\n"),
+        })
+        total += 1; passed += test(
+            "分诊·正例：Traceback 每一帧都指向卡面内联代码 ⇒ 记 card_command_fault",
+            bool(_fault_tb) and "TypeError" in _fault_tb["tail"],
+        )
+        _not_fault_file = aurora.test_command_fault({
+            "ok": False, "exit": 1,
+            "output": ("Traceback (most recent call last):\n"
+                       '  File "{}", line 10, in f\n'
+                       "AssertionError\n").format(SKILL_ROOT / "scripts" / "aurora.py"),
+        })
+        total += 1; passed += test(
+            "分诊·负例：Traceback 指向真实存在的文件 ⇒ 照旧 tests_fail（⛔ 不许把实现席的失败算成卡面错）",
+            _not_fault_file is None,
+        )
+        _not_fault_assert = aurora.test_command_fault({
+            "ok": False, "exit": 1,
+            "output": ("Traceback (most recent call last):\n"
+                       '  File "<string>", line 1, in <module>\n'
+                       "AssertionError\n"),
+        })
+        total += 1; passed += test(
+            "分诊·负例：AssertionError 属「活还没干完」那一族 ⇒ 照旧 tests_fail",
+            _not_fault_assert is None,
         )
         total += 1; passed += test(
-            "阻塞写法：⛔ 不拦——这些写法有些确实能跑通，预检不替人判「你这测试快不快」",
-            not [b for b in _bb if str(b.get("code")).startswith("card_command_capture")
-                 or b.get("code") == "card_command_timeout_at_watchdog"],
+            "分诊·负例：测试通过（ok=True）⇒ 不分诊",
+            aurora.test_command_fault({"ok": True, "exit": 0, "output": ""}) is None,
         )
         _bm, _wm = aurora.preflight_refusals({
             "id": "blk2", "implementer": "host", "build_command": "true",
@@ -3425,7 +3604,7 @@ def main():
         _dtxt = " ".join(n["title"] + n["desc"] for n in _dn)
         total += 1; passed += test(
             "界面上豆包席要挂一条「起手要工作首页」的提醒，且写明 EXIT=2 与「不会自己切」",
-            "工作」首页" in _dtxt and "EXIT=2" in _dtxt and "不会自己切" in _dtxt,
+            "工作」首页" in _dtxt and "EXIT=2" in _dtxt and "不会自己导航" in _dtxt,
         )
         total += 1; passed += test(
             "待核修复文案也补了这一步（⓪ 先停在「工作」首页）",
@@ -4639,7 +4818,10 @@ def main():
                 f"Path(r'{trace}').open('a').write('impl\\n'); "
                 f"Path('src.txt').write_text('code')\""
             ),
-            "build_command": "python3 -c \"from pathlib import Path; Path('src.txt').read_text()\"",
+            # 2026-12-04：发船前试跑会真跑 build_command；读不存在的 src.txt 会抛
+            # FileNotFoundError ⇒ 会被 card_command_fault 拦。改成退码形态，语义不变。
+            "build_command": ("python3 -c \"import sys; from pathlib import Path; "
+                              "p=Path('src.txt'); sys.exit(0 if p.is_file() and p.read_text() else 1)\""),
             "test_command": "python3 -c \"from pathlib import Path; Path('src.txt').read_text()\"",
             # 评审看标记文件在不在：第一轮不在（挂），第二轮 touch 之后才过。
             "review_commands": [
@@ -6382,12 +6564,19 @@ def main():
 
         # 探活命令要带 --model 才会被构造（真实角色命令都带）
         probe_cmd = 'sx run "长任务" --model gemini-4-hydrogen --json'
+        # 夹具探活⛔ 不往 stdout 打字：这三行横幅曾被打进 61202QC（荣新号）的 test 日志，
+        # 连出三次「探活 sx gemini/gemini-4-hydrogen」，看着像这张卡在测 gemini。
+        # 收集到本地列表里断言，既保留「横幅确实发出去了」的覆盖，又不污染卡日志。
+        _probe_lines = []
         crewmod._run_streaming = _stub(fake_ok)
-        r_match = crewmod.probe_model(probe_cmd, slot_match["model"])
+        r_match = crewmod.probe_model(probe_cmd, slot_match["model"],
+                                      say=_probe_lines.append)
         crewmod._run_streaming = _stub(fake_fallback)
-        r_fallback = crewmod.probe_model(probe_cmd, slot_match["model"])
+        r_fallback = crewmod.probe_model(probe_cmd, slot_match["model"],
+                                         say=_probe_lines.append)
         crewmod._run_streaming = _stub(fake_failed)
-        r_failed = crewmod.probe_model(probe_cmd, slot_match["model"])
+        r_failed = crewmod.probe_model(probe_cmd, slot_match["model"],
+                                       say=_probe_lines.append)
         crewmod._run_streaming = orig_stream
 
         total += 1; passed += test(
@@ -6395,6 +6584,11 @@ def main():
             r_match.get("ok") is True
             and r_fallback.get("ok") is False and "没落档" in (r_fallback.get("reason") or "")
             and r_failed.get("ok") is False and "ok:false" in (r_failed.get("reason") or "")
+        )
+        total += 1; passed += test(
+            "fixture probes keep their banner out of the card log",
+            len(_probe_lines) == 3
+            and all("探活 sx gemini/gemini-4-hydrogen" in line for line in _probe_lines)
         )
 
         # (g) 没声明 model 的角色不跑模型探活（省钱），浅探活仍可用
@@ -6910,7 +7104,8 @@ def main():
                   '{"type":"step_finish","part":{"reason":"stop"}}')
         orig_stream2 = crewmod._run_streaming
         crewmod._run_streaming = lambda *a, **k: (oc_out, "", 0)
-        r_oc = crewmod.probe_model(oc_cmd, {"provider": "gui", "model": "sp-x2"})
+        r_oc = crewmod.probe_model(oc_cmd, {"provider": "gui", "model": "sp-x2"},
+                                   say=lambda *_a, **_k: None)
         crewmod._run_streaming = orig_stream2
         total += 1; passed += test(
             "hx that runs but reports no model id is flagged unverifiable, not passed",
@@ -7008,7 +7203,8 @@ def main():
         called = {"n": 0}
         orig_stream3 = crewmod._run_streaming
         crewmod._run_streaming = lambda *a, **k: called.__setitem__("n", called["n"] + 1) or ("", "", 0)
-        r_gui = crewmod.probe_model(gui_cmd, {"provider": "doubao", "model": "kimi-pro"})
+        r_gui = crewmod.probe_model(gui_cmd, {"provider": "doubao", "model": "kimi-pro"},
+                                    say=lambda *_a, **_k: None)
         crewmod._run_streaming = orig_stream3
         total += 1; passed += test(
             "GUI seat probe refuses to fake a landing and asks the host to read the UI",
@@ -12271,10 +12467,11 @@ def main():
                 and "非实现失败" in _cf_meta[1] and "非实现失败" in _cf_meta_p[1]
                 and _cf_meta[1] != _cf_step_fail)
             total += 1; passed += test(
-                "通道故障 ⑦ 签名表覆盖登录失效／额度封顶／缺 key 三类真实出处",
+                "通道故障 ⑦ 签名表覆盖登录失效／额度封顶／缺 key／CDP 后端四类真实出处",
                 {"your session needs a refresh", "sign in again to continue",
                  "fair-use limit reached", "free usage limit reached", "retryafterms",
-                 "credential_missing"} <= set(_cf_mod.CHANNEL_FAULT_SIGNATURES))
+                 "credential_missing", "cdp is unavailable",
+                 "isn't available right now"} <= set(_cf_mod.CHANNEL_FAULT_SIGNATURES))
             total += 1; passed += test(
                 "通道故障 ⑧ 判据有文档与 falsifier：references/channel-fault.md 含签名表与 5 条反例",
                 (SKILL_ROOT / "references" / "channel-fault.md").is_file()

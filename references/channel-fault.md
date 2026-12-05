@@ -35,6 +35,10 @@
 | `invalid api key` | key 无效 |
 | `token expired` | 令牌过期 |
 | `no available channel` | 通道全坏（与 `_no_channel` 并存时以停因为准） |
+| `isn't available right now` ／ `pick another model` | 模型档下线／不可用（2026-12-05 已入表） |
+| `cdp is unavailable` | 浏览器自动化后端没起（2026-12-05 补，现场：deleg 卡实现席；⛔ 不收裸 `cdp launch`——会误伤「cdp launch 成功了」这类正常句） |
+
+**CDP 类修法**：`doubao-cli --platform doubao cdp launch --yes`（要求豆包客户端先退干净，退不干净手动退再拉），端口通了 `run --resume`。
 
 新增签名必须同时加一条 selftest 用例（识得出 / 认得不误伤），否则签名表就成了许愿池。
 

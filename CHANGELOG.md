@@ -1,5 +1,36 @@
 # 变更记录
 
+## 未发版（2026-12-05）· 告警栏收尾：豆包席两条 warning 并为一条 info
+
+- **问题**：`collect_notices` 里豆包席两条 `warning`（「起手要工作首页」「进本地电脑要靠一句话」）只要船员里有豆包席就**每次**出现，属常驻告警——按 12-05 立的「告警疲劳判据」，常驻即失效。
+- **改**：两条并为一条 `info`（标题「船员 · 豆包席两条起手须知」），内容压成 ①② 两段；条件与实测出处不变（11-27 三次复现、11-28 两条边界）。
+- **未动**：成本闸（罕见且可执行）、用量账 `info`（有数字的读数）、船员探活两条 `info`（可执行、探过即消）——均满足「罕见＋指向动作」。
+- **实测**：重启 8870，`/api/state` 的 `notices` 为空（当前无豆包席）；`selftest_view.py` 84 tests OK。
+
+## 未发版（2026-12-05）· 回收闸：非终态卡一律拒收，不再被 clean 写成 cancelled
+
+- **事故**：12:25:53–12:26:14（本地）一次 `clean --all-clean` 把 14 张卡写成 `cancelled`，含八张 Chime 双端证据复核卡。卡上的 `reason` 是各自上一轮 evidence 的残留文案（`lane_unavailable`／`review_identity_mismatch`／`waiting_host_signature`），看着像研判结论，实为「非 committed 一律 `save_task(..., "cancelled")`」的副作用。
+- **修**：`clean_task` 入口加状态闸，只有 `committed`／`cancelled` 可回收；`pending`／`stuck`／`testing`／`waiting`／`ready_to_commit` 一律拒收并原样保留。新增 `EXIT_CLEAN_NOT_TERMINAL=12`，`clean_all` 把非 0 退出码统一计入「跳过」，⛔ 不再因批量而降格。
+- **口径**：回收＝「活已不需要这棵树」，不是「这趟不干了」。作废是人的决定，clean 不再代做；要停一趟用 `hold`（不动 state）。
+- **实测**：全库干跑 30 棵全部跳过、0 张被收；`pending` 卡单张干跑 rc=12。
+
+## 未发版（2026-12-05）· 提交口径明确进正本＋阻塞分诊与通道签名扩表
+
+- **「提交」＝进正本（2026-12-05 用户令）**：本库语境里用户说的提交一律指提交到正本，不是落在 worktree 分支上就算数。口径落三处：`scripts/aurora.py` land 区块头注、`references/card-fields.md` 新增「提交口径」节、`references/executor.md` 交付口径段。`committed` 状态只表示「提交到分支」，落地看 `landed` 字段，两者⛔ 不混报。
+- **首批两张卡实落正本**（`aurora land` 冲突后手工解、取并集）：`anthropic-harness-p1` → `7e89cdf6`（来雪亭「瓦作不是调色板」机制＋研判账），`aurora-card-command-preflight-p1` → `8754ab0b`（host_seat `--task`＋发船前试跑）。此前 land 被正本两份未提交文件顶住，先落 `1d28cd6b` 清路。
+- **清理**：`356d799c` 删 7 份 esther 模板填充研判账（`db29bda9` 混入，落点 references 全不存在、否决理由抄指令原文，评审席判非研判）。
+- **阻塞分诊优化**：`attempts_exhausted` 的 rework 文案改为先分诊——worktree 有改动且测试真红⇒改实现；**零改动⇒不是代码坏，改 `max_attempts` 重开预算即可**（本轮 6 张零交付卡实测：改 `max_attempts` 后引擎 `standard_changed` 自动重开预算，无需碰代码）。
+- **通道签名扩表**：CDP 后端没起（`cdp is unavailable`／`cdp launch`）入 `CHANNEL_FAULT_SIGNATURES`，deleg 卡两判 step_fail 的根因即此；`references/channel-fault.md` 签名表补两行＋修法（`doubao-cli cdp launch --yes`），selftest 用例 ⑦ 同步扩覆盖。
+
+## AI tutor probe-plan-teach-p1 研判完成（2026-12-05）
+
+- 研判账落地：经 17  skill 差集与冲突裁决后，真正可迁移的机制已内化为各 skill 约束，落进 references/docs/internal-reviews/CHANGELOG
+- 立新 skill 之问结论：证据不足，记补现有并留观察指针，⛔ 不预设另立双名 skill
+- 外源四仓机制：已按准入第 3 问判 0，⛔ 不外推成通用判据；评论反例归塔不归经
+- 十条逻辑骨架 L1-L10：已内化为跨 skill 约束，⛔ 每条单独判：一般机制可迁移 vs 教学域专属不能外搬
+- 台账报账：已在 反哺报账台账.md 追加 2026-12-05 行，五列齐全，自带闸 rc=0
+- 交付状态：result.md 已生成，build/test/goal_check 全绿，待人工签字后 commit
+
 ## 未发版（2026-12-05）· 开行板拆穿「假待签」
 
 - 病根：`status_emoji.py` 把所有 `waiting` 与 `waiting_host_signature` 一并印成「等签字（宿主一动就完）」；
@@ -8,6 +39,18 @@
   `waiting` 单列**等前置／外部**。当前在航或进程仍活的卡排除旧回执，⛔ 把上一轮停因当本轮现状。
 - `ready_to_commit` 不再混入「在跑」；zh／en／ja 三列同步，旧「一次操作即完成」承诺全部退役。
 - 自检新增 4 条：分红绿 goal 仍只属复核、依赖不误归、在航／活进程旧回执排除、三语新文案。
+
+## 未发版（2026-12-05）· 撞坞告警默认静默
+
+- 用户问：有 tide 排批与航卡预检之后，GUI 上还提醒撞坞有没有必要。结论：没必要，静默。
+- 实测病根（不只是吵，是读数失真）：旧判据扫全部 147 张卡、目录级坞位 → 「3 处撞坞（140 张卡，4303 对）」，
+  其中 96 张卡的簇只是「都写在 skills/天明渡Aurora/ 下」，一条信息都没有。
+- 收窄三处：
+  ① 只扫未终结卡（`committed`／`cancelled` 不再动文件）→ 147 张降到 100 张；
+  ② 判据改 `file_level_only=True`；③ 出声阈值 `BERTH_LOUD_CLUSTER = 10`。
+- 结果：默认 `notices` 里无撞坞条（实测 []）；`AURORA_BERTH_NOTICE=1` 时得「3 处撞坞（13 张卡，28 对；扫了 100 张）」。
+- 保留：`berth-unknown` 与扫描失败照旧出声——扫不了 ≠ 没冲突。
+- 文档：`judgments/berth-cluster.md` 加「现状」节、`references/dx.md` 读数件一句加注。
 
 ## 未发版（2026-12-05）· 更表压成一行摘要，只常显重规划
 
@@ -87,6 +130,28 @@
   body 直挂文字几乎不可见，两处方向相反，照 body 描述会把画面说反。
 - ⚠ `crtAllowed()` 要求 dpr≥1.5，headless 用 dpr=1 点不开开关（既有保护，不是 bug）。
 - `selftest_view.py` 84/84。REPORT_CSS（航次报告页）无荧屏开关，不改。
+## 未发版（2026-12-04）· 卡面命令发船前试跑：跑不起来就拒，测试自炸不烧 attempt
+
+- **起因（实况）**：写卡的人在 `build_command`／`test_command`／`goal_check` 里手写命令，**没有任何执行反馈**，
+  要等开船后跑了才知道对不对。2026-12-04 宿主连写三版 `test_command` 都错，两轮 attempt 全烧在卡面自己的 bug 上。
+- **发船前试跑**：`preflight_refusals` 对 `build_command` 与 `goal_check` 各**真跑一次**（仓根、超时 ≤120s）；
+  起不来（可执行文件不存在／shell 语法错／Python 抛异常／rc=127／126）⇒ 阻断，码 `card_command_fault`，
+  回执写明字段名与报错尾行；⛔ 不建 worktree、⛔ 不跑实现器。rc=1 与超时都**不算**起不来；
+  「活还没干完」那一族异常（`FileNotFoundError`／`AssertionError`…，产物由实现席产出、此刻还不存在）
+  也不算——其余异常（`TypeError` 等）与 127／126 照旧阻断。
+- **`test_command` 只浅检**：shell 语法（`sh -n`）＋首个可执行文件在不在；`test_groups` 逐组同样浅检。
+  ⛔ 不在发船前跑完整测试（全量自检 8 分钟，会拖慢每张卡）。
+- **提示分档**：`build_command`／`test_command`／`goal_check` 里**仍含** `capture_output=True` ⇒ 阻断
+  （码 `card_command_capture_output`），⛔ 不再只是打一行字；升级器已删掉的不重复拦。
+  `timeout=600` 与串多根照旧只警告。
+- **测试命令自炸分诊**：`test_command` 自己炸（Traceback／command not found／rc=127／126）⇒ 回执记
+  `card_command_fault`，`attempts` **不加一**、⛔ 不进 `fix` 阶段。分诊边界：Traceback 只要有一帧指向
+  **真实存在**的文件，或异常属「活还没干完」那一族（`AssertionError`／`FileNotFoundError`…），
+  就照旧记 `tests_fail`——⛔ 不许把实现席的失败算成卡面错。
+- **开关**：`AURORA_CARD_COMMAND_PREFLIGHT=0` 关闭试跑（阻断与分诊一并退回旧行为），默认开，
+  关闭时回执留一行 `card_command_preflight_off`。只读调用点（`init`／`intake`）显式不试跑：
+  那条命令刚从外部文件读进来，在正本仓根真跑它等于替一张未审的卡执行副作用。
+- 自检新增 16 条（三条各含正负例 ＋ 一条 e2e：测试自炸后账本 0 条 attempt、退出码走预检档）。
 
 ## 未发版（2026-12-04）· 搁浅分诊：把「在等」与「真失败」分开印
 
@@ -735,6 +800,29 @@
 - **提醒**：`land` 的「岸上收工」那行尾巴加一句「判据记得上提 references（卡本身不入库）」；机器判不了哪句是判据，这一条靠人。
 - **未动**：状态机、`preflight`／`commit`／`land` 的放行条件、`codes`／`cardcheck` 行为、并行容量、GUI 字段、
   `.aurora/tasks` 的既有内容——一律未碰。卡面文件盘上一个不删。
+## 未发布 — 2026-12-01（Anthropic 工程线四篇反哺：交接件补「已定决定」＋续跑先验既有回归＋组件拆除四步）
+
+> 依据：航次 61130NB（`anthropic-harness-p1`）。四篇官方原文 2026-12-01 实读，逐篇机制点与逐候选差集见
+> `internal-reviews/anthropic-harness-p1-研判账.md`。⛔ 本轮不动 `scripts/`／`tests/`／`SKILL.md`，只落卷与约定。
+
+- **A1 · 交接件补「已定决定」栏**（`references/executor.md` §resume-brief）：
+  `resume-brief.json` 原有十个字段全是机械状态（停在哪／哪个测试红／剩多少预算），**缺「已经拍过什么」**。
+  外部机制（篇 6）：压缩只保**连续性**，保不住**决定**——就地摘要会丢「当时为什么这么定」，换会话就整批丢失。
+  ⇒ 增 `settled_decisions`，每条 `what`／`why`／`rejected` 三件；恢复时**先读再动手**，已定决定不重新论证。
+  与 `forks.md` 分工写死：`forks` 记**未拍**的分叉树，本栏记**已拍**的决定，⛔ 两处各写一份口径。
+  本栏是交接件不是裁决：⛔ 不进 `ready` 合取。
+- **A2 · 续跑卡先验既有回归**（`references/card-fields.md` 新增「写卡六约定」）：
+  外部机制（篇 4 第 9 条／篇 5 第 6 条）：长程任务最常见的破坏是**新功能弄坏旧功能而没人当场发现**；
+  治法是每段开工先跑一遍最小端到端验，已坏先修；后期靠**持续集成＋更严的回归强制**。
+  ⇒ 续跑卡 `test_command` 必须含**既有全套回归**，⛔ 只写「验本次新增那几条」；旧功能红了先回到绿再开工；
+  ⛔ 靠改测试／放宽断言／删用例把旧功能弄绿。本条与「写卡四·默认朦胧」不冲突：朦胧管怎么做，本条管验收必须覆盖旧面。
+- **A3 · 组件拆除四步**（`references/maintenance.md` 新增「二·补」）：
+  §2.1 已立「闸与组件都编码了一条会过期的假设」，但**怎么复审没写**。外部教训（篇 6）：**整包砍**复现不了原性能
+  且**分不清哪件承重**；改成**一次拆一件、拆完看影响**才知道真实作用。⇒ 四步：写下防的是哪个具体失败 →
+  一次只拆一件 → 拆完跑同一套回归 → 读数定去留。⛔ 整包砍；「模型升级了所以不需要」是假设不是结论。
+  本条不授权本轮直接拆任何组件，只规定「要拆时按这个顺序」。
+- **未采纳**：篇 1 的 ACI 三条（工具格式／poka-yoke／实测工具）——本件的「工具」是卡上命令不是模型可见 tool schema，
+  工具定义侧真源在宿主 harness，⛔ 本件另立一套；篇 5 的同库并发抢任务——本件并行是卡级隔离，同库并发会破单写者与指纹判据。
 
 ## 未发布 — 2026-12-01（航次码全库唯一＋卡面状态前置闸＋卡生命周期规约，aurora-guard-p1）
 

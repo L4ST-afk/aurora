@@ -136,6 +136,13 @@
 - 内容域不适用 ≠ 结构不可借鉴：判 0 前先问一句「它的结构／方法能不能对照着用」，能对照就降级为弱邻接指针，只有结构也对不上才整组判 0。
 - 线索归属只是待验证假设，仍走准入四问与既有卷差集裁决；卡面不替实现器定死改哪几行。
 
+## 提交口径：「提交」＝进正本（2026-12-05 用户令明确）
+
+本库语境里用户说的**提交一律指提交到正本**（当前检出分支），不是落在 worktree 分支上就算数。
+- 卡面／文案／回执写「已提交」之前，先认正本 `git log` 有没有这笔改动；分支有货正本没有 ⇒ 先 `aurora land`，落地后才许写「已提交」。
+- `committed` 状态只表示「提交到分支」，落地与否看 task.json 的 `landed` 字段，两者不许混报。
+- 写卡时若卡面写「改动留 worktree 待签字」，其含义是「落地前等宿主核验」，⛔ 不是「提交已完成」。
+
 ## 写卡八：偏好先入候选，稳定再升格（2026-12-04）
 
 写卡时识别到的用户定型倾向，⛔ 直接写成硬约定：先入 P1 候选（`.aurora/preferences/`），
@@ -159,6 +166,21 @@
   推断边，不写 `depends_on`。
 - `skills` 字段是技能卷连锁，不是航卡依赖连锁，别拿它表达运行先后。
 - 边的三级口径、排序键与合理性检测见 [tide.md](tide.md)。
+### 六、续跑卡先验既有回归，再动新功能（2026-12-01 补，外部互证：长程 harness 篇）
+
+**只管「接着上次改」的卡。** 最常见的破坏不是新功能写错，是**新功能把已经好的东西弄坏了而没人当场发现**：
+新会话只看见「还有哪些没做」，没看见「哪些本来是好的」，于是先写新代码，把已有的红叠在里面。
+
+外部机制：① 每段开工先跑最小端到端验，确认上一段没把环境留在坏状态，**已坏先修再开工**；
+② 后期「每加一个功能就弄坏一块旧功能」，治法是**持续集成＋更严的回归强制**。
+
+⇒ 续跑卡 `test_command`／`test_groups` 必须含**既有全套回归**，⛔ 只写「验本次新增那几条」：
+跑全套且新增项作为其中一组＝✅；只写新增项定点测试、旧功能靠「没改它」默认安全＝⛔（这正是「每加一个就弄坏一个」的写法）；
+快道只跑 `smoke_command`＝✅ 但全量仍须后台补跑落 `evidence/deferred_test.json`（坑 6）。
+
+**判据**：① 续跑卡红了先判红的是旧功能还是新功能，旧功能红 ⇒ 本轮不许加新功能，先回绿（或按 `baseline` 把登记过的红标 KNOWN）；
+② ⛔ 靠改测试／放宽断言／删用例把旧功能弄绿——那是把「弄坏了」改写成「本来就这样」，本件既有闸（`frozen-after-review`、`ready-conjunction`）**拦不住这一条**；
+③ 与「写卡四·默认朦胧」不冲突：朦胧管**怎么做**，本条管**验收必须覆盖旧面**，验收面写窄不是留白；④ 本条只约卡面写法，不改裁决逻辑。
 
 ## 发船前预检：会拒什么、会警告什么（2026-11-27 索引）
 
@@ -184,9 +206,11 @@
 | `allowed_paths_outside_repo` | 警告 | 卡上 `allowed_paths` 有绝对路径落在 `--repo` 之外（改的是另一个仓）⇒ 那些改动永不进 worktree，**「只改了允许路径」与「被测指纹」两类证据对它全瞎**。不拦：`build`/`test`/`goal_check` 读绝对路径照样真验，但卡上要写清本卡由谁裁决 |
 | `acceptance_outside_allowlist` | 警告 | acceptance 里点名的落点不在本卡 `allowed_paths` 内 ⇒ 改到那儿会判 `outside_allowlist`，或这卡管了别人家的事（拆/并卡后最常见的残留）。只报不改：路径也可能写在命令里，机器判不准 |
 | `lineage_card_missing` / `lineage_card_not_pending` | 警告 | `lineage.split_from`／`split_into` 点的卡读不到，或已不是 `pending`（committed 的卡拆不动：验收项搬过去没人执行） |
-| `card_command_capture_output` | 警告 | 用了 `capture_output=True`：「在拼命跑」与「卡死」在父进程侧完全同形，静默看门狗只能判死（2026-12-02 加） |
+| `card_command_capture_output` | **拒**（2026-12-04 由警告升档） | `build_command`／`test_command`／`goal_check` 里**仍含** `capture_output=True`：「在拼命跑」与「卡死」在父进程侧完全同形，静默看门狗只能判死。升级器已删掉的不重复拦（看的是字段里现在还有没有） |
 | `card_command_timeout_at_watchdog` | 警告 | `timeout=600` 与静默看门狗阈值撞在同一秒，分不清是「测试超时」还是「被掐死」 |
 | `card_command_serial_multiroot` | 警告 | 一条命令串扫多个根：总耗时是各组之和，任何一根慢就把整张卡拖死 |
+| `card_command_fault` | **拒**（2026-12-04 加） | 发船前试跑：`build_command`／`goal_check` 各真跑一次（仓根、超时 ≤120s）起不来；或 `test_command`／`test_groups` 浅检（shell 语法＋首个可执行文件）过不去。回执写明**字段名与报错尾行**。⛔ 不建 worktree、⛔ 不跑实现器 |
+| `card_command_preflight_off` | 警告 | `AURORA_CARD_COMMAND_PREFLIGHT=0` 时留一行说明：试跑、提示升阻断、测试自炸分诊都已关闭，按旧行为发船 |
 
 **为什么这两条是 1.30.40 加的**：同一张卡连着撞上。先是自带的测试命令括号配不上，跑到测试阶段必红；修好之后跑通了，回执却写「改动 0 个文件」——因为卡改的是仓外另一个目录。两条都不属于「实现难不难」，都属于「这卡能不能被监督」，所以都该在花钱之前说话。
 
@@ -259,7 +283,7 @@
 <python> <skill>/scripts/test_orchestrator.py --groups '[{"name":"a","cmd":[...],"tier":"fast"}]'
 ```
 
-### 三条阻塞写法（预检会警告，⛔ 不拦）
+### 三条阻塞写法（`capture_output` 已升为阻断，其余两条仍只警告）
 
 下面三种写法在 83 张有 `test_command` 的卡里分别命中 27／22／31 张。
 文档早就写着「必看」，但**从来没人检查**——写卡 agent 每张卡都要自己重想一遍，
@@ -271,8 +295,54 @@
 | `card_command_timeout_at_watchdog` | `timeout=600` | 与静默看门狗阈值（`SILENCE_KILL=600s`）**撞在同一秒**，日志里分不清是「测试自己超时」还是「被看门狗掐死」 | 降到 300 以下，或改 `test_groups` 用 `heartbeat_s` 保心跳 |
 | `card_command_serial_multiroot` | 一条命令串扫多个根 | 总耗时是各组之和，任何一根慢就把整张卡拖死（实测 7 根扫 434s，其中一根占 428s） | 改 `test_groups`：每组一个根、标 `tier`，同档并行、快档先跑 |
 
-⛔ 不拦的理由：有些写法确实能跑通（快测试用 `capture_output` 也无所谓）。
-预检不替人判「你这测试快不快」，只把代价在花钱前说清。
+**2026-12-04 提示分档**：`capture_output=True` 从警告升成**阻断**——它是「会让命令跑不起来」
+那一族，不再只是打一行字；升级器已删掉的不重复拦。`timeout=600` 与串多根照旧只警告：
+它们命令起得来，只是代价高，预检不替人判「你这测试快不快」。
+
+## 发船前试跑与测试自炸分诊（2026-12-04）
+
+**起因（实况）**：写卡的人在 `build_command`／`test_command`／`goal_check` 里手写 shell 或 Python，
+**没有任何执行反馈**，要等开船后跑了才知道对不对。2026-12-04 宿主连写三版 `test_command` 都错
+（指向不存在的路径／忘了 `capture_output`／加了又被升级器删掉），两轮 attempt 全烧在卡面自己的 bug 上。
+
+### 三件事
+
+| 事 | 判据 | 动作 |
+|---|---|---|
+| **发船前试跑** | `build_command` 与 `goal_check` 各**真跑一次**（仓根、超时 ≤120s） | 起不来（可执行文件不存在／shell 语法错／Python 抛异常／rc=127／126）⇒ 阻断，码 `card_command_fault`，回执写明字段名与报错尾行；⛔ 不建 worktree、⛔ 不跑实现器 |
+| **浅检** | `test_command`／`test_groups` 只查 shell 语法（`sh -n`）与首个可执行文件在不在 | 过不去 ⇒ 阻断。⛔ **不在发船前跑完整测试**（全量自检 8 分钟，会拖慢每张卡） |
+| **测试自炸分诊** | 测试阶段 `test_command` 自己炸（Traceback／command not found／rc=127／126） | 回执记 `card_command_fault`，`attempts` **不加一**、⛔ 不进 `fix` 阶段 |
+
+### 什么不算「起不来」
+
+- `rc=1` 不算：命令起来了，只是判据没过。
+- 试跑**超时**不算：它已经起来了，只是慢。
+- `goal_check` 在发船前跑时实现席的改动还不存在，它大概率会红——试跑只看「起没起得来」。
+- 「活还没干完」那一族异常（`FileNotFoundError`／`AssertionError`／`CalledProcessError`／`SystemExit`…
+  见下方分诊边界）不算起不来：产物由实现席产出，此刻还不存在，读它必然红。
+  拦下这种卡等于逼写卡的人把判据改写成退码形态才准发船——那是卡面在替实现席背锅。
+  其余异常（如 `TypeError`）照旧阻断：那是命令自己写错了。
+- 浅检认不出的命令（首词是变量／取不出）一律放行，⛔ 不猜。
+
+### 分诊的边界（⛔ 不许把实现席的失败算成卡面错）
+
+`test_command_fault` 只在下列之一成立时才认卡面错：
+
+1. 退出码 126／127；
+2. 输出里有 shell 自己报的起手错（行首是 shell 前缀）；
+3. Python Traceback 的**每一帧**都指向内联代码（`<string>`）或本机不存在的路径，
+   **且**异常不属于「活还没干完」那一族（`AssertionError`／`FileNotFoundError`／
+   `CalledProcessError`／`SystemExit`／`PermissionError`／`IsADirectoryError`／`NotADirectoryError`）。
+
+只要有一帧指向**真实存在**的文件，就可能是实现席改坏的 ⇒ 照旧记 `tests_fail`。
+
+### 开关
+
+`AURORA_CARD_COMMAND_PREFLIGHT=0`（或 `off`／`false`／`no`）关闭试跑：阻断与分诊一并退回旧行为，
+回执里留一行 `card_command_preflight_off` 说明。默认开。
+
+只读的调用点（`init`／`intake`）显式不试跑：那条命令刚从外部文件读进来，
+在正本仓根真跑它等于替一张未审的卡执行副作用。试跑发生在 `preflight` 与 `run` 里。
 
 ## 航卡自动升级（`card_schema`，2026-12-02）
 
