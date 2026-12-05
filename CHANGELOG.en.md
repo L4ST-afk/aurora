@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased (2026-12-05) · Out-of-scope output triage (a/b), stuck-card re-flight probe, structure gate narrowed to four sections
+> **Current main: 1.35.5-beta** (usable straight from a clone). This log records date sections per push batch; a dated section is the state of main at that time, and versioned sections are closed milestones.
+
+## 2026-12-05
+
+### Out-of-scope output triage (a/b), stuck-card re-flight probe, structure gate narrowed to four sections
 
 - **New `scripts/prompt_ledger.py` and `references/prompt-ledger.md`**: what was stored, why, and who read it when — recorded as a searchable ledger instead of a volume to load whole.
 - **Two kinds of out-of-scope output**: a — out of bounds (artifact outside `allowed_paths`), archived pending a human signature; b — stale (the base the work was built against has moved on), handled by **keeping the artifact and redoing the process**, with the card marked `cancelled` and the receipt saying "artifact kept, process redone". `status` now reports b even on terminal states — the archive outlives the card.
@@ -9,39 +13,41 @@
 - **Two P7 false reds fixed**: temporary paths in docs are written `<tmp>/…` (an absolute path is judged host residue by the delivery audit); `cards/` is a local runtime artifact and is excluded from the outward scan.
 - **NOTICE gains the font licence**: SIL OFL 1.1 text and copyright lines for `assets/fonts/ShanWeiZhouHei-16.ttf`.
 
-## Unreleased (2026-12-05) · Reclaim gate: non-terminal cards are refused, not silently cancelled
+### Reclaim gate: non-terminal cards are refused, not silently cancelled
 
 - **Incident**: a single `clean --all-clean` at 12:25:53–12:26:14 local wrote `cancelled` onto 14 cards, including the eight Chime dual-endpoint review cards. Each `reason` field was stale vocabulary copied from that card's previous evidence (`lane_unavailable`, `review_identity_mismatch`, `waiting_host_signature`), so the record looked like a considered verdict while it was a side effect of "anything not `committed` becomes `cancelled`".
 - **Fix**: `clean_task` now gates on state. Only `committed` and `cancelled` are reclaimable; `pending`, `stuck`, `testing`, `waiting` and `ready_to_commit` are refused with the worktree left intact. New `EXIT_CLEAN_NOT_TERMINAL=12`; `clean_all` counts every non-zero result as skipped instead of relaxing the check in bulk.
 - **Rule**: reclaiming means "the work no longer needs this tree", never "this voyage is off". Cancelling is a human decision; `clean` no longer makes it. To pause a card, use `hold`, which leaves state untouched.
 - **Verified**: a fleet-wide dry run skipped all 30 worktrees and reclaimed none; a single `pending` card dry run returns rc=12.
 
-## Unreleased (2026-12-05) · Crossing board no longer reports false signature readiness
+### Crossing board no longer reports false signature readiness
 
 - The old board merged every `waiting` card and every `waiting_host_signature` receipt into "a single host action completes it". In the observed nine cards, one was waiting on a prerequisite and eight still had red goals, violations, no effective changes, or abstaining votes; none was merely awaiting a signature.
 - **Commit signature** now means `ready_to_commit` only. `waiting_host_signature` is reported separately as **host review pending**, with gates and other votes still applicable. `waiting` belongs to prerequisites or external input. Active cards and live processes are excluded even when their previous receipt says `waiting_host_signature`.
 - `ready_to_commit` no longer appears under way. Chinese, English and Japanese labels are aligned. Four regressions cover red and green goals, dependency waits, stale active receipts and the three languages.
 
-## Unreleased (2026-12-04) · Dirty-main-repo ledger; lane contention returns to pending
+## 2026-12-04
+
+### Dirty-main-repo ledger; lane contention returns to pending
 
 - **An implementer writing into the main repo is now recorded**: on the Zojuta card the sailor edited `skills/禅院塔Zojuta/SKILL.md` in the main repo (17340→9670 chars) while its worktree stayed clean. The card's own tests run in the worktree, so they must go red — and the failure reads like "the implementation is broken". New `main_repo_dirty_paths(repo, task)` takes a before/after snapshot of paths that are inside the card's `allowed_paths` and dirty in the main repo, writes new ones to `evidence/repo_dirty.json` and logs `repo_dirty_by_seat`. Report only, never auto-revert: the good edit may be the only copy.
 - **Lane contention no longer strands the card as `stuck`**: `lane_unavailable_receipt` now emits `state=pending` / `resume_kind=awaiting_lane` / `lane_retry=true`. Semantics: `stuck` means "a human must fix it", while a lost lane reservation is just a queue miss; as `stuck` the card is refused by state_gate and dropped from dispatch, so it can never wait its turn. It now returns to pending and a plain `run` picks it up once the lane frees.
 - Three new selftest cases: lane contention returns to pending, clean main repo reports nothing, dirty-main-repo write is caught (real `git status` in a temp repo).
 
-## Unreleased (2026-12-04) · Cards: `cards/*.md` is not the source of truth; stale seats rebuilt at launch
+### Cards: `cards/*.md` is not the source of truth; stale seats rebuilt at launch
 
 - **Editing a card's markdown changes nothing (observed twice)**: the engine only reads `.aurora/tasks/<id>/task.json`, and `cards/` is gitignored. Rewriting `test_command` to `py_compile` and deleting `reviewer_ids` in the markdown left the run unchanged — the card still ran the full `selftest.py` and still carried seat ids (`mate-云端 provider-m31flash`, `captain-host`) that no longer exist.
 - **New `card_drift(task)`**: before launch, compare the markdown card with the real source (`implement/fix/build/test_command`, `implementer`, `approval_policy`, `max_attempts`, `reviewer_ids`, `review_commands`) and log each divergence as `card_drift`. Report only — never rewrite the card from the markdown.
 - **New `stale_review_specs()` / `resync_review_specs()`**: ids that look like seats (`captain-` / `mate-` / `second-mate-` / `sailor-` prefixes) but are absent from the current crew — together with the `review_commands` that cite them — are rebuilt from the crew (`reviewer_ids` / `review_commands` / `reviewer_models`), logged as `review_specs_resynced`, and never burn an attempt. Non-seat ids a card pins itself (e.g. `perch-xxx`) are left alone.
 - Five new selftest cases: stale seats detected, only the stale command dropped, same-source seats not flagged, markdown/source drift detected, no drift when equal.
 
-## Unreleased (2026-12-04) · Output doctrine, standing rule for every card
+### Output doctrine, standing rule for every card
 
 - New standing doctrine (SKILL "输出纪律" + [references/style-deep.md](references/style-deep.md)): no padding or word-count filling; name the **hidden assumption** most likely to sink the plan (who underwrites it, what breaks first); offer one counter-intuitive insight that holds up (with evidence); end with a concrete verdict and next action. It is **not** written per card — it applies to every card by default.
 - Mechanism: `aurora.py::DOCTRINE_TEXT` is the single source; `stage_env()` hands it to every stage as `$AURORA_DOCTRINE` (not a gate, never changes a verdict).
 - `review_bridge.py` appends "output doctrine (reviewers too)" to the acceptance block: a fail must land on "which assumption collapsed"; never on length, wording or comment density.
 
-## Unreleased (2026-12-04) · Closing three blockers from voyage 61203NE
+### Closing three blockers from voyage 61203NE
 
 - **Seat swap left `reviewer_id` stale (`crew.py`)**: new `reviewer_id_in_command()`; `crew assign` refreshes the slot id from the command's `--reviewer-id` (and clears it when the command declares none); `reviewer_ids` on the card are now derived **command first**, slot second. The old order caused a ballot reporting the new id while the registry still held the old one — `review_invalid`, one attempt burned.
 - **Identity mismatch is now diagnosable (`review_policy.py`)**: votes with `identity=reviewer_mismatch` carry `identity_expected` / `identity_reported`; all other vote shapes are unchanged.
@@ -49,19 +55,21 @@
 - **Reviewers may not invent acceptance (`review_bridge.py`)**: the evidence pack states that fail must cite card text; unstated extra requirements (including demands to rewrite an existing baseline) are not valid grounds, and a `⛔` prohibition must be read as "do not turn A into B" versus "A must not appear".
 - Four new self-test cases cover the above.
 
-## Unreleased (2026-12-03) · Linkage degradation now has reverse tests
-
-- `linkage_guide()` gains an optional `skills_dir` argument used **only** by the self-test; the default path (walk up to the library root's `linkage.manifest.json`) and the library-root declaration are unchanged — deliberately **not** an env var or writable config.
-- `selftest.py::_linkage_degrade_probe` adds seven checks: missing manifest → `None`, malformed JSON → `None`, valid manifest without this ship's key → `None` (none of them raises), two valid entries pass `by`/`degraded` through with `source` pointing at the temp path, `task["linkage"]` is assigned **only** inside the `if guide is not None:` body (the `ast` check pins the function, the condition's polarity and the body — an inverted `is None` goes red, not just a comment), with `AURORA_LIBRARY` unset the default path stays the same across working directories, and `linkage_guide` itself reads no environment variable at all — its default branch only calls the pre-existing `_library_manifest()`.
-
-## Unreleased (2026-12-04) · "趟" becomes "埭" everywhere in the GUI (1.30.49)
+### "趟" becomes "埭" everywhere in the GUI (1.30.49)
 
 - **Order**: "Every '趟' (a run/attempt) on the GUI should read '埭'."
 - **Two sources changed**: 48 occurrences in `aurora_view.py` (track tooltips "第 N 埭 · 还没跑" / "一埭还没跑", the elapsed readout "本埭 / 累计" and its tooltip, status phrases such as "够埭数了", log and report copy — plus the surrounding comments, because comments left alone get copied back next time); and 5 user-visible strings in `aurora.py` (the cancelled tone line, the hazard line, the berth suffix "（第 N 埭）", the report footnote, the docking-note heading).
 - **Deliberately untouched**: a "趟" inside a *task description* is text the user wrote into the card, not UI language — rewriting it would be editing their data. The 3 occurrences still visible in `/api/state` are exactly that. CLI-only prompts were also left alone.
 - **Measured**: `curl 8870/` now has 0 "趟" and 29 "埭"; `selftest_view.py` 84/84 green.
 
-## Unreleased (2026-12-03) · CRT button highlight follows the arc (1.30.48)
+## 2026-12-03
+
+### Linkage degradation now has reverse tests
+
+- `linkage_guide()` gains an optional `skills_dir` argument used **only** by the self-test; the default path (walk up to the library root's `linkage.manifest.json`) and the library-root declaration are unchanged — deliberately **not** an env var or writable config.
+- `selftest.py::_linkage_degrade_probe` adds seven checks: missing manifest → `None`, malformed JSON → `None`, valid manifest without this ship's key → `None` (none of them raises), two valid entries pass `by`/`degraded` through with `source` pointing at the temp path, `task["linkage"]` is assigned **only** inside the `if guide is not None:` body (the `ast` check pins the function, the condition's polarity and the body — an inverted `is None` goes red, not just a comment), with `AURORA_LIBRARY` unset the default path stays the same across working directories, and `linkage_guide` itself reads no environment variable at all — its default branch only calls the pre-existing `_library_manifest()`.
+
+### CRT button highlight follows the arc (1.30.48)
 
 - **Reported**: "When this pill shrinks to nearly a circle, the highlight on top needs to narrow along with it — something like the reference." The reference was an Aqua glass button.
 - **The fault was shape, not size**: the old highlight was a fixed-width pill (`left/right:7%;top:3px;height:calc(50% - 4px);border-radius:999px`) filled with a vertical gradient. On a 46px-wide button it measured 38px with 3px of margin — i.e. it spanned the whole crown, its ends reaching the shoulders, and its top edge stayed horizontal instead of following the curve. It read as a lid laid on the sphere.
@@ -69,7 +77,7 @@
 - **Measured** (CDP on 8870, `aria-pressed=false`): phone 390 — button 46.22×40.28, highlight 39.81×22.97 (after clipping); desktop 1194 — button 37.59×36.08, highlight 32.06×20.44. In both, only an arc remains on top, no horizontal straight edge.
 - **Regression**: `selftest_view.py` gains `test_crt_toggle_highlight_follows_the_circle`; 1 of 83 red — the pre-existing `test_view_binds_all_interfaces_by_default` (scratch-repo rule binds to 127.0.0.1 while the test still expects 0.0.0.0; red on HEAD too), unrelated and untouched.
 
-## Unreleased (2026-12-03) · Each vote/track reading appears once (1.30.47)
+### Each vote/track reading appears once (1.30.47)
 
 - **Reported**: "In `acceptance ▣▣□  2 / 3`, that `2 / 3` says the same thing as the squares before it — redundant? Can it go?"
 - **Verdict**: same reading, but not deletable filler. `bar()` draws squares only when `total ≤ 10`; above that no squares are drawn and the number is the *only* reading (the long-standing rule "⛔ half-drawn squares are a lie"). The track row behaves the same. What was actually redundant was the **layout**: `.dots .cnt{margin-left:auto}` pushed the restatement to the far end of the row, ~200px away from the squares (measured gap 3.44618px = .32em, em≈10.77px), so one row read as two independent facts.
@@ -77,7 +85,9 @@
 - **Result**: `t ≤ 10` — squares only, no number; `t > 10` — "11 / 12" sits where the squares would be; `t = 0` — still "—". No second reading node on the same row any more.
 - **Regression**: `selftest_view.py` gains `test_dots_reading_appears_once`; 82 tests green.
 
-## Unreleased (2026-12-02) · GUI stays still under pinch zoom (1.30.46)
+## 2026-12-02
+
+### GUI stays still under pinch zoom (1.30.46)
 
 - **Reported** (mobile): "pinching in makes the GUI jump, the container shrink, and a black area show up — the background ends up squeezed into the top-right corner, only part of it visible."
 - **The bug was the predicate, not the renderer**: the previous "toolbar pan" guard treated *width unchanged + height change < 150px* as a toolbar. Under pinch, `visualViewport.height = layout height ÷ scale`, so a 1.3× pinch loses 192px and blows past that window — (1) `--stage-h` was rewritten to the zoomed visual height, shrinking the fixed stage from 834 to 642 / 417 and exposing the body's black underneath; (2) `resize()` reallocated the FBO and redrew on every event (the jump); (3) the `1fr` row in `#ui` recomputed (the left column flicker). Three symptoms, one root: reading "the user is zooming" as "the device changed size".
@@ -85,7 +95,7 @@
 - **Measured, before vs after** (CDP `Emulation.setPageScaleFactor`, 1194×834@2x): at scale 1.3 the old build resized the stage to 642 and the canvas to 1494×803, and at 2.0 to 417 and 1854×647; the new build holds 834 and 1311×916 at every scale, and returns to the same values at 1.0.
 - **Regression**: `selftest_view.py` gains `test_pinch_zoom_does_not_resize_stage` (locks the three step-asides and the closing re-run); 81 tests green. Port 8870 restarted on the new build.
 
-## Unreleased (2026-12-02) · Usage ledger + deterministic fake model
+### Usage ledger + deterministic fake model
 
 - **`references/usage-ledger.md` (new)**: the source of truth for per-call accounting. Five purposes (implement / fix / review / organize / probe), cost fixed at write time, a missing price recorded as **unpriced** rather than guessed, and input/output tokens kept apart. Deliberately kept separate from the budget ledger (`ledger.json`) and the command ledger (`evidence/ledger.jsonl`) — four ledgers, never merged.
 - **`scripts/usage_ledger.py` (new)**: `record()` appends atomically (temp file + rename, so a crash never leaves half a row); `read_all()` parses line by line and skips bad lines while counting them; `total()` reconciles, including unpriced counts and a per-purpose breakdown; `selfcheck()` carries the reverse case.
