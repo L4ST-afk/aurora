@@ -1,0 +1,447 @@
+{
+  "golden": {
+    "cross_vendor|missing_vote": {
+      "blocked_reason": "review_quorum_not_reached",
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 2
+        },
+        "contract": {
+          "valid_json": 2
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 2
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 2
+        },
+        "invalid_count": 0,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 2,
+        "valid_total": 2
+      },
+      "outcome": "review_quorum_not_reached"
+    },
+    "cross_vendor|same_source_pass": {
+      "blocked_reason": null,
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 3
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 0,
+        "pass_count": 3,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 3
+      },
+      "outcome": "ready"
+    },
+    "cross_vendor|split": {
+      "blocked_reason": null,
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 3
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 1,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 0,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 3
+      },
+      "outcome": "ready"
+    },
+    "cross_vendor|timeout": {
+      "blocked_reason": "reviewer_unavailable",
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 2,
+          "timeout": 1
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 1,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 2
+      },
+      "outcome": "reviewer_unavailable"
+    },
+    "multi_session|missing_vote": {
+      "blocked_reason": "review_quorum_not_reached",
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 2
+        },
+        "contract": {
+          "valid_json": 2
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 2
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 2
+        },
+        "invalid_count": 0,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 2,
+        "valid_total": 2
+      },
+      "outcome": "review_quorum_not_reached"
+    },
+    "multi_session|same_source_pass": {
+      "blocked_reason": null,
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 3
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 0,
+        "pass_count": 3,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 3
+      },
+      "outcome": "ready"
+    },
+    "multi_session|split": {
+      "blocked_reason": null,
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 3
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 1,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 0,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 3
+      },
+      "outcome": "ready"
+    },
+    "multi_session|timeout": {
+      "blocked_reason": "reviewer_unavailable",
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 2,
+          "timeout": 1
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 1,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 2
+      },
+      "outcome": "reviewer_unavailable"
+    },
+    "single_model_serial|missing_vote": {
+      "blocked_reason": "review_quorum_not_reached",
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 2
+        },
+        "contract": {
+          "valid_json": 2
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 2
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 2
+        },
+        "invalid_count": 0,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 2,
+        "valid_total": 2
+      },
+      "outcome": "review_quorum_not_reached"
+    },
+    "single_model_serial|same_source_pass": {
+      "blocked_reason": null,
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 3
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 0,
+        "pass_count": 3,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 3
+      },
+      "outcome": "ready"
+    },
+    "single_model_serial|split": {
+      "blocked_reason": null,
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 3
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 1,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 0,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 3
+      },
+      "outcome": "ready"
+    },
+    "single_model_serial|timeout": {
+      "blocked_reason": "reviewer_unavailable",
+      "counts": {
+        "abstain_count": 0,
+        "channel": {
+          "ok": 2,
+          "timeout": 1
+        },
+        "contract": {
+          "valid_json": 3
+        },
+        "duplicate_reviewers": [],
+        "evidence": {
+          "current": 3
+        },
+        "fail_count": 0,
+        "identity": {
+          "reviewer_match": 3
+        },
+        "invalid_count": 1,
+        "pass_count": 2,
+        "registered_seats": 3,
+        "required_pass": 2,
+        "same_vendor_seats": 0,
+        "split_count": 0,
+        "total": 3,
+        "valid_total": 2
+      },
+      "outcome": "reviewer_unavailable"
+    }
+  },
+  "note": "旧三档回归夹具：golden 由 HEAD（fecf0670，第四档之前）的 review_policy 生成；改后跑同一组票面必须逐字段相同。票面场景：同源票／缺票／split／超时（reviewer_unavailable）。",
+  "sailor_model": {
+    "model": "sp-x2",
+    "provider": "gui"
+  },
+  "scenarios": {
+    "missing_vote": [
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r1",
+        "verdict": "pass"
+      },
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r2",
+        "verdict": "pass"
+      }
+    ],
+    "same_source_pass": [
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r1",
+        "verdict": "pass"
+      },
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r2",
+        "verdict": "pass"
+      },
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r3",
+        "verdict": "pass"
+      }
+    ],
+    "split": [
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r1",
+        "verdict": "pass"
+      },
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r2",
+        "verdict": "fail"
+      },
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r3",
+        "verdict": "pass"
+      }
+    ],
+    "timeout": [
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r1",
+        "verdict": "pass"
+      },
+      {
+        "evidence_fingerprint": "fp",
+        "reviewer_id": "r2",
+        "verdict": "pass"
+      },
+      {
+        "evidence_fingerprint": "fp",
+        "reason": "reviewer timeout after 300s",
+        "reviewer_id": "r3",
+        "status": "reviewer_unavailable",
+        "timeout": true,
+        "verdict": "pass"
+      }
+    ]
+  },
+  "seat_models": {
+    "r1": {
+      "model": "vendor/other",
+      "provider": "openrouter"
+    },
+    "r2": {
+      "model": "sp-x2",
+      "provider": "gui"
+    },
+    "r3": {
+      "model": "qw-3.8",
+      "provider": "gui"
+    }
+  },
+  "seats": [
+    "r1",
+    "r2",
+    "r3"
+  ]
+}
