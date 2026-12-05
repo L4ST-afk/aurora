@@ -4439,6 +4439,20 @@ def status(repo, task_id, as_json=False, voice=None):
         print("执航  {} · 航次 {}".format(vessel, code) if code
               else "执航  {} · 航次号不可考（无建卡时间）".format(vessel))
     print(f"状态  {state}  —— {label}")
+    # 2026-12-05 加：receipt 与 task 状态不一致时点一句。
+    # 两者语义不同（task＝当前状态，receipt＝最后一次跑的结果快照），⛔ 不是 bug；
+    # 但人看到「task=committed 而 receipt=stuck」会以为卡坏了，得说清。
+    # 现场：全库 52 张不一致，其中 36 张是 committed→ready_to_commit（正常历史），
+    # 9 张是 pending/cancelled→stuck（卡没真跑或已作废），只有 1 张是真脏。
+    _rp = directory / "evidence" / "receipt.json"
+    if _rp.is_file():
+        try:
+            _rs = (read_json(_rp) or {}).get("state")
+        except (json.JSONDecodeError, OSError, ValueError):
+            _rs = None
+        if _rs and _rs != state:
+            print(f"回执  {_rs}  —— 最后一次跑的结果快照，与当前状态不同是正常的"
+                  f"（⛔ 不是卡坏了；要看本轮证据读 evidence/）")
     # 无证渔获提醒（2026-12-05 改）：终态也要报——b 类·超期鱼鲞等的正是「人来拍板捡哪些」，
     # 卡作废后存档还在，只在 ready_to_commit 报就会漏掉最该看见它的人。
     if state in ("ready_to_commit",) or state in TERMINAL_STATES:
@@ -11924,7 +11938,7 @@ def _finalize_external_commits(repo, directory, record_path, record, worktree, d
     return 0
 
 
-def commit_task(repo, task_id, message=None, land=None):
+def commit_task(repo, task_id, message=None, land=None, sweep_unblock=False):
     directory = task_dir(repo, task_id)
     record_path = directory / "task.json"
     if not record_path.exists():
@@ -12084,7 +12098,18 @@ def commit_task(repo, task_id, message=None, land=None):
     if _claims:
         print("⚠️ 回执里有 %d 条声称跑过的命令查不到对应 flag（见日志 claim_audit）"
               % len(_claims))
-    _sweep = sweep_open_opt_cards(repo, after_commit=task_id)
+    # 提交后清障（2026-12-05 用户令）：遍历其余未竟的优化卡，清掉可判死的堵塞。
+    # ⛔ 放在 section 之前、⛔ 不影响提交结果——提交已经成功，这里只是打扫。
+    #
+    # 2026-12-05 二改（评审席实测反哺）：原实现**无条件**跑，评审席据此判 fail——
+    # 「aurora.py 在每次提交后自动以 --apply 扫描并修改其他未竟卡，突破本卡仅改当前
+    # worktree」。判得对：一张卡的提交去改别的卡，是越出本卡 allowed_paths 的写入，
+    # 哪怕只碰机制字段。改成**显式开关**，默认关：
+    #   AURORA_UNBLOCK_SWEEP=1 才扫；或用 `aurora.py commit --sweep-unblock`。
+    # ⛔ 别改回默认开——「顺手打扫」在单卡语境里就是越界。
+    _sweep = None
+    if os.environ.get("AURORA_UNBLOCK_SWEEP") == "1" or sweep_unblock:
+        _sweep = sweep_open_opt_cards(repo, after_commit=task_id)
     if _sweep is not None:
         log(directory, "提交后清障：扫描 %d 张优化卡（未竟 %d），修 %d 处，待人工 %d 张"
             % (_sweep.get("opt_cards") or 0, _sweep.get("open") or 0,
@@ -14119,6 +14144,9 @@ def build_parser():
                                help="提交正文（缺省 `aurora: <卡名>`）；走 -F 落文件，反引号与换行不会被 shell 吃")
     commit_parser.add_argument("--no-land", dest="no_land", action="store_true",
                                help="只提交、不接入正本（默认提交后就地 cherry-pick 进正本当前分支）")
+    commit_parser.add_argument("--sweep-unblock", dest="sweep_unblock", action="store_true",
+                               help="提交后扫描并清理其他未竟卡的机制字段堵塞（默认关；"
+                                    "⛔ 单卡语境下改别的卡是越界，只在明确要整批打扫时开）")
     ac_parser = sub.add_parser("autocommit",
                                help="低风险卡的自动签字提交并接入正本（须 auto_commit:true＋risk:low；无 push）")
     ac_parser.add_argument("--task", required=True)
@@ -15142,7 +15170,8 @@ def main():
                 )
                 return 3
             return commit_task(repo, args.task, message=getattr(args, "message", None),
-                               land=False if getattr(args, "no_land", False) else None)
+                               land=False if getattr(args, "no_land", False) else None,
+                               sweep_unblock=getattr(args, "sweep_unblock", False))
         if args.command == "autocommit":
             return autocommit_task(repo, args.task, message=getattr(args, "message", None),
                                    land=False if getattr(args, "no_land", False) else None)

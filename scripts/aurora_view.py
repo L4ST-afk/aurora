@@ -586,8 +586,14 @@ def probe_state(ok, at, now=None):
         return "never"
     # 时间戳落在未来（本机与写入方时钟差）不当「过期」：差值在一个 TTL 内仍算刚探过，
     # 否则会出现「刚刚 · 已过期」这种自相矛盾的句子。⛔ 差得离谱才判坏。
+    #
+    # 2026-12-05 改：差得离谱时不再静默归成 stale——那是「过期」和「时钟被改」共用一个词，
+    # 人看不出该重探还是该查钟。超出 TTL 的未来时间戳单列 `clock_skew` 态：
+    # 判据本身没错，是它的时间输入不可信（巡狩 references/02 卷六同源判据）。
     if age < 0:
-        return "fresh" if age > -PROBE_STALE_S else "stale"
+        if age > -PROBE_STALE_S:
+            return "fresh"
+        return "clock_skew"
     return "fresh" if age <= PROBE_STALE_S else "stale"
 
 
@@ -618,7 +624,11 @@ def probe_line(ok, at, now=None, reason="", pending=False):
         text = "探活 {} · 无结论".format(ago)  # 探过但没落 ok：只报事实，⛔ 不替它判
     if state == "stale":
         text += " · 已过期，发船前会重探"
-    return {"state": "bad" if ok is False else ("fresh" if state == "fresh" else state), "text": text}
+    elif state == "clock_skew":
+        # 2026-12-05 加：时间戳落在未来且超出 TTL ⇒ 不是「过期」，是两端时钟对不上。
+        # ⛔ 不许归成 stale：那会让人去重探，而真正该查的是钟。
+        text += " · 时间戳在未来且超出容差，时钟可疑（⛔ 别当过期重探，先核本机时钟）"
+    return {"state": "bad" if ok is False else (("fresh" if state == "fresh" else state)), "text": text}
 
 
 def attempt_dots(attempts, max_attempts=None):
@@ -2250,6 +2260,8 @@ html.crt-on #report::after{content:"";position:absolute;inset:0;z-index:9;pointe
 .crew .seat .probe{grid-column:1/-1;margin-top:.15em;font-size:.7em;color:var(--text-3)}
 .crew .seat .probe.bad{color:var(--bad)}
 .crew .seat .probe.never{color:var(--accent-2)}
+/* 2026-12-05 加：时钟可疑单列 warn 色——不是「探活没过」（bad），是「时间输入不可信」 */
+.crew .seat .probe.skew{color:var(--warn)}
 
 #log{grid-area:log;display:flex;flex-direction:column;min-height:0;min-width:0;padding:1.1em 1.3em}
 #log h2{font-size:1.05em;font-weight:700;display:flex;align-items:center;gap:.6em;margin-bottom:.6em}
@@ -3414,7 +3426,9 @@ function renderCrew(crew){
     var note=c.note?'<div class="note">'+esc(c.note)+'</div>':'';
     /* 探活句（1.30.5）：三态各说各的——没探过／探过通过／探过没过，⛔ 不拿灰点糊过去 */
     var pstate=c.probe_state||'never';
-    var pcls=(pstate==='never'||c.probe_pending)?'never':(c.probe_ok===false?'bad':'');
+    /* 2026-12-05 加 clock_skew：时间戳在未来且超容差 ⇒ 时钟可疑，单列一色，
+       ⛔ 不并进 bad（那是「探活没过」，处置完全不同：这个该去核钟） */
+    var pcls=(pstate==='never'||c.probe_pending)?'never':(pstate==='clock_skew'?'skew':(c.probe_ok===false?'bad':''));
     var probe=un?'':('<div class="probe '+pcls+'" title="'+(c.probe_at?esc('整批探活时刻：'+c.probe_at):'这艘船还没跑过探活')+'">'+esc(c.probe_line||'未探过活')+'</div>');
     /* 一席一行（1.30.25）：名 · 模型 · 探活灯；职责／备注／探活句整段进 title，⛔ 不常驻三行 */
     var full=[c.duty||'',c.note||'',c.probe_line||''].filter(Boolean).join(' ｜ ');

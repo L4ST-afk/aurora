@@ -538,6 +538,30 @@ def collect_auto_evidence(evdir: Path) -> tuple[str, str]:
         if f.name.endswith(("-review.log", "-acceptance_review.log")):
             continue
         chunks.append(f"### {f.name}\n{body}")
+    # 2026-12-05 加（评审席实测反哺）：build/test/goal 的实跑日志在 `logs/`，不在
+    # `evidence/`——上面那段只扫 evdir，评审席因此连判「没有对应实跑日志」。
+    # 现场：mutual-learning-operations-p1-p2 的回执里 test 有 1979 行输出、710 秒耗时，
+    # logs/0229-test.log 也在盘上，但评审席读不到，判 fail 说「仅有回执声明」。
+    # 判据：把本轮（started_at 之后）最新的 build/test/goal 日志各取一份递给评审席。
+    # ⛔ 只递日志原文，不替它下结论；⛔ 不做「日志里有 PASS 就算过」这种推断。
+    logs_dir = evdir.parent / "logs"
+    if logs_dir.is_dir():
+        for kind in ("build", "test", "goal"):
+            cands = sorted(logs_dir.glob(f"*-{kind}.log"))
+            if not cands:
+                continue
+            latest = cands[-1]
+            try:
+                if latest.stat().st_size >= 200_000:
+                    continue
+                body = latest.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if started_at:
+                body = "\n".join(line for line in body.splitlines() if line[:19] >= started_at)
+                if not body.strip():
+                    continue
+            chunks.append(f"### logs/{latest.name}（本轮 {kind} 实跑日志）\n{body}")
     if not facts:
         ledger = evdir / "ledger.jsonl"
         if ledger.is_file():

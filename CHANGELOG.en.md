@@ -2,6 +2,13 @@
 
 > **Current main: 1.35.5-beta** (usable straight from a clone). This log records date sections per push batch; a dated section is the state of main at that time, and versioned sections are closed milestones.
 
+### Probe gains a "clock suspicious" state: future timestamps no longer collapse into stale
+
+- **Symptom**: when a probe read a timestamp in the future beyond tolerance, the old rule returned `stale` — "genuinely expired" and "the two clocks disagree" shared one word, so nobody could tell whether to re-probe or to check the clock.
+- **Fix**: probe state gains `clock_skew`. The criterion is unchanged; only "the time input cannot be trusted" is separated from "the result has expired". The front-end state string gains the extra value, and the two states are no longer reported as one.
+- **Gate**: two cases in `selftest.py` — a future timestamp past tolerance must read `clock_skew`, and the reverse arm keeps a genuinely expired probe at `stale`.
+
+
 ## 2026-12-05
 
 ### Switching to a long-running card no longer stalls for seconds: first paint, SSE and paging all read the log in slices

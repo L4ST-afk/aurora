@@ -3163,6 +3163,18 @@ def main():
             "时间戳落在未来不报「刚刚 · 已过期」这种自相矛盾句",
             future["state"] == "fresh" and "过期" not in future["text"],
         )
+        # 2026-12-05 加：未来时间戳超出 TTL ⇒ 时钟可疑，⛔ 不静默归成 stale。
+        # 判据本身没错，是它的时间输入不可信——归成 stale 会让人去重探，而该查的是钟。
+        skew = view.probe_line(True, iso_at(now + 7200), now)
+        total += 1; passed += test(
+            "未来时间戳超容差 ⇒ clock_skew（⛔ 不归成 stale 让人白重探）",
+            skew["state"] == "clock_skew" and "时钟可疑" in skew["text"] and "已过期" not in skew["text"],
+        )
+        total += 1; passed += test(
+            "clock_skew 与 stale 是两态（反向臂：真过期仍判 stale）",
+            view.probe_state(True, iso_at(now - 7200), now) == "stale"
+            and view.probe_state(True, iso_at(now + 7200), now) == "clock_skew",
+        )
 
         # 告警条：用**独立**真仓库夹具（撞坞 1 组 + 一张卡超支）验三件事各出声。
         # ⛔ 不再复用主 repo：这里写的是只有 id/name/allowed_paths 的视图最小记录，
@@ -11561,6 +11573,32 @@ def main():
                         os.environ.pop(_key, None)
                     else:
                         os.environ[_key] = _value
+
+            # 2026-12-05 加（评审席实测反哺）：build/test/goal 的实跑日志在 logs/，
+            # 不在 evidence/。原实现只扫 evdir ⇒ 评审席连判「没有对应实跑日志」。
+            # 现场：mutual-learning-operations-p1-p2 回执里 test 有 1979 行输出、
+            # logs/0229-test.log 也在盘上，评审席读不到，判 fail 说「仅有回执声明」。
+            _logs_ev = Path(tempfile.mkdtemp(prefix="aurora-bridge-logs-")) / "evidence"
+            _logs_ev.mkdir(parents=True, exist_ok=True)
+            _logs_dir = _logs_ev.parent / "logs"
+            _logs_dir.mkdir(parents=True, exist_ok=True)
+            write(_logs_dir / "0001-build.log", "BUILD-REAL-OUTPUT\n")
+            write(_logs_dir / "0002-test.log", "TEST-REAL-OUTPUT\n")
+            write(_logs_dir / "0003-goal.log", "GOAL-REAL-OUTPUT\n")
+            _logs_text, _ = _rb2.collect_auto_evidence(_logs_ev)
+            total += 1; passed += test(
+                "logs/ 里的 build/test/goal 实跑日志要递给评审席（⛔ 只扫 evidence/ 会漏）",
+                "BUILD-REAL-OUTPUT" in _logs_text and "TEST-REAL-OUTPUT" in _logs_text
+                and "GOAL-REAL-OUTPUT" in _logs_text,
+            )
+            # 反向臂：logs/ 不存在时不许炸，也不许凭空造日志段
+            _no_logs_ev = Path(tempfile.mkdtemp(prefix="aurora-bridge-nologs-")) / "evidence"
+            _no_logs_ev.mkdir(parents=True, exist_ok=True)
+            _no_logs_text, _ = _rb2.collect_auto_evidence(_no_logs_ev)
+            total += 1; passed += test(
+                "logs/ 不存在时 collect_auto_evidence 不炸、也不造日志段",
+                "实跑日志" not in _no_logs_text,
+            )
 
             _paths_repo = Path(tempfile.mkdtemp(prefix="aurora-bridge-paths-"))
             _git_init(_paths_repo)
