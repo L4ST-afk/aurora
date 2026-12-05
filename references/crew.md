@@ -101,6 +101,33 @@ aurora crew models --json
 - ⛔ 别把专精席当成「加闸」：它不新增拦截条件，只是把同一轮评审的注意力分开。
 - 席数不够时（只有 2 席）优先留**挑刺 + 审计**：缺陷面与证据面是硬伤，反证面可以由挑刺席兼。
 
+### 5.2 评审不得自拟验收（2026-12-04，航次 61203NE）
+
+一张卡的验收是**有限条文的合取**，「哪里还不够好」是**开集**。不设边界的评审席会稳定地滑向后者，
+而它引用的确实还是卡面上的字——只是把禁令的**作用对象**换了。
+
+现场：卡面写「⛔ 不许把默认路径**改成**环境变量或可写配置」，基线里的库根定位函数本来就读
+`AURORA_LIBRARY`（作为「显式声明」），本卡没动它。三席连续三轮判 fail，理由都是「默认路径受该变量控制，
+违反禁项」——即把「不许把 A 改成 B」读成了「文件里不许出现 A」。补了三组机器事实仍 fail，
+最后由人裁定「按卡面：默认行为不变」才转 pass，分歧本身烧掉约四小时。
+
+落地（⛔ 写进提示包，别写在文档里指望评审自觉）：`review_bridge.py` 在「验收条款」块尾固定三行边界句——
+
+- 只能按卡面条文判；卡面没写的额外要求（含对既有基线的改写要求）**一律不得**作为 fail 依据。
+- 引 `⛔` 类禁令先做二选一：它禁的是「把既有 A **改成** B」的改动，还是「A **不得出现**」的存在？
+  被判对象在基线里已有 A 且本卡未触碰 ⇒ 不构成违反。
+- 指不到一条原文的 fail 票，等于审查方自拟标准 ⇒ 该票应记 abstain。
+
+**身份同源（同一轮的第二个缺口）**：换席时 `crew assign` 只换了 `command`，`reviewer_id` 仍是旧的 ⇒
+票面自报新 id、注册仍旧 id ⇒ `review_invalid`，白烧一轮。修法：命令里声明 `--reviewer-id` 就刷新注册，
+没声明就清空（⛔ 拿上一次的 id 当这次口径）；落卡时 `reviewer_ids` **命令优先**；不符的票面多带
+`identity_expected`／`identity_reported`，让人一眼看出是哪一头没同步。
+
+**falsifier**：① 卡面写禁令 A，基线已存在 A、本卡未改 ⇒ 三席都必须 pass 或 abstain，⛔ 不得 fail；
+② 真把 A 改成 B ⇒ 必须 fail；③ `crew assign` 换到一个命令里带新 `--reviewer-id` 的席位后，
+`~/.config/aurora/crew.json` 的 slot 与落卡 `reviewer_ids` 都必须等于新 id；④ 命令里不带 id ⇒
+注册值必须被清空而不是继承旧值。
+
 ## 决策权在船内（2026-11-26 用户令）
 
 船的意义是把判断分摊到角色上，不是把判断往上递。凡属**工程内部**的事——体量下沉到一层引用、
@@ -203,6 +230,45 @@ perch auto 进卡会话后 implementing 约 22 分钟 worktree `git status` 全�
 **为什么要宿主这一态**：`lescio-metrics-p0` 实测，水手席（GUI 通道 脑 ＋ oc 手）两次 run 都零落盘，第二次跑满
 1800s 被 `-9`。它每回合约 2 分钟，30 分钟走不到「写文件」那一步 ⇒ **慢脑当脑，宿主当手**。
 ⛔ 别用「把 timeout 加到 5400」来解决：那是拿钱赌它某回合恰好变快，账单是真的，结论仍不可复现。
+
+### 6.0.2 卡的 `allowed_paths` 写绝对路径，等于把水手请去改正本（2026-12-04 复现）
+
+钉死 cwd 只能管住「命令从哪儿起」，管不住「卡里告诉它改哪儿」。实测：卡上
+`allowed_paths` 写成 `/Users/nath/dia-skills/skills/禅院塔Zojuta/SKILL.md`，水手照卡里的
+绝对路径 Read／Edit，改动全落正本，worktree 零改动——`repo_dirty` 抓到了，但这一轮照样白跑。
+
+写卡一律用**相对仓根**的路径（`skills/禅院塔Zojuta/SKILL.md`）。存量卡改法：
+`task.json` 里把 `allowed_paths` 的 `$AURORA_REPO/` 前缀去掉，`evidence/repo_dirty.json` 里
+记着的路径就是该改的那几条。
+
+### 6.0.1 评审席脚本要放仓外固定路径（2026-12-04 实测）
+
+引擎会把评审命令里的**主仓路径一律改写指向本卡 worktree**（「测的与改的是同一棵树」）。
+窄卡（比如只含 `skills/禅院塔Zojuta`）的 worktree 里没有 `skills/天明渡Aurora/scripts/`，
+于是 `python3 …/oc_review.py` 直接 `can't open file` ⇒ 两票 unknown ⇒ `reviewer_unavailable`
+停卡，而日志把它记成「评审通道不可用」，很容易误判成模型坏了。
+
+修法：把评审桥脚本放**仓外固定路径**（`~/.aurora/bin/oc_review.py`），crew 里写绝对路径。
+判据：`grep oc_review ~/.config/aurora/crew.json` 的路径前缀不在仓内。
+
+同一轮实测的档位口径：
+- MiniMax relay（`--provider cli`）401 = App 那边的 OAuth token 过期（TTL ~1h）。
+  relay 只读不刷新（刷新会 rotate refresh_token 把 App 踢下线），要人打开 MiniMax Code 让它自己刷。
+- perch 快照（`--provider snapshot`）当下 `snapshot_command_failure`／长时间挂住，不可作评审席。
+- opencode（`oc_review.py`）三档都真落档：`loomy156/GLM-5.3-Flash`、`Hy4-Flash`、`DeepSeek-V4.1-Flash`。
+- perch 模型清单最高到 `glm-5.3`／`glm-5.3-flash`／`glm-5.2`；`glm-5.4` 只在 `qoder/glm-5.4`，`perch --model glm-5.4` 会报未知模型。
+
+### 6.0 装具（有手的实现席）必须钉死工作区（2026-12-04 事故）
+
+外部实现席（`opencode`／`perch` 这类带工具的 CLI）靠提示词里的路径决定改哪棵树。提示词里
+一旦只给 `${AURORA_REPO}/.aurora/tasks/<id>/`，模型很可能顺着这个绝对路径把 `skills/<技能>/`
+的文件改在**正本**上——worktree 一动不动，卡自己的测试（跑在 worktree）必然红，而红的原因
+读起来像「实现坏了」。
+
+两条一起做，缺一不可：
+
+1. **命令里先 `cd ${AURORA_WORKTREE}`**，再起 CLI；提示词写明「只准在 `${AURORA_WORKTREE}` 这棵树里改文件，⛔ 绝不改 `${AURORA_REPO}` 下的正本」。
+2. **引擎侧立账**：`main_repo_dirty_paths()` 在实现／修复阶段前后各取一次「属本卡 `allowed_paths` 且在正本里变脏」的路径，新增的写 `evidence/repo_dirty.json`、落 `repo_dirty_by_seat` 事件。⛔ 不自动回滚，搬进 worktree 还是丢由人判。
 
 ### 6.1 规划席用强模型、执行席用快模型（推荐默认，2026-12-01 补）
 
@@ -327,3 +393,18 @@ GUI 通道 只有 GUI（`/Applications/GUI 通道.app`），`GUI 通道一号/GU
 | `fallback: [...]` | **首选不可用时换下一个**——通道坏了别让整张卡死 |
 
 两者不冲突：`seat_pin` 管「同一轮内换不换」，`fallback` 管「这条通道还能不能用」。
+
+## 七之前：四档独立性，一页对照（2026-12-03）
+
+「船长／大副与实现器同模型能不能跑」这个问题，现在有四档答案，⛔ 别互相顶替：
+
+| 档位 | 同源席怎么算 | 放行阈值 | 能不能声称「独立评审」 |
+| :--- | :--- | :--- | :--- |
+| `cross_vendor`（默认） | 整卡拦：`review_identity_mismatch` | ≥2/3 有效票 | 能 |
+| `multi_session` | 保留，票打 `same_vendor` | **全票一致**（有同源席就升级） | 不能，回执写明「不含跨厂商证据」 |
+| `advisory_same_source` | 降为**建议票**：pass 不占 quorum，**fail 仍能拦** | **仍 2/3**，只按跨源席算 | 不能，回执打 `advisory_mixed` 并写明席数 |
+| `single_model_serial` | 全席同模型，票只作建议 | 不设阈值，放行靠人签字 | 不能 |
+
+一句话记住第四档：**能拦不能放**。它存在的理由是「只有一两个模型的人不该被逼着凑三席」，
+⛔ 不是把评审变松：一张 split 或一个同源 fail 照样停船。
+全席同源时它不救场——那种情形请换一席外部模型，或走 `single_model_serial` 让人签字。

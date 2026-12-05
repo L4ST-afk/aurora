@@ -38,7 +38,7 @@ MAX_BYTES = 5 * 1024 * 1024
 REQUIRED_FILES = [
     "SKILL.md",
     "README.md",
-    "LICENSE",
+    "LICENSE.txt",
     "scripts/aurora.py",
     "scripts/selftest.py",
     "tasks.example.json",

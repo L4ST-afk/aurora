@@ -79,7 +79,7 @@ DEFAULT_POLICY = {
     ],
     # 人签前缀：改了这些等于改门槛本身，机判只给 HUMAN
     "human_only_prefixes": [
-        ".github/", "LICENSE", "NOTICE",
+        ".github/", "LICENSE", "LICENSE.txt", "NOTICE",
         "scripts/selftest.py", "scripts/selftest-baseline.txt",
     ],
     "max_files": 24,

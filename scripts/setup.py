@@ -231,8 +231,9 @@ def first_run_doc(repo, cards, jobs):
 def _offer_bash(assume_yes=False, auto=False):
     """Windows：报 bash 情况；没有就**主动问一句**要不要下载（默认 No，⛔ 不代答）。
 
+    2026-12-03 教师令：「在开箱的某个步骤提示用户下载该项目，并主动询问」。
     三条纪律：① 只提议、不静默安装（--yes 也不代答，要装给 --with-bash）；
-    ② 说清代价与后果（约 1.7 MB、第三方 MIT、不装就得自己改 pwsh 语法）；
+    ② 说清代价与后果（1.7 MB、第三方 MIT、不装就得自己改 pwsh 语法）；
     ③ 下载必过两道哈希（整包 → exe），不过就一个字都不落盘。
     """
     import win_shell
@@ -382,7 +383,7 @@ def main():
     else:
         ok("还没接入过（本向导会新建 .aurora/）")
 
-    # Windows 开箱：卡里的命令是 bash 语法，裸 Windows 只有 cmd/pwsh。
+    # Windows 开箱（2026-12-03 教师令）：卡里的命令是 bash 语法，裸 Windows 只有 cmd/pwsh。
     # 这一步是**唯一**主动提议装东西的地方，且只提议不强装：先报到手情况，再问要不要下载。
     if sys.platform == "win32":
         _offer_bash(assume_yes=assume_yes, auto=args.with_bash)

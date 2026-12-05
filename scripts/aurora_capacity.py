@@ -285,6 +285,28 @@ def _run_process_alive(repo, task_id):
     return None if unknown_repo else False
 
 
+def _reset_zombie(path):
+    """把「state 在航但进程已死」的卡写回 pending；⛔ 不动 worktree／分支／attempts。
+
+    为什么不删卡：活还在（worktree 里改过的文件、分支上的提交都留着），
+    重发就是续跑；删卡等于把人的工作当垃圾清了。
+    """
+    try:
+        task = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    was = task.get("state")
+    if was not in ACTIVE_STATES:
+        return
+    task["state"] = "pending"
+    task["zombie_reset_from"] = was
+    task["zombie_reset_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        path.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        return
+
+
 def running_cards(repo):
     """此刻**真在航**的卡：state 落在五态里，且 run 进程还活着。
 
@@ -301,7 +323,14 @@ def running_cards(repo):
             continue
         alive = _run_process_alive(repo, path.parent.name)
         if alive is False:
-            continue  # 僵尸在航：state 没改但进程没了 ⇒ 不占航道
+            # 僵尸在航：state 没改但进程没了 ⇒ 不占航道。
+            # 2026-12-04 加自愈：原先只在这里「跳过」，不写回盘 ⇒ 盘上 state 一直是
+            # implementing，别处（GUI 列表、exclusive_active、人眼看 status）读到的
+            # 还是「12 张在航」。实测 11 张僵尸卡把 status 显示成 12 张在跑，
+            # 而真正在跑的只有 1 张，人完全看不出机器是闲的。
+            # 归位到 pending：活没丢（worktree 与分支都在），重发即可续跑。
+            _reset_zombie(path)
+            continue
         hits.append(path.parent.name)
     return hits
 
@@ -472,7 +501,11 @@ def reserve_lane(repo, task):
         elif wants_exclusive and (active or pending_reservations):
             why = "本卡要求独航，但已有航卡在航或已占位"
         elif (exclusive_active or exclusive_reserved) and active.union(reserved):
-            why = "已有独航卡占用全部航道"
+            # 2026-12-04 改文案：原话「已有独航卡占用全部航道」在 free=2 时是假话——
+            # 航道没被占满，是独航卡在跑、别的卡按规矩必须等它跑完。
+            # 人看到「占用全部航道」会去查航道数，查到 2 条空的更糊涂。点名是哪张卡。
+            _who = sorted(active | reserved)
+            why = "独航卡在跑，其他卡等它跑完：{}".format("、".join(_who[:3]) or "（未知）")
         elif profile["lanes"] > max(0, free - used):
             why = "空闲航道 {} 条，本卡需要 {} 条".format(max(0, free - used), profile["lanes"])
         if why is None and not wants_exclusive:
@@ -555,7 +588,7 @@ def probe(repo, record_sample=False):
     facts["mem_total_mb"], facts["mem_total_src"] = _mem_total_mb()
     facts["running"] = running_cards(repo)
     if record_sample:
-        # 先算本档再落样本：下一趟才能读到 decision_total，避免「当前支持 4」被当成已采用 4。
+        # 先算本档再落样本：下一埭才能读到 decision_total，避免「当前支持 4」被当成已采用 4。
         decision = adaptive_decision(repo, facts)
         sample["decision_total"] = decision["total"]
         patrol.append_sample(repo, sample)
@@ -592,8 +625,8 @@ def adaptive_decision(repo, cap, history=None, now=None):
         capacities.append(value)
     previous = rows[-2].get("decision_total") if len(rows) > 1 else None
     if not isinstance(previous, int) or previous < 1:
-        # 没有 decision_total 的旧样本不能证明当时采用了几档；首趟用当前资源，
-        # 下一趟样本带 decision_total 后立即跟随当前资源调档。
+        # 没有 decision_total 的旧样本不能证明当时采用了几档；首埭用当前资源，
+        # 下一埭样本带 decision_total 后立即跟随当前资源调档。
         previous = instant if len(rows) == 1 else 1
     # 历史行的 decision_total 是上一档；没有该字段的旧样本只能证明「当时资源支持几档」，
     # ⛔ 不能把「当时支持 4」误读成「上一档已经是 4」，否则旧样本会伪造一次跳档。
@@ -948,7 +981,7 @@ def is_heavy(task):
 
 
 def plan(repo, tasks, lanes, clusters=None, footprints=None, history=None, disk_free_mb=None,
-         quota=None):
+         quota=None, order=None):
     """把这一批卡排成几批。
 
     排法（每条都为了「别把自己压沉」这一件事）：
@@ -967,6 +1000,21 @@ def plan(repo, tasks, lanes, clusters=None, footprints=None, history=None, disk_
     footprints = footprints if footprints is not None else {}
     by_id = {task.get("id"): task for task in tasks}
     quota = quota or {}
+
+    # 乘潮名次（2026-12-03，`tide.py` 给）：只压**次序**，⛔ 不动任何一条既有约束
+    # （独航仍独航、同坞仍串行、盘不足仍 refused）。给了就排在最前，没给的按库内次序垫底。
+    tide_rank = {str(k): int(v) for k, v in (order or {}).items()}
+    store_index = {str(tid): pos for pos, tid in enumerate(by_id)}
+
+    def orank(task):
+        # ⛔ 没有乘潮名次时一律返回同一个中性值：否则「按库内次序」会压过额度轴，
+        # 把既有的「额度多的先发」静悄悄顶掉（2026-12-03 自检抓到的回归）。
+        if not tide_rank:
+            return (0, 0)
+        tid = str(task.get("id"))
+        if tid in tide_rank:
+            return (0, tide_rank[tid])
+        return (1, store_index.get(tid, 10 ** 6))
 
     def qscore(task):
         """这张卡的额度分；没有就 None（⛔ 不给默认分，缺数据不许编一个 0.5）。"""
@@ -1040,17 +1088,24 @@ def plan(repo, tasks, lanes, clusters=None, footprints=None, history=None, disk_
             est = round(history * len(queue["cards"]), 1)
         return {"cards": [t.get("id") for t in queue["cards"]], "queues": 1,
                 "berth": queue.get("berth"), "why": queue.get("why"),
+                # 队内成员（2026-12-03 乘潮）：`cards` 是扁平清单，队内先后只能从这里读；
+                # ⛔ 不是新约束，只是把本来就算好的顺序写出来，供 tide-plan.json 的 queues[] 用。
+                "members": [t.get("id") for t in queue["cards"]],
                 "disk_mb": round(disk, 1), "cost_cap": round(cost, 2), "est_min": est}
 
     batches, refused = [], []
     # 独航批先排。次序两道：改执行器本身的先走（它一落地，后面下水的卡读到的是半旧执行器，
     # 越早改完越好），其余按成本降序（重活趁机器还干净）。
+    # 独航批先排：改执行器的先走（它一落地，后面下水的卡读到的是半旧执行器）——
+    # 这一条是既有口径，乘潮只在其内部按名次排，⛔ 不把它顶掉。
     solo_batches.sort(key=lambda q: (0 if is_self_edit(q["cards"][0]) else 1,
+                                     orank(q["cards"][0]),
                                      qrank(q["cards"][0]),
                                      -float(q["cards"][0].get("cost_ceiling") or 0)))
     for queue in solo_batches:
         entry = pack(queue)
         entry["kind"] = "solo"
+        entry.setdefault("queue_members", [entry["cards"]])
         if budget_mb is not None and entry["disk_mb"] > budget_mb:
             refused.append({"id": entry["cards"][0],
                             "why": "单独一张就要 {:.0f} MB，超过可用盘预算 {:.0f} MB（空闲盘 {:.0%}）"
@@ -1059,7 +1114,8 @@ def plan(repo, tasks, lanes, clusters=None, footprints=None, history=None, disk_
         batches.append(entry)
 
     # 剩下的装船：长的先装，避免最后一批拖尾
-    queues.sort(key=lambda q: (min((qrank(t) for t in q["cards"]), default=-1.0),
+    queues.sort(key=lambda q: (min((orank(t) for t in q["cards"]), default=(1, 10 ** 6)),
+                               min((qrank(t) for t in q["cards"]), default=-1.0),
                                -sum(float(t.get("cost_ceiling") or 0) for t in q["cards"])))
     current = []
     for queue in queues:
@@ -1108,6 +1164,8 @@ def _merge(queues, pack):
     return {
         "cards": [t.get("id") for t in cards],
         "queues": len(queues),
+        # 队内成员清单（乘潮用）：⛔ 不是新约束，只是把各队成员原样列出来
+        "queue_members": [pack(q)["members"] for q in queues],
         "berth": "、".join(filter(None, (q.get("berth") for q in queues))) or None,
         "why": None,
         "disk_mb": round(sum(pack(q)["disk_mb"] for q in queues), 1),

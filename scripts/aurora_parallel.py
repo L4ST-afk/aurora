@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 AURORA = HERE / "aurora.py"
 MAX_JOBS = 4
 PRINT_LOCK = threading.Lock()
+BUFFER = None  # as-given 静默用的输出缓冲；None = 直出
 
 
 def load_store(repo):
@@ -79,8 +80,22 @@ def ceiling_of(task):
 
 
 def emit(line):
+    # as-given 的「合理即静默」：先攒着，等违逆查完再决定是原样倒出还是只留一行摘要。
+    # ⛔ 不是丢日志：不合理时一条都不少，照原序全部倒出。
+    if BUFFER is not None:
+        BUFFER.append(line)
+        return
     with PRINT_LOCK:
         print(line, flush=True)
+
+
+def flush_buffer():
+    """把攒下的行原样倒出（⛔ 不改字、不排序）。"""
+    global BUFFER
+    lines, BUFFER = BUFFER or [], None
+    for line in lines:
+        with PRINT_LOCK:
+            print(line, flush=True)
 
 
 def card_label(repo, task_id):
@@ -387,6 +402,20 @@ def berth_clusters(selected, overlaps=None, file_level_only=False):
     }
 
 
+def tide_wait_decide(lanes_out, force_all=False, running=None):
+    """航道为零时的收场（2026-12-03）：返回 (exit_code, message)；exit_code 为 None 表示照常发船。
+
+    ⛔ 不许带着 0 起线程池（实测 ValueError 直接崩），也不许按点名硬发把占位踩乱。
+    """
+    if lanes_out and lanes_out > 0:
+        return None, ""
+    if force_all:
+        return None, ("⚠️ --force-all：航道为 0（在航卡占满）仍按一条航道硬发——"
+                      "子进程会互相抢占位，出事自己担")
+    who = "、".join(running or []) or "在航卡"
+    return 0, "航道已满，排队等待下一潮，等 " + who + " 收航；本轮一张都不发（⛔ 不是失败）"
+
+
 def worker(repo, task, group_locks, results):
     group = task.get("resource_group")
     label = card_label(repo, task["id"])
@@ -456,13 +485,22 @@ def main():
                         help="--watch 的批次间隔秒数（默认 30，最小 5）")
     parser.add_argument("--max-batches", type=int, default=0,
                         help="--watch 最多发几批；0=直到没有 pending")
+    parser.add_argument("--order", choices=("auto", "as-given", "mixed"), default="auto",
+                        help="乘潮排序：auto=按依赖与容量自动排（默认）；"
+                             "as-given=照你给的顺序并逐条查合理性（合理静默、不合理一条软提醒）；"
+                             "mixed=已给段保序、其余自动补排")
+    parser.add_argument("--tide-json", dest="tide_json", default=None,
+                        help="乘潮方案落盘位置（缺省 .aurora/tide-plan.json）")
     args = parser.parse_args()
+    global BUFFER
+    if args.order == "as-given":
+        BUFFER = []  # 合理即静默：先攒着，查完再决定倒不倒
     if args.watch:
         if args.interval < 5:
             parser.error("--interval 至少 5 秒")
         if args.max_batches < 0:
             parser.error("--max-batches 不能为负")
-        # 持续调度自己逐批循环；单趟仍走下面的既有裁决与发船路径。
+        # 持续调度自己逐批循环；单埭仍走下面的既有裁决与发船路径。
         args.next = True
 
     repo = Path(args.repo).resolve()
@@ -478,9 +516,24 @@ def main():
         if unknown:
             print("unknown task: " + ", ".join(unknown), file=sys.stderr)
             return 2
-        candidates = [t for t in tasks if t["id"] in wanted]
+        # 点名就按**用户写的次序**取卡（乘潮的 as-given 要拿这个顺序当输入；
+        # 旧写法按库内次序重排，用户给的先后等于被悄悄抹掉）
+        by_id_store = {t["id"]: t for t in tasks}
+        candidates = [by_id_store[item] for item in wanted]
     else:
         candidates = list(tasks)
+
+    # 硬边成环是卡面配置错误：与在航、等待无关，先拒发（2026-12-03 乘潮）。
+    # ⛔ 不因为「反正它们会被 waiting 挡掉」就把环静默吞了——环会让人以为依赖已经安排好。
+    try:
+        import tide as _tide_early
+        _cycle = _tide_early.find_cycle(_tide_early.build_edges(candidates))
+    except Exception:
+        _cycle = None
+    if _cycle:
+        emit("乘潮：硬边成环 " + " → ".join(_cycle) + "；⛔ 不发船（先改卡上的 depends_on）")
+        flush_buffer()
+        return 2
 
     selected, skipped = [], []
     import coordination
@@ -497,13 +550,22 @@ def main():
             coordination.post(repo, "coordinator", [task["id"]], "blocked",
                               "显式依赖未满足，进入 waiting；满足后自动唤醒", task_id=task["id"])
             skipped.append((task["id"], "waiting"))
+        elif state == "pending" and task.get("implementer") == "host":
+            # 2026-12-04：implementer: host 的卡要人等在那儿写代码，水手席不上场。
+            # 以前只提示不跳过 ⇒ `--next` 挑中它就等于空转一批（实测 12 秒停）。
+            # 这类卡不进并行计划：它们不是「跑得慢」，是「等不到人就不动」。
+            skipped.append((task["id"], "host_implement"))
         elif state == "pending":
             selected.append(task)
         else:
             skipped.append((task["id"], state))
 
     for task_id, state in skipped:
-        emit(f"[{card_label(repo, task_id)}] skip: state={state}（只有 pending 可进 run）")
+        if state == "host_implement":
+            emit(f"[{card_label(repo, task_id)}] skip: 声明 implementer=host"
+                 "（要人等在那儿写代码，水手席不上场；⛔ 不是卡坏了）")
+        else:
+            emit(f"[{card_label(repo, task_id)}] skip: state={state}（只有 pending 可进 run）")
 
     if not selected:
         emit("nothing to run")
@@ -521,6 +583,7 @@ def main():
         emit(f"容量这轮没算：{exc}（⛔ 没算 ≠ 够用，按 --jobs 或默认 2 道发）")
 
     scheme, lanes, cap_facts, lanes_reasons = None, None, {}, []
+    quiet = False  # as-given 合理时只留一行摘要；容量没算出来也保持 False（⛔ 不吞日志）
     all_pending_mode = not (args.tasks or args.batch or args.next or args.plan_only)
     if have_capacity:
         # 轻巡狩先拓宽：只清死占位／收终态干净 worktree／唤醒满足依赖的卡。
@@ -566,20 +629,66 @@ def main():
             quota_scores, quota_note = quota_mod.read(repo)
         except Exception as exc:  # 读崩了也不许把排批带崩
             quota_note = f"额度轴读崩：{exc}"
-        scheme = capacity.plan(repo, selected, lanes, clusters=clusters_for_plan,
-                               disk_free_mb=cap_facts.get("disk_free_mb"),
-                               quota=quota_scores)
-        if quota_scores:
-            top = sorted(quota_scores.items(), key=lambda kv: -kv[1])[:3]
-            emit("额度轴：" + "、".join(f"{k} 分 {v}" for k, v in top)
-                 + f"（{quota_note}；pace＝剩余÷到重置小时数，大的先发）")
+        # 乘潮序列（2026-12-03）：先定次序与违逆，再让容量按这个名次装船。
+        # ⛔ 只动「谁先谁后」：独航、同坞串行、盘预算、refused 一条都不改（口径仍在 capacity）。
+        try:
+            import tide as tide_mod
+        except Exception as exc:
+            tide_mod = None
+            emit(f"乘潮这轮没算：{exc}（⛔ 没算 ≠ 顺序有据，按库内次序发）")
+        tide_data, tide_path, quiet = None, None, False
+        if tide_mod is not None:
+            given = [t["id"] for t in selected]
+            prepared = tide_mod.prepare(selected, mode=args.order, lanes=max(1, lanes or 1),
+                                        clusters=clusters_for_plan, given=given)
+            if prepared.get("cycle"):
+                emit("乘潮：硬边成环 " + " → ".join(prepared["cycle"]) + "；⛔ 不发船（先改卡上的 depends_on）")
+                flush_buffer()
+                BUFFER = None
+                return 2
+            scheme = capacity.plan(repo, selected, lanes, clusters=clusters_for_plan,
+                                   disk_free_mb=cap_facts.get("disk_free_mb"),
+                                   quota=quota_scores, order=tide_mod.rank_of(prepared))
+            tide_data = tide_mod.payload(prepared, scheme, lanes)
+            try:
+                tide_path = tide_mod.write_plan(repo, tide_data, args.tide_json)
+            except OSError as exc:
+                emit(f"乘潮方案没落盘：{exc}（⛔ 不影响本轮次序）")
+            quiet = (args.order == "as-given" and not tide_data["violations"])
         else:
-            emit("额度轴：" + (quota_note or "缺席") + "——本轮按负载与成本排，序同 1.30.16")
-        for line in capacity.render(cap_facts, scheme, lanes, lanes_reasons):
-            emit(line)
+            scheme = capacity.plan(repo, selected, lanes, clusters=clusters_for_plan,
+                                   disk_free_mb=cap_facts.get("disk_free_mb"),
+                                   quota=quota_scores)
+        if quiet:
+            BUFFER = None  # 合理：下面只留一行摘要
+            emit(tide_mod.brief(tide_data) + "；方案 " + str(tide_path))
+        else:
+            flush_buffer()
+            BUFFER = None
+            if tide_data:
+                for violation in tide_data["violations"]:
+                    emit("乘潮提醒：" + violation["message"])
+                if tide_data["violations"]:
+                    emit("乘潮：{} 条提醒，仍按你给的顺序发（⛔ 不阻断、不改批次、不改 state）；方案 {}"
+                         .format(len(tide_data["violations"]), tide_path))
+                else:
+                    emit(tide_mod.brief(tide_data) + "；方案 " + str(tide_path))
+        if not quiet:
+            if quota_scores:
+                top = sorted(quota_scores.items(), key=lambda kv: -kv[1])[:3]
+                emit("额度轴：" + "、".join(f"{k} 分 {v}" for k, v in top)
+                     + f"（{quota_note}；pace＝剩余÷到重置小时数，大的先发）")
+            else:
+                emit("额度轴：" + (quota_note or "缺席") + "——本轮按负载与成本排，序同 1.30.16")
+            for line in capacity.render(cap_facts, scheme, lanes, lanes_reasons):
+                emit(line)
+
+    if BUFFER is not None:
+        # 容量没算出来时 as-given 也会走到这里：把攒下的行原样倒出，⛔ 不静默吞掉
+        flush_buffer()
 
     if args.plan_only:
-        if scheme and len(scheme["batches"]) > 1:
+        if scheme and len(scheme["batches"]) > 1 and not quiet:
             emit("")
             emit("续发：`--next` 发下一批；`--batch N` 指定批次；`--force-all` 一次全发（⛔ 不推荐）")
         return 0
@@ -737,10 +846,19 @@ def main():
             emit(f"航海日志 GUI 未启动（不影响本次 run）：{exc}")
 
     # lanes=0 是「总航道已被在航卡占满」，⛔ 不能 else 2 偷偷变成两条。
-    # 点名发船仍尊重用户显式选择，但先给出可核对的原因；默认排批不会选出空航道批次。
+    # 2026-12-03（乘潮·等潮）：航道为零时**不许**带着 0 去起线程池（实测抛 ValueError 直接崩），
+    # 也不许按点名硬发——那只会让子进程在占位那一步互相踩。正确收场是「等潮」：说清等谁，退出码 0。
     lanes_out = lanes if lanes is not None else 2
-    if lanes_out == 0:
-        emit("航道已满：总容量被在航卡占完；本轮按你的点名继续，但建议先等收航或用 --plan-only 查看")
+    wait_code, wait_msg = tide_wait_decide(lanes_out, args.force_all,
+                                           (cap_facts or {}).get("running") or [])
+    if wait_code is not None:
+        if BUFFER is not None:
+            flush_buffer()
+        emit(wait_msg)
+        return wait_code
+    if wait_msg:
+        lanes_out = 1
+        emit(wait_msg)
     emit(f"dispatch: {len(selected)} task(s), lanes={lanes_out}"
          + ("（按本机现状）" if lanes else "")
          + (f", budget={args.budget}" if args.budget is not None else ""))
@@ -756,7 +874,15 @@ def main():
     with ThreadPoolExecutor(max_workers=lanes_out) as pool:
         worker.force_all = bool(args.force_all)
         # 子进程占位要用父排批的航道预算，⛔ 不让它按高负载重算把并发压成串行。
-        worker.lane_budget = lanes_out
+        #
+        # 2026-12-04 订正：这里以前传 lanes_out（=「本批还能用几条」），而
+        # aurora_capacity._lane_budget() 把它当**总航道**再减一次在航
+        # （free = budget - len(active)）⇒ 重复扣。
+        # 实测：已有 2 张在跑、--jobs 4 ⇒ lanes_out=2，子进程看到 budget=2、
+        # active=2 ⇒ free=0 ⇒ 全部 lane_unavailable 退回 pending，一批白排。
+        # 正确口径：传**总航道**（在航 + 本批），子进程自己减在航才是对的。
+        _running_now = len((cap_facts or {}).get("running") or [])
+        worker.lane_budget = max(1, _running_now + lanes_out)
         list(pool.map(lambda t: worker(repo, t, group_locks, results), selected))
 
     emit("")
@@ -804,7 +930,7 @@ def main():
             emit("[watch] 没有 pending／waiting 卡，持续调度结束")
             return 0 if ready == len(selected) else 1
         if args.max_batches and args.max_batches <= 1:
-            emit("[watch] 已达本趟批数上限；余 {} 张留待下一次".format(len(remaining)))
+            emit("[watch] 已达本埭批数上限；余 {} 张留待下一次".format(len(remaining)))
             return 0 if ready == len(selected) else 1
         if ready != len(selected):
             emit("[watch] 本批未全部 ready ⇒ 停在这里等复核，不自动重试同一批")

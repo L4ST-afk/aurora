@@ -749,6 +749,21 @@ def normalize_vote(
     sailor_pair = _model_pair(sailor_model)
     if sailor_pair is not None and actual_pair == sailor_pair and independence_policy == "cross_vendor":
         same_source = True
+    # 第四档（advisory_same_source，2026-12-03）：同源席不判死，改记「建议席」——
+    # 它的 pass 不占 quorum、不作为放行票；它的 fail 仍能拦（能拦不能放）。
+    # ⛔ 别把这里写成 same_source=False 就完事：不标记 advisory 的话，同源票会被当成跨源票计数。
+    # 票里不一定带 provider/model（anor 侧只递期望二元组），所以实际二元组缺失时
+    # 退回 expected_pair——否则 advisory 判定会静默失配，同源席被当成跨源席。
+    seat_pair = actual_pair or expected_pair
+    advisory_seat = bool(vote.get("advisory_seat")) if independence_policy == "advisory_same_source" else False
+    if not advisory_seat:
+        advisory_seat = bool(
+            independence_policy == "advisory_same_source"
+            and not same_source
+            and sailor_pair is not None
+            and seat_pair is not None
+            and seat_pair == sailor_pair
+        )
 
     selfreported = vote.get("selfreported_model")
     if selfreported is None and output:
@@ -844,7 +859,9 @@ def normalize_vote(
         "valid": valid,
         "status": status or None,
         "reason": reason or None,
-        "independence": vote.get("independence") or ("same_vendor" if identity == "same_source" else None),
+        "independence": ("same_source_advisory" if advisory_seat
+                         else vote.get("independence")
+                         or ("same_vendor" if identity == "same_source" else None)),
         "independence_policy": independence_policy,
         "selfreported_model": selfreported,
         "evidence_fingerprint": stamped,
@@ -852,6 +869,19 @@ def normalize_vote(
         "normalized": True,
         "policy_version": policy_version or POLICY_VERSION,
     })
+    # 2026-12-04 加（61203NE 换席烧了一轮）：身份不符时要能一眼看出是「哪一头」没同步——
+    # 期望（注册／卡面）是哪个 id，票面自报的是哪个 id。只在这一支多出两个键，
+    # 其余票面形状不变（可继续做前后同构比对）。
+    if identity == "reviewer_mismatch":
+        out["identity_expected"] = (
+            expected_reviewer_id
+            if expected_reviewer_id is not None
+            else (registered[0] if len(registered) == 1 else None)
+        )
+        out["identity_reported"] = vote.get("reviewer_id")
+    if independence_policy == "advisory_same_source":
+        # 只有这一档才多出这个键：旧三档的输出形状逐字节不变，可做前后同构比对。
+        out["advisory_seat"] = advisory_seat
     return out
 
 
@@ -935,9 +965,35 @@ def decide_review(
         for vote in raw_votes
     ]
 
-    valid_votes = [vote for vote in normalized if vote["valid"]]
+    # 第四档：同源席记 advisory，不占 quorum。⛔ 其余三档一个字段都不额外加，
+    # 保证旧档的 outcome／blocked_reason／counts 逐字段不变（可回归比对）。
+    advisory_policy = any(
+        str(vote.get("independence_policy") or "") == "advisory_same_source"
+        for vote in normalized
+    )
+    advisory_votes = [vote for vote in normalized if vote.get("advisory_seat")] if advisory_policy else []
+    advisory_id_set = {id(vote) for vote in advisory_votes}
+    quorum_votes = [vote for vote in normalized if id(vote) not in advisory_id_set]
+    quorum_seats = seats - len(advisory_votes) if advisory_policy else seats
+
+    valid_votes = [vote for vote in quorum_votes if vote["valid"]]
+    # 2026-12-04 订正（realm-lingering-photo-p1 实测四次白烧预算）：
+    # 宿主席「没签字」的票面是 verdict=fail + status=waiting_host_signature，
+    # 它**不是**实质缺陷判定——宿主席只递票、不替人判，没签就是没判。
+    # 原先这里只看 substantive=="fail"，把它算进 substantive_fails ⇒
+    # outcome=substantive_fail、repair_allowed=True ⇒ 引擎每轮都放实现器去「修」
+    # 一个不存在的缺陷，两轮预算烧完判 stuck，而测试闸早就全绿。
+    # 口径：宿主席的 waiting/invalid 票只影响**放行**，不产生修复许可。
+    _HOST_SEAT_STATUSES = {"waiting_host_signature", "invalid_host_signature"}
     substantive_fails = [
-        vote for vote in normalized
+        vote for vote in quorum_votes
+        if vote.get("judgment_valid", vote["valid"]) and vote["substantive"] == "fail"
+        and vote.get("status") not in _HOST_SEAT_STATUSES
+        and vote.get("verdict") != "waiting_host_signature"
+        and vote.get("channel") != "waiting_host_signature"
+    ]
+    advisory_fails = [
+        vote for vote in advisory_votes
         if vote.get("judgment_valid", vote["valid"]) and vote["substantive"] == "fail"
     ]
     pass_count = sum(1 for vote in valid_votes if vote["substantive"] == "pass")
@@ -974,6 +1030,10 @@ def decide_review(
         "identity": dict(sorted(identity_counts.items())),
         "evidence": dict(sorted(evidence_counts.items())),
     }
+    if advisory_policy:
+        counts["advisory_seats"] = len(advisory_votes)
+        counts["quorum_seats"] = quorum_seats
+        counts["advisory_fail_count"] = len(advisory_fails)
 
     any_drift = drift_flag or any(vote["evidence"] == "drift" for vote in normalized)
     incomplete = any(vote["evidence"] == "incomplete" for vote in normalized)
@@ -1109,13 +1169,36 @@ def decide_review(
         next_owner = "reviewer"
         required_evidence = ["valid_review_contract", "fresh_review_votes"]
         allowed_actions = ["repair_review_contract", "rerun_review"]
-    elif seats == 0 or valid_total != seats:
+    elif advisory_policy and quorum_seats <= 0:
+        # 全席同源：这一档不能退化成「没有反对就算过」——放行必须有一张跨源票。
+        outcome = "review_no_quorum_seat"
+        blocked_reason = "review_no_quorum_seat"
+        passed = False
+        next_owner = "reviewer"
+        required_evidence = ["independent_reviewer_identity"]
+        allowed_actions = ["replace_or_reconfigure_reviewer"]
+    elif seats == 0 or valid_total != (quorum_seats if advisory_policy else seats):
         outcome = "review_quorum_not_reached"
         blocked_reason = "review_quorum_not_reached"
         passed = False
         next_owner = "reviewer"
         required_evidence = ["all_registered_reviewer_votes"]
         allowed_actions = ["collect_missing_review_votes"]
+    elif advisory_fails:
+        # 能拦不能放：同源席的 pass 不算票，但它的 fail 指向真实缺陷，照样返工。
+        outcome = "advisory_substantive_fail"
+        blocked_reason = "advisory_substantive_fail"
+        passed = False
+        repair_allowed = True
+        next_owner = "implementer"
+        required_evidence = ["implementer_fix_result", "build_test_results", "fresh_review_votes"]
+        allowed_actions = ["request_implementer_fix"]
+        failure = {
+            "kind": "advisory_substantive_fail",
+            "reason": "advisory_substantive_fail",
+            "detail": "同源建议席给出实质 fail：该票不能用来放行，但可以用来拦；按缺陷返工后重跑评审",
+            "reviewer_ids": [vote.get("reviewer_id") for vote in advisory_fails],
+        }
     elif pass_count >= required_pass:
         outcome = "ready"
         blocked_reason = None
@@ -1147,7 +1230,7 @@ def decide_review(
         required_evidence = ["two_thirds_valid_pass_votes"]
         allowed_actions = ["collect_more_pass_votes"]
 
-    return {
+    result = {
         "outcome": outcome,
         "allowed_actions": allowed_actions,
         "blocked_reason": blocked_reason,
@@ -1166,6 +1249,13 @@ def decide_review(
             "reason": vote.get("reason"),
         } for vote in normalized],
     }
+    if advisory_policy:
+        # 证据强度：只有全跨源票才配叫 cross_vendor；混了同源席就是 advisory_mixed。
+        result["independence_strength"] = "advisory_mixed" if advisory_votes else "cross_vendor"
+        if advisory_votes:
+            result["note"] = ("含 %d 席同源建议席，本次不含跨厂商独立票"
+                              % len(advisory_votes))
+    return result
 
 
 def _self_test() -> None:

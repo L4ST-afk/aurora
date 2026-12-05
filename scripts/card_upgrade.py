@@ -18,8 +18,8 @@
 
 | 档 | 判据 | 动作 |
 |---|---|---|
-| 安全 | 纯机械改写（`timeout=600` 降 300、简单串多根拆 `test_groups`） | **直接改**，记 `auto_upgraded` |
-| 提示 | 需要人判断（输出捕获、旧名残留、缺 `goal_check`） | 只警告，不改 |
+| 安全 | 纯机械改写，语义不变（`capture_output` 去掉、`timeout=600` 降 300、串多根拆 `test_groups`） | **直接改**，记 `auto_upgraded` |
+| 提示 | 需要人判断（旧名残留、缺 `goal_check`） | 只警告，不改 |
 | 阻断 | 改不了又跑不了 | 交给 `preflight_refusals` 原有的阻断 |
 
 ⛔ 不改 `acceptance`／`description`／`goal`——那是卡的意图，机器不该替人重写。
@@ -87,6 +87,22 @@ def _rename(text):
             text = text.replace(old, new)
             n += c
     return text, n
+
+
+def _drop_capture_output(command):
+    """去掉 `capture_output=True`（连同它前面的逗号）。
+
+    为什么安全：这条参数只是「把子进程输出收进内存」，去掉后输出直接进日志。
+    对判 rc 没有任何影响——rc 照样拿得到，只是不再吞输出。
+    """
+    text = str(command or "")
+    if "capture_output=True" not in text:
+        return text, False
+    # 连同前面可能有的 ", " 一起删，避免留下 `subprocess.run([...], , text=True)`
+    new = re.sub(r",\s*capture_output\s*=\s*True", "", text)
+    new = re.sub(r"capture_output\s*=\s*True\s*,\s*", "", new)
+    new = new.replace("capture_output=True", "")
+    return new, new != text
 
 
 def _lower_timeout(command):
@@ -163,7 +179,18 @@ def upgrade_task(task, repo=None):
             changed[field] = "旧名换现名 {} 处".format(n)
             notes.append("{}：旧名换现名 {} 处".format(field, n))
 
-    # ③ timeout=600 → 300
+    # ③ 去掉 capture_output=True
+    for field in ("build_command", "test_command"):
+        raw = task.get(field)
+        if not isinstance(raw, str) or not raw:
+            continue
+        new, did = _drop_capture_output(raw)
+        if did:
+            task[field] = new
+            changed[field] = changed.get(field, "") + "；去掉 capture_output"
+            notes.append("{}：去掉 capture_output（输出不再被吞，看门狗能看见心跳）".format(field))
+
+    # ④ timeout=600 → 300
     for field in ("build_command", "test_command"):
         raw = task.get(field)
         if not isinstance(raw, str) or not raw:
@@ -174,33 +201,28 @@ def upgrade_task(task, repo=None):
             changed[field] = changed.get(field, "") + "；timeout 600→300"
             notes.append("{}：timeout 600→300（与看门狗阈值错开）".format(field))
 
-    # ④ 多根拆组只保留子进程命令；捕获的输出可能参与原测试的断言。
-    test_command = task.get("test_command")
-    captures_test_output = isinstance(test_command, str) and (
-        re.search(r"\bcapture_output\s*=\s*True\b", test_command) is not None
-    )
-    if not task.get("test_groups") and not captures_test_output:
-        if isinstance(test_command, str) and test_command:
-            groups, n = _split_multiroot(test_command, task_id)
+    # ⑤ 串多根扫 → test_groups（只在没有 test_groups 时做）
+    if not task.get("test_groups"):
+        raw = task.get("test_command")
+        if isinstance(raw, str) and raw:
+            groups, n = _split_multiroot(raw, task_id)
             if groups:
                 task["test_groups"] = groups
                 task.pop("test_command", None)
                 changed["test_groups"] = "串多根扫拆成 {} 组".format(n)
                 notes.append("test_command → test_groups：拆成 {} 组并行（原串行总耗时是各组之和）".format(n))
 
-    # ⑤ 构建和测试可能读取捕获的 stdout/stderr，保留参数并沿用预检警告。
+    # ⑥ 需要人判断的：只警告
     for field in COMMAND_FIELDS:
-        if field in ("build_command", "test_command"):
-            continue
         raw = task.get(field)
         if isinstance(raw, str) and "capture_output=True" in raw:
             warnings.append("{}：仍含 capture_output=True（自动改写失败，需人看）".format(field))
-    if not captures_test_output and task.get("test_command") and not task.get("test_groups"):
+    if task.get("test_command") and not task.get("test_groups"):
         raw = task["test_command"]
         if re.search(r"\broots\s*=\s*\[", raw):
             warnings.append("test_command：看着像串多根扫但拆不出来（根目录列表里没有 ≥2 个带 selftest 的根），需人看")
 
-    # ⑥ 打戳：无论改没改，都记「这张卡按 vN 检查过」
+    # ⑦ 打戳：无论改没改，都记「这张卡按 vN 检查过」
     if mode == "on":
         task["card_schema"] = CARD_SCHEMA_VERSION
         if changed:

@@ -1,14 +1,12 @@
 # 天明渡Aurora
 
-[中文](README.md) · [English](README.en.md)
-
 > 🔴 **beta 版｜1.35.3-beta｜有已知缺陷，勿当稳定版用。**
 > 这一版把「开航纪律」补进引擎，先在自用机器上打标验证：主链（建 worktree → 实现 → 构建测试 → 双评审 → 停 `ready_to_commit`）可跑，
 > 但边界情形仍有未收敛的 bug——尤其稀疏检出、评审通道降级、以及并发多趟夜航时的抢占判定。
 > 用在你的真实仓之前：先在临时仓跑一趟 `aurora status` → `aurora run --task` 全链，确认签字门与回执符合预期。
 > 踩到问题欢迎开 issue；我们宁可慢一点公开，也不假装它是稳定的。
 
-<img src="docs/cover.jpg" alt="天明渡 Aurora — 铜版航海版画：星云涡卷的夜空里悬着一弯红月与金色星芒，白漆客轮「民主」号挂着红旗驶在墨蓝海面，水下透出巨型 AURORA 与「天明渡」字样，右下四行题诗" width="720">
+<img src="assets/cover.jpg" alt="天明渡 Aurora — 铜版航海版画：星云涡卷的夜空里悬着一弯红月与金色星芒，白漆客轮「民主」号挂着红旗驶在墨蓝海面，水下透出巨型 AURORA 与「天明渡」字样，右下四行题诗" width="720">
 
 > 午发麻行，夜入溟沧；
 > 雾深迷向，塔影为航；
@@ -19,9 +17,7 @@
 > 汽笛三响，长夜相将；
 > 天明十六铺，东海已渡港。
 
-> **一句话**：受控工程任务的可恢复长程执行工位——夜里跨会话继续实现、测试、修复和审查，每趟停在 `ready_to_commit` 等你签字。
-> **什么时候用**：你要让 agent 隔夜跑一串改动，且必须能验真、能回滚、能在签字前停住。
-> **先看**：`python3 scripts/aurora.py status`；beta，先在临时仓跑一趟全链，别上真仓。
+**一句话定位**：受控工程任务的可恢复长程执行工位——夜里跨会话继续实现、测试、修复和审查，每趟停在 `ready_to_commit` 等你签字。约束来自你写在卡上的验收命令与人工 commit 门，而不是模型自觉。签字后默认提交并接入本地正本；⛔ 不自动提交、不 push、不远端 merge。
 
 **三句话看懂它**：
 
@@ -52,6 +48,8 @@
 - **前置预检（花钱前拒）**：`implement`/`build`/`test` 缺失、`review_commands` 为空这类“永远不可能 ready”的残缺卡，在**创建 worktree 与启动实现器之前**即拒收（`preflight_refused`），每条 refusal 必带一句 `fix:` 出路。`goal` 无 `goal_check` 不拒，只记 `goal_without_check` 警告；`approval_policy: "none"` 为显式豁免。
 - **不可篡改账本**：每条命令落盘 `evidence/ledger.jsonl`（`source: live`＋`counts_toward_ready`）；`receipt.fingerprint` 基于 worktree 实际改动与未跟踪文件内容算 sha256 前缀，是被测内容指纹，而非容易伪造的 commit hash。
 - **天明人工门**：最终 `commit` 必须在交互式终端确认（非交互环境须显式声明 `AURORA_MANUAL_COMMIT=1`）；确认后默认提交并本地接入正本，不推送（push）、不远端合并（merge）。`--no-land` 才只留在任务分支。
+- **用量账（每次调用一条账）**：每次模型调用向 `evidence/usage.jsonl` 追加一行——用途（implement／fix／review／organize／probe）、模型、输入与输出 token 分开记、费用写入时固化，缺价记**未定价**而不猜成 `0`。`scripts/usage_ledger.py` 原子写（临时文件 + rename，不留半条）且可合账；故意丢一笔账，合账必须不符。口径正本见 `references/usage-ledger.md`。*（依据 aurora-cost-proof-p1）*
+- **确定性假模型**：`scripts/fake_model.py` 的输出只由 `sha256(prompt, model)` 派生——同一输入给同一输出与同一工具调用序列，不读时钟、不读随机源。每份回执双写 `fake: true` 与 `model.fake`，**不得**进真实卡产物或证据冒充真读数；真 git、子进程与文件系统操作照旧真跑。*（依据 aurora-cost-proof-p1）*
 
 ### 3. 船员编制与双层闸门（L0 & L1）
 
@@ -70,6 +68,40 @@
   3. `goal_contradicts_tests`：`goal_check` 与测试结论相悖。
 
   评审席**串行开启、环境盲评、两席一致即停**，由 `panel_budget` 锁定整组墙钟。它只产出 `verdict: pass|fail|split`，**有分歧检测权、没有通过权**：不写 `state`、不进 `ready` 合取；`split` 不额外阻断（卡本来就因评审没过而 stuck），只把诊断落 `evidence/escalation.json` 供人定夺，⛔ 不是通过。
+
+### 3.1 独立性为什么值得单列：三席 2/3 的统计前提
+
+「三席里两票通过」听起来很稳，但它**默默假设了三票近似独立**。这条假设不成立时，阈值只是装饰。
+
+设每席判对的概率为 $p$，席间相关系数为 $\rho$。Condorcet 陪审团定理说的是：独立（$\rho=0$）且 $p>1/2$ 时，多数票的错误率随席位数指数下降；一旦 $\rho>0$，有效样本量退化成
+
+$$
+n_{\text{eff}} \approx \frac{n}{1+(n-1)\rho}
+$$
+
+三席、$\rho=0.8$ ⇒ $n_{\text{eff}}\approx 1.07$：名义三席，实际约一席。这时「2/3 通过」就是同一个模型把同一套偏好说了两遍，错误率接近单席，而且两票同错还会互相印证，比单席更自信。
+
+相关性从哪来：同一个 `(provider, model)` 共享权重、分词器、对齐偏好与上下文窗口，也共享同一批失效模式——同一类漏洞看不见，同一种幻觉照抄。换进程、换会话、换 CLI 入口，买到的是**上下文隔离**，不是**判断独立**。
+
+代价还不对称：**假放行**（坏改动进正本）不可逆，**假拦住**（多修一轮、多问一个人）可逆。所以同源席的正确用法不是「也算一票」，而是**保留否决权、取消投票权**——能拦，不能放。
+
+| 档位 | 同源席 | 计票口径 | 阈值 | 用在什么时候 |
+| :--- | :--- | :--- | :--- | :--- |
+| `cross_vendor`（默认） | 不允许 | 全部计入 | `ceil(2n/3)` | 要真独立评审：一席同源即 `review_identity_mismatch` |
+| `multi_session` | 允许 | 全部计入 | **全票一致** | 同一模型多会话：相关性高时唯一安全的收紧方向是一致 |
+| `advisory_same_source` | 允许 | 同源席**不计 quorum** | 仍 `ceil(2·n_quorum/3)` | 模型不够、又要机械评审兜底 |
+| `single_model_serial` | 全同源 | 仅建议 | 无 | 单人船：放行靠人签字 |
+
+`advisory_same_source` 的四条边界，每条都对着一个具体失效模式：
+
+- **同源 pass 不计票**：它提供的是「再想一遍」，不是「第二个独立样本」。
+- **同源 fail 仍然拦**：否决权保留。假拦住的代价可逆，假放行的代价不可逆——不对称代价下，宁可信其有。
+- **零 quorum 即拒**（`review_no_quorum_seat`）：$n_{\text{eff}}=0$ 时任何阈值都无意义，「没人反对」直接退化成假绿灯（2026-11-25 事故同型）。
+- **阈值不跟着降**：把分母缩到一席还保留 2/3，等于一票通过——那不是放宽门槛，是取消门槛。
+
+判定用的代理指标是 `(provider, model)` 二元组**精确相等**。它是保守的近似，而且保守得不均匀：同一个模型走两个网关会被算成「跨源」，也就是**同源检出是「至少」而非「至多」**——它抓得到明显的伪独立，抓不到「同权重、不同壳」的隐性相关。所以这一档不吹「独立评审」：回执打 `independence_strength: advisory_mixed`，`verdict.md` 与 `receipt.reviews.note` 写明「含 N 席同源建议席，本次不含跨厂商独立票」，GUI 挂「独立性不足」标签。
+
+旧三档的判据与输出形状逐字段不变（`tests/fixtures/review_verdict/old-tier-regression.json`：3 档 × 4 场景，golden 由改动前的 HEAD 生成），这条不变性本身也是自检项——放宽一档，⛔ 不许顺手改动旧档的阈值或 `blocked_reason`。
 
 ## 状态流转（一张卡怎么走完一夜）
 
@@ -178,7 +210,7 @@ python3 scripts/aurora.py --repo <repository> board --json
 python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ```
 
-已搁浅的卡用 `run --task <id> --resume` 续跑。再次 `init` 会刷新卡的声明，保留当前状态、证据及工作树绑定。`init --force` 只会重新收取 `pending` 卡。`--resume` 会比对验收标准指纹，验收条款改过就丢弃旧工作树、按新标准重来。仅路径、命令、席次或尝试上限改变时，保留工作树并重新计算预算。需要按原标准舍弃旧工作树重做时，使用 `--resume --rework`。
+⛔ **切忌用 `init` 重跑搁浅任务**：`init` 重置整个卡集并丢失原有 `worktree` 绑定记录，再次 `run` 会报 `worktree already exists`。`--resume` 启动时比对验收标准指纹：验收条款改过就自动丢弃旧 worktree、按新验收重来；仅路径／命令／席次／尝试上限改变时保留 worktree、新起预算段。`--rework` 用于强制丢弃旧舱重来。
 
 上一轮实现/build/test 已过、工作树指纹未变，或宿主交接单有效且本轮不跑实现器时，`--resume` 走**收尾直通**：不占实现器排队航道，日志记 `lane_skipped`；build/test/goal、独立评审、越界检查与船长签字照常。需要实现器参与时仍走原容量闸。航道不足只叠加 `lane_unavailable` 停因，保留上一轮 attempts、指纹与闸门证据。
 
@@ -217,10 +249,10 @@ python3 scripts/aurora.py --help
 12. **游标与投递只是账，不是裁决**：`sources.json` 记的是「各来源读到哪」，`evidence/delivery.json` 记的是「外部动作发出去没有」；两者都只进状态显示与回执，⛔ 不进 `ready` 合取。游标写成什么（时间戳／行号／sha）由卡上的命令自己解释，本件不设重叠窗口；`deliver` 也不校验你报的状态真假——它把「记错」变成「留痕可查」。
 13. **用户规则读不到就停，可选字段仍宽容**：`allowed_paths`／`protected_paths` 必须是「非空字符串列表」；卡内副本 `task.json` 存在却解析不了 ⇒ `run` 停 `hard_gate_unreadable`（退出码 8），⛔ 不退回默认值继续跑。但 `goal` 缺 `goal_check` 仍只是警告——**只对用户规则硬停，不对可选字段硬停**。
 14. **任务状态可搬，但认领制不做**：`.aurora/` 全在仓库内、走相对路径（`status --portable` 可查），换 agent／换机器读 `status --json` 即可接手；但「先查有没有同类任务、有则认领」属于调度器，本件是单机 `flock` 执行器，不引入跨机注册表与租约。
-15. **同模型多会话只隔离上下文，不是独立评审**：`independence_policy: multi_session` 允许同一 (provider, model) 多席，票有效但打标 `same_vendor`，且要**全票一致**才放行；回执与 `result.md` 会写明「本卡放行不含跨厂商证据」。买到的只是「多次互相看不见的判断」，买不到「同一权重、同一盲区」之外的分布；新进程与独立上下文要卡上的命令自己做到，本件看不出来。`single_model_serial` 则完全只作建议。
+15. **独立性只做得到「代理判定」，做不到「真独立」**：四档见 [3.1 独立性为什么值得单列](#31-独立性为什么值得单列三席-23-的统计前提)。默认 `cross_vendor` 按 `(provider, model)` 精确相等判同源，抓得到显性的伪独立，抓不到「同权重、不同壳」的隐性相关；`multi_session` 允许同源席但升级为全票一致，票打标 `same_vendor`，回执写明「本卡放行不含跨厂商证据」；`advisory_same_source` 把同源席降为建议票（pass/abstain 不计 quorum、fail 仍拦、零 quorum 即拒、阈值仍 2/3）；`single_model_serial` 只作建议、放行靠人签字。四档买到的都是「相关性被如实记账」，买不到「判断独立」。
 16. **`status` 的航海日志是显示层**：只加不换，事实行与 `--json` 不变；`--plain` 可关。
 17. **克苏鲁彩蛋是确定性显示层**：航程中途约 4%、搁浅约 22% 的卡会多一行「异象」；seed 由 `task_id＋state＋停因` 哈希，同一状态永远同一句（⛔ 不是真随机，⛔ 不进裁决、`--json`／`--plain`／回执里都没有）。`AURORA_CTHULHU=always|never` 可强制。
 
 ## 许可
 
-Apache License 2.0。详情见 `LICENSE` 与 `NOTICE`。
+Apache License 2.0。详情见 `LICENSE.txt` 与 `NOTICE`。

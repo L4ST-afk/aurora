@@ -311,7 +311,7 @@ class ViewLogicTest(unittest.TestCase):
         self.assertIn(".tabrail.open #tabs{max-height:min(46vh,300px);overflow-y:auto}", html)
 
     def test_tabcount_straddles_rail_height(self):
-        """总趟数入口（2026-12-01 用户令：「字体没有和左边的标签们上下居中对齐」）。
+        """总埭数入口（2026-12-01 用户令：「字体没有和左边的标签们上下居中对齐」）。
         旧版固定 top:.32em + height:1.6em，比左边 tab（约 22.3px）矮 6px、还小一号字，看着浮在上沿。
         改法：top/bottom 各钉 .32em 拉满这一条，再 flex 居中。实测两者中心线同为 y=105.4。"""
         html = aurora_view.HTML
@@ -635,6 +635,7 @@ class ViewLogicTest(unittest.TestCase):
         with patch.dict(os.environ, {"AURORA_VIEW_HOST": ""}, clear=False), \
                 patch.object(aurora_view.sys, "argv", ["aurora_view.py"]), \
                 patch.object(aurora_view, "ThreadingHTTPServer") as srv, \
+                patch.object(aurora_view, "_is_scratch_repo", return_value=False), \
                 patch.object(aurora_view, "find_repo", return_value=self.repo):
             # main() 正常进入 serve_forever；测试只验绑定参数，⛔ 不能在 8870 真起服务，
             # 否则后续端口用例会被这只真实进程污染。
@@ -642,6 +643,18 @@ class ViewLogicTest(unittest.TestCase):
             aurora_view.main()
             self.assertEqual(srv.call_args[0][0][0], "0.0.0.0")
             srv.return_value.serve_forever.assert_called_once_with()
+
+    def test_scratch_repo_binds_loopback_only(self):
+        """临时仓的页只给自己看（2026-12-04 补）：绑 0.0.0.0 会和一个 *:8890 的实例抢口，
+        127.0.0.1 那只被悄悄盖住。判据是仓根在系统临时目录下，⛔ 不靠端口猜。"""
+        with patch.dict(os.environ, {"AURORA_VIEW_HOST": ""}, clear=False), \
+                patch.object(aurora_view.sys, "argv", ["aurora_view.py"]), \
+                patch.object(aurora_view, "ThreadingHTTPServer") as srv, \
+                patch.object(aurora_view, "_is_scratch_repo", return_value=True), \
+                patch.object(aurora_view, "find_repo", return_value=self.repo):
+            srv.return_value.serve_forever.side_effect = KeyboardInterrupt
+            aurora_view.main()
+            self.assertEqual(srv.call_args[0][0][0], "127.0.0.1")
 
     def test_explicit_disable_does_not_open_or_start(self):
         with patch.dict(os.environ, {"AURORA_VIEW": "0"}), \
@@ -907,6 +920,22 @@ class ViewReaperTest(unittest.TestCase):
         self.assertEqual(html.count("if(zooming())return;"), 2)
         self.assertIn("if(coarse&&zooming())return true;", html)  # pan 守卫：缩放中也不写 last
         self.assertIn("if(!zooming())stageSet()", html)           # 收手后补一拍
+
+    def test_crt_toggle_highlight_follows_the_circle(self):
+        """1.30.48（2026-12-03）：按钮缩到接近圆形时，顶部高光不许再是一块横条。
+
+        用户报「胶囊缩成圆时，顶部高光还是一条横贯的片，两端顶到肩上，像扣了块盖板」，
+        并给了 Aqua 玻璃钮做参照。修法是让高光面比钮大、上探出界，由 overflow 裁出上弧，
+        宽度交给圆的曲率决定。这条锁住三件事：裁圆在、弧光在、旧的定宽胶囊不许回来。"""
+        html = aurora_view.HTML
+        self.assertRegex(html, r'#crt-toggle\{[^}]*overflow:hidden')   # 高光顶部靠裁切走弧
+        self.assertIn('top:-20%;height:58%;border-radius:50%', html)    # 圆形面，上探出界
+        self.assertIn('radial-gradient(ellipse 30% 26% at 50% 30%,rgba(255,255,255,.92)', html)  # 核
+        self.assertIn('radial-gradient(ellipse 58% 46% at 50% 34%,rgba(255,255,255,.40)', html)  # 晕
+        # ⛔ 旧横条不许回来。只查这颗钮自己的规则段：#banner 的待命胶囊仍是宽条、那条高光是对的。
+        i = html.index('#crt-toggle[aria-pressed="false"]::before{')
+        seg = html[i:i + 800]
+        self.assertNotIn('linear-gradient(180deg', seg[seg.index('{') + 1:seg.index('pointer-events')])
 
     def test_dots_reading_appears_once(self):
         """1.30.47（2026-12-03）：同一行读数只说一次。
@@ -1234,8 +1263,14 @@ class ViewReaperTest(unittest.TestCase):
         只平铺未完的（rank ≤ 3）＋当前选中，已入港／停航收成「已收 N ▾」并在原条内换行列出。"""
         html = aurora_view.HTML
         self.assertIn('<div class="tabrail card" id="tabrail" hidden>', html)
-        self.assertIn("var done=function(x){return tabRank(x.state)>=4&&x.id!==S.sel;};", html)
-        # 2026-11-28 用户令：去掉第二入口，总趟数自己就是展开／收起按钮。
+        self.assertIn("var done=function(x){return (tabRank(x.state)>=4||oldPend[x.id])&&x.id!==S.sel;};", html)
+        # 2026-12-04 折叠：默认平铺最近 7 天／至多 12 张，更早的待命一并收起（⛔ 按天数判死）。
+        self.assertIn("var PEND_DAYS=7, PEND_MAX=12;", html)
+        self.assertIn("i>=PEND_MAX||_age(x)>PEND_DAYS)oldPend[x.id]=1;", html)
+        # 耗时口径（2026-12-04）：跨埭写「本埭 · 累计」，单埭收成一段 ⛔ 并排两个相同的数。
+        self.assertIn("'本埭 '+fmtDur(_er)+' · 累计 '+fmtDur(_et)", html)
+        self.assertIn("_et>_er+1", html)
+        # 2026-11-28 用户令：去掉第二入口，总埭数自己就是展开／收起按钮。
         self.assertIn("var count=$('tabcount');", html)
         self.assertIn("count.textContent=S.tasks.length+' 埭';", html)
         self.assertIn("count.onclick=function(){if(rest.length){S.tabMore=!S.tabMore;renderState(S.lastState);}};", html)

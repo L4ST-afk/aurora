@@ -38,10 +38,13 @@ python3 scripts/aurora.py --repo <repository> init --file tasks.example.json
 python3 scripts/aurora.py --repo <repository> dry-run
 python3 scripts/aurora.py --repo <repository> run --task <id>
 python3 scripts/aurora.py --repo <repository> status --task <id>
+python3 scripts/status_emoji.py                       # 开行情况板（纯文字＋emoji，问「跑到哪了」直接贴它）
 python3 scripts/aurora.py --repo <repository> commit --task <id> --yes
 python3 scripts/aurora.py --repo <repository> improve list --json
 python3 scripts/aurora.py --repo <repository> improve verify
 python3 scripts/aurora.py --repo <repository> clean --task <id>
+python3 scripts/aurora.py --repo <repository> clean --report          # 盘点：哪棵可放、多大、为什么（只读）
+python3 scripts/aurora.py --repo <repository> clean --reap [--yes]    # 回收无主／终态树；脏树先存 patch
 python3 scripts/aurora_parallel.py --repo <repository> --jobs 2
 python3 scripts/aurora.py selftest
 python3 scripts/aurora.py setup --repo <repository>   # 同上，透传给 setup.py
@@ -49,8 +52,37 @@ python3 scripts/aurora.py meter --repo <repository> --task <id> --log <usage.jso
 python3 scripts/aurora.py --repo <repository> verify-lite   # 校验判据层快照（配套判据库·籁）：结构/编号/计数/总量/目录/脱敏/中英同步
 ```
 
+**开行情况问句（2026-12-04 加，自动触发）**：用户问「天明渡现在开行情况／跑到哪了／船队怎么样／有没有卡住」时，**先跑这一条**：
+
+```bash
+python3 scripts/status_emoji.py            # cwd 是 skill 目录时；仓根跑就写 skills/天明渡Aurora/scripts/status_emoji.py
+python3 scripts/status_emoji.py --full     # 要看全量卡名；--limit N 控制每类点几张
+```
+
+**`--repo` 可以不给**：脚本自己往上找「真有卡的仓根」（`AURORA_REPO` → 当前目录 → 脚本所在目录逐级往上）。⛔ 别把文档里的 `<repository>` 占位符原样敲进命令——那是另一会话触发失败的头号原因。
+
+英文用户加 `AURORA_LANG=en`、日语用户加 `AURORA_LANG=ja`（或 `--lang en|ja`）出对应语言的板；三列已填满，默认中文，⛔ 不跟终端 `LANG` 走（术语与判据见 `references/i18n.md`）。
+
+**用户语言 → 界面语言（2026-12-04 加）**：看**用户这句话本身**是哪种语言，⛔ 不看 `LANG`、⛔ 不看用户国籍或本机区域设置。中文用户 → 什么都不加（默认中文）；日文用户 → `AURORA_LANG=ja`；既非中文也非日文（英语等）→ `AURORA_LANG=en`，并在板子后补一句实话：**只有这块板是三语的，`aurora.py` 的命令行提示仍是中文**。判断只在**本轮命令**上生效（`AURORA_LANG=… ` 前缀），⛔ 不改 `crew.json`、⛔ 不写进任何持久配置、⛔ 不问用户「要不要顺便把全局语言改了」。
+
+**⛔ 现翻禁区（同一条判据的另一面）**：检测到非中文用户时，**不许**临时把中文文案机翻一遍贴出来、也不许改源码里的中文字符串去"适配"。协议字段（`fix：`、状态码、停因 code）翻了就断解析；中文正本就地翻必与上游分叉、还会让自检的中文断言全红。缺语种的唯一正路是「补一列」：术语表 + `references/i18n.md` 第五节五步，⛔ 不发明第二套入口。
+
+**⛔ 不许拿替代品交差**：命令报了「没有 .aurora」或路径不存在，就按它打出来的提示把 `--repo` 指对再跑一次；⛔ 不许因此改口用 `aurora.py status`、`--json` 或散文描述来代替这块板子——用户要的就是这块纯文字板。
+
+把输出**原样贴出**——纯文字＋emoji 的打印板。⛔ 不改写成 Markdown 表格、⛔ 不加颜色码、⛔ 不在板子前面加自己的铺陈（真要补，补在板子后面一两句）。板子只读：不改状态、不发船、不探活；「在跑」以进程表为准，账面状态只是旁证。停因按**同一类病**归并（烧完轮次／等签字／航道没排上／通道坏／交接单不合格），⛔ 不把通道故障和实质红混作一档。
+
+**回收判据（2026-12-04）**：`clean --report` 只看三件，顺序固定——① 有没有活引用（在航段的卡、命令里带该树路径的进程）② 卡还在不在（无 `task.json` 即无主）③ 卡是不是终态（`committed`／`cancelled`）。⛔ 不按天数判：停了三周的 `stuck` 卡，树里就是它卡住的现场。`--reap` 默认干跑，`--yes` 且交互终端才动盘；脏树先 `add -A` 后 `diff --cached --binary HEAD` 存 `.aurora/archives/<id>.patch`（含未跟踪文件，可 `git apply` 还原）再把树清干净走常规回收，⛔ 靠 `--force` 丢证据。每次回收落一行 `.aurora/reap.jsonl`；`status --json` 的 `reclaimable` 给概览。
+
 **判据层验证闸（1.25.0）**：`verify-lite` 校验「判据层快照」这类仓库——它自己按规矩不放运行层代码，所以验证器住在本 skill，校验对象用 `--repo` 指过去。七道机判闸：五段结构、原编号与风险等级、卷首计数、README 声明总量、中英目录表逐卷条数、外发指纹扫描、中英同步。全绿 rc=0，任一漂移逐条点名。
 ⛔ 只报不改——它不替你修文档。验证器自身可证伪：selftest 的 G 批逐闸注入漂移，确认每道闸真会红。
+
+**从 agy-swarm-forge 借鉴的两级有界验证**（2026-12-04 加）：
+- **一级：快照校验**（同 `verify-lite`）——只校验结构/编号/计数/README，**绝不触及运行层代码**。七道闸全绿 rc=0 方可进入二级。快照需保留 `original_id`、`risk_level`、`count`、`total`、`dirs`（中/英同步检查）与 `fingerprint`（worktree相对HEAD改动+未跟踪文件sha256前缀），这些字段同一份文件被两次以上重复提交 → `reason: dup_snapshot` 直接拦。
+- **二级：有界影响面测试**（2026-12-04 加）——`verify-boundary`：在 `evidence/ledger.jsonl` 约束下，仅对 `allowed_paths` 与 `protected_paths` 范围内的文件进行 `build/test/goal_check`。受两大铁律约束：
+  1. **证据制铁律**：每一条 `[Blocker]` / `[Major]` 必须指明真实 `文件:行号` 及具体触发错误的输入/调用链（或验证命令报错），严禁凭空臆测虚构风险逼迫作者改动。
+  2. **两轮熔断后硬门**：见上节「两轮熔断模式」——连续 2 轮验证结果全为 `fail` → `reason: boundary_verify_failed_twice` → 硬阻断，必须人工干预后方可进入 `improve` 流程。
+
+两级共同点：⛔ 均不替作者修文档/代码；⛔ 均只报不改；⛔ 均有自身 selftest（inject drift → 确认每道闸真会红）。
 
 **通用 skill 体检入口（1.26.0）**：`verify-skill` 体检**普通 skill 目录**——外发、打包、交给别人之前，先知道「到了别人机器上会不会坏」。它把 `--repo` 指向的目录转给 `太玉洞Tagnodon/scripts/delivery_check.py` 的八项交付面（P1 触发面／P3 链可达／P4 自检可跑／P6 无凭据／P7 无宿主残留／P8 说明自足／P9 无捆绑资产／P10 无过程件），判据一行不复制、仍归体检器（写代码的不批自己）。
 
@@ -95,7 +127,7 @@ aurora sources --task <id>         # 各来源读到哪（游标账，⛔ 不是
 aurora sources --task <id> --fail <名>        # 读不到：只记 last_fail，游标不动
 aurora sources --task <id> --ok <名>=<位置>   # 读到了：推进游标并清 last_fail
 aurora deliver --task <id> --status confirmed --key <幂等键>
-aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + 模型真落档）／重选
+aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + 模型真落档）／重选（reviewer_id 跟命令走，换席即同步）
 ```
 
 ## 受控递归改进（1.34.0）
@@ -103,6 +135,12 @@ aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + �
 运行时可以把阻塞、返工与评审通道故障沉淀为改进候选，但**不能借「改进」之名直接改写上游源码**。
 候选住 `.aurora/improvements/`，事件账本 append-only 带 hash-chain 与独立 head 锚；
 `improve verify` 可重放校验并拒绝截断、缺锚、硬链接与符号链接。
+
+**从 agy-swarm-forge 借鉴的两轮熔断模式**（2026-12-04 加）：
+当某张卡连续 2 轮评审票决均为 `fail`，或 build/test 连续 2 轮 `timeout`／`crash` 时，进入「攻击前提 → 升级或单点人工决策」通道：
+1. **记录前提**：在 `.aurora/improvements/<id>.json` 里落一份「本轮核心前提（如某模块缺失、环境变量缺、依赖版本冲突）」——`goal_check` 与 `fix_command` 均以此为依据；
+2. **升级或单点**：若前提可复现且无人工干预 → 升级模型/环境；若已干预 → 仅在本张卡作一次性豁免，写 `reason: two_round_circuit_breaker`，不消耗 `max_attempts`，次日重启时重新评估；
+3. **硬门**：连续 3 轮均触发该熔断 → `reason: circuit_tripped_persistent` → 硬停在 `stuck`，必须人工清理后 `--reap` 后续。
 
 状态机、九条命令、两道宿主门（`approve`／`adopt`）、payload 严格性与开源边界见
 [improve.md](references/improve.md)。
@@ -119,7 +157,7 @@ aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + �
 
 全量细则（五段细节、船员闸三态、两级探活、随口说角色、多 harness、豆包 harness 两个硬伤、GUI 航海日志三件补救、探活缓存、评审时间预算）⇒ [references/first-run.md](references/first-run.md)。
 
-**Windows 开箱（2026-12-03）**：体检那一步会**报本机 bash 情况**；没有就说明后果（卡里命令是 bash 语法，`cmd`／`pwsh` 跑不通）并**主动问一句要不要下载**内置 bash（单文件 Rust 解释器，约 1.7 MB，MIT）。默认 No，`--yes` 不代答（要装给 `--with-bash`）；下载先核整包 sha256 再核 exe sha256，不符一个字节都不落盘，许可证与 `PROVENANCE.json` 随件落盘。装了之后 `aurora.py` 自动走 `bash -c`（`AURORA_SHELL=<路径>` 可指别处，`=0` 关掉回到 cmd/pwsh）。⛔ 默认仍 `shell=True`，其它平台行为不变。
+**Windows 开箱（2026-12-03）**：体检那一步会**报本机 bash 情况**；没有就说明后果（卡里命令是 bash 语法，`cmd`／`pwsh` 跑不通）并**主动问一句要不要下载**内置 `fl_bash`（单文件 Rust 解释器，约 1.7 MB，MIT，随 `dsh-flash-presets` 发布）。默认 No，`--yes` 不代答（要装给 `--with-bash`）；下载先核整包 sha256 再核 exe sha256，不符一个字节都不落盘，许可证与 `PROVENANCE.json` 随件落盘。装了之后 `aurora.py` 自动走 `bash -c`（`AURORA_SHELL=<路径>` 可指别处，`=0` 关掉回到 cmd/pwsh）。⛔ 默认仍 `shell=True`，其它平台行为不变。
 
 **实现席三态（1.29.0 · 用户令）**：`implement_command`（外部手，正常路径）／`implementer: "host"`（宿主代做：
 循环 ⛔ 不跑命令、不假装实现成功，等 `evidence/implement.done.json`（`files_changed`／`gates`／`why_host`；
@@ -179,7 +217,8 @@ aurora crew [assign|probe|reset]   # 选角／深度探活（可执行文件 + �
 14. **反馈不裁决**：`feedback_command` 只收建议，产物落 `evidence/feedback.md`，退出码不计 `ready`；跑完必须做二次 diff 扫描，worktree 内任何新写入判 `feedback_side_effect` 并阻断。
 15. **并行只在 ready 之前**：同卡不可并行（`.lock` 单写者），异卡可并行（worktree／分支／任务目录各自独立）。并行入口是 `scripts/aurora_parallel.py`，它的产出只是「若干张卡各自跑完」，**不是**一个合并裁决；commit 仍然逐卡人工，⛔ 并行器不调 commit、不写 state。`git worktree add/remove` 由 `.aurora/git.lock` 串行化——那是唯一被共享的资源。
 16. **成本读数有边界**：`meter` 可从网关日志回填 `receipt.cost_observed`；没有按调用回报用量的适配器，就不能把 `cost_ceiling` 说成运行中硬闸。总额读数和提供方计费规则都要留来源，未知成本不伪装成零。
-17. **卡内自迭代（L0，2026-11-23 晚放宽）**：`max_attempts` 是真循环，且**评审与目标也在循环里**。第 1 次跑 `implement_command`，其后每次跑 `fix_command`（没给 `fix_command` 就只试一次，⛔ 不拿同一份代码空转）。每轮跑完 build＋test，**过了才跑 `goal_check`、生成评审前机器事实草案，再跑验收票决与代码评审**，然后判这一轮是否全绿；不全绿且还有剩余次数就进下一轮，但**只有有效实质 fail 才允许进修复**，abstain／unknown／invalid／reviewer_unavailable／waiting_host_signature 立即有界停修并保留停因，⛔ 拿通道状态烧实现器。**2026-12-02 补：实现器「没进场」≠「实现失败」**（通道登录失效／额度封顶／缺 API key 都算没进场；宿主实现同适用——宿主自己也是实现席，通道坏了照样不算这张卡失败）：本轮 worktree 零改动 ＋ 输出命中签名表 ⇒ 回执 reason: channel_fault、resume_kind: awaiting_channel、`attempts[]` 记 budget_consumed: false，**不消耗 max_attempts**，同 attempt 号重跑；连续 3 次 ⇒ 停 channel_fault_persistent（退出码非 0）不再空转；任何一次真实推进（实现器跑通或真改了文件）把 streak 清零。**有实际改动一律判实现失败并消耗 attempt**，哪怕输出里同时出现签名——报错文本不是逃逸通道。判据、签名表、三处身份一致与 falsifier 见 [channel-fault.md](references/channel-fault.md)。逐轮记 `attempts[]`（attempt/stage/step/build/test/review/goal/ok，同时落 `receipt.attempts` 与 `result.md` 的 `Attempts: n/m`）。耗尽写 `reason: attempts_exhausted` ＋ `blocking_stage`（`tests_fail`／`reviews_vote`／`acceptance_vote`／`goal`／`violations`）后 `stuck`。等待宿主签字且实现/build/test 已过、工作树未变时，`--resume` 沿用 task/run/episode，生成新 launch/attempt，并重跑 build/test/goal/评审/宿主签字；这不增加实现或修复预算，工作树一变或出现实质 fail 仍按原上限处理。⛔ 放宽的是「评审与目标能靠重试自愈」，不是「实现器挂了也算过」——`step` 非零退出仍判这轮红。
+17. **卡内自迭代（L0，2026-11-23 晚放宽）**：`max_attempts` 是真循环，且**评审与目标也在循环里**。第 1 次跑 `implement_command`，其后每次跑 `fix_command`（没给 `fix_command` 就只试一次，⛔ 不拿同一份代码空转）。每轮跑完 build＋test，**过了才跑 `goal_check`、生成评审前机器事实草案，再跑验收票决与代码评审**，然后判这一轮是否全绿；不全绿且还有剩余次数就进下一轮，但**只有有效实质 fail 才允许进修复**，abstain／unknown／invalid／reviewer_unavailable／waiting_host_signature 立即有界停修并保留停因，⛔ 拿通道状态烧实现器。**2026-12-02 补：实现器「没进场」≠「实现失败」**（通道登录失效／额度封顶／缺 API key 都算没进场；宿主实现同适用——宿主自己也是实现席，通道坏了照样不算这张卡失败）：本轮 worktree 零改动 ＋ 输出命中签名表 ⇒ 回执 reason: channel_fault、resume_kind: awaiting_channel、`attempts[]` 记 budget_consumed: false，**不消耗 max_attempts**，同 attempt 号重跑；连续 3 次 ⇒ 停 channel_fault_persistent（退出码非 0）不再空转；任何一次真实推进（实现器跑通或真改了文件）把 streak 清零。**有实际改动一律判实现失败并消耗 attempt**，哪怕输出里同时出现签名——报错文本不是逃逸通道。判据、签名表、三处身份一致与 falsifier 见 [channel-fault.md](references/channel-fault.md)。逐轮记 `attempts[]`（attempt/stage/step/build/test/review/goal/ok，同时落 `receipt.attempts` 与 `result.md` 的 `Attempts: n/m`）。耗尽写 `reason: attempts_exhausted` ＋ `blocking_stage`（`tests_fail`／`reviews_vote`／`acceptance_vote`／`goal`／`violations`）后 `stuck`。**2026-12-04 补：自检锁被占 ≠ 测试红**——宿主自己也在跑 `selftest.py` 时，引擎这一轮 test 会拿到 `SELFTEST_INCONCLUSIVE reason=concurrent_selftest`（exit=3）。判据只看「exit==3 且输出含 concurrent_selftest」，`runner_exception` 同为 3 但**仍算红**。命中时先等 `AURORA_SELFTEST_BUSY_WAIT`（默认 90s）重跑一次；仍被占 ⇒ `blocking_stage: selftest_busy`、resume_kind `awaiting_*`、**不烧 attempt**、⛔ 不落 `tests_fail`。⛔ 别手动删 `.aurora-selftest.lock`——flock 随进程退出自动释放，文件残留本身不代表锁被占。
+**2026-12-04 用户令：船卡只做最低限度自检**——每张卡的 `test_command` 默认是**针对性**的那一条（`selftest.py --only-changed <本轮改动路径>`，或直接跑本轮新增／受影响的探针），⛔ 不在卡内逐轮跑全量（`--only aurora` 约 12 分钟）。全量只在两处跑：收尾落正本前一次、宿主亲自动手那轮一次。卡面上写全量 ⇒ 卡本身有问题，按「改卡」处理（走 supersede），⛔ 不许让每张卡都扛一次全量。等待宿主签字且实现/build/test 已过、工作树未变时，`--resume` 沿用 task/run/episode，生成新 launch/attempt，并重跑 build/test/goal/评审/宿主签字；这不增加实现或修复预算，工作树一变或出现实质 fail 仍按原上限处理。⛔ 放宽的是「评审与目标能靠重试自愈」，不是「实现器挂了也算过」——`step` 非零退出仍判这轮红。**2026-12-04 补：改卡要改 `task.json`，`cards/*.md` 不参与执行也不入库**——引擎只读 `.aurora/tasks/<id>/task.json`，而 `cards/` 被 `.gitignore:71` 忽略；实测把卡 md 的 `test_command` 改成 `py_compile` 并删掉 `reviewer_ids`，run 一点变化没有，卡照旧跑全量 `selftest.py`、照旧带着已不存在的旧席。现在开航前做两件事：① 对比卡 md 与真源的 `implement/fix/build/test_command`、`reviewer_ids`、`review_commands` 等字段，分歧落 `card_drift` 台账（⛔ 只报，不改卡）；② 长得像席次（`captain-`／`mate-`／`second-mate-`／`sailor-` 前缀）却已不是当前船员的 `reviewer_ids`／`review_commands` 按 crew 重建、落 `review_specs_resynced`，⛔ 不动卡自己写的非席次 id（如 `perch-xxx`，那是显式指定）。
 18. **分歧闸（L1）与评审席**：只有三种**可计算**情况升级——`flaky_evidence`（同一证据在 N 次内翻转，`flip_threshold` 默认 2；有 `fix_command` 时「先失败后通过」算自愈不算翻转）、`review_contradicts_tests`（测试全过但 review 没过）、`goal_contradicts_tests`。⛔ 不接受「模型觉得难」作为升级理由。升级后跑 `panel_commands`（2–3 席，最多 3，成本护栏），各席优先输出单行 JSON `{"verdict":"pass|fail|abstain|split"}`，旧 `verdict: pass` 文本仍兼容；非法 JSON／缺字段／非法枚举显式记 unknown／invalid，均不与 pass/fail 凑一致。多席实质票不一致或任一 split ⇒ `split`，落 `evidence/escalation.json`。**评审席有分歧检测权、没有通过权**：它不写 `state`、不进 `ready` 合取——`split` **不额外阻断**（卡本来就因评审没过而 stuck），只把诊断落 `evidence/escalation.json` 供人定夺，⛔ 不是通过。没配 `panel_commands` 时记 `no_panel`，不静默跳过。⚠️ 口径修正（2026-11-23 晚）：旧文档说「`split` 一律回到人手上，夜间等于该卡报废」，但代码里 `escalation` 从未进 `ready` 合取——真正让夜间报废的是「评审只在循环外跑一次」，已由规则 17 修掉。
 19. **前置预检（花钱前拒）**：`run` 在**建 worktree 与跑实现器之前**先过 `preflight_refusals`——`implement`/`build`/`test` 缺失（`implementer: "host"` 的卡豁免 `implement` 一项，见上「实现席三态」）、`review_commands` 为空（`reviews_pass` 恒 False，`ready` 永不成立）一律拒，写 `reason: preflight_refused` 与 `refusals[]` 后 `stuck`。**`goal` 无 `goal_check` 不拒**（2026-11-23 晚放宽）：goal 本来就不进裁决，缺验证手段只记 `goal_without_check` 警告并按 `ignored_no_check` 处理，⛔ 不补判通过。`approval_policy: "none"` 是显式豁免，不再要求 `review_commands`（卡上若仍写了，记 `reviews_ignored` 警告且不执行）。**每条 refusal 必带一句 `fix:`**（缺么补什么、补哪个字段），`result.md` 逐条打印 `- fix：…`——拒绝要给出路，别只丢一句「不合格」。⛔ 不预判实现难不难、⛔ 不预判测试会不会失败；`max_attempts>1` 但无 `fix_command` 只记警告（实际仍在卡内只跑一次）。**1.30.40 加两条**（都出自同一张卡连着撞的两处）：卡内 `python -c` 先编译——`card_command_syntax_error` 直接拒，只编译不执行、取不出代码形态的一律跳过；`allowed_paths` 有绝对路径落在 `--repo` 之外则警告 `allowed_paths_outside_repo`——那些改动永不进 worktree，「只改了允许路径」与「被测指纹」两类证据对它全瞎（不拦，build/test/goal 读绝对路径照样真验）。全码表（拒 8 条／警告 13 条：新增 `acceptance_outside_allowlist`、`lineage_*`）与「写卡四、五约定」（默认朦胧＋来源/元指令/血缘）见 [card-fields.md](references/card-fields.md)。**2026-12-03 加 `shell_var_multibyte`**：`implement_command` 里 `$VAR` 后**紧跟中文**是必炸项（sh 咬掉字符头几个字节 → `surrogates not allowed` → 实现器秒挂零落盘），命中即拒；写卡一律 `${VAR}`，收卡自动改、存量用 `aurora.py normalize` 批改（盘上与索引一起写，否则 preflight 仍读索引旧值）。
 20. **评审席串行＋盲评**：一次只开一席，出现 `verdict: split` 立即停（`panel_stop: split_found`），两席一致即停（`agreement`），两席互斥即停（`disagreement`）。后席只拿 `AURORA_PANEL_SEAT` 与同一份证据，⛔ 不拿前席 verdict 喂它（否则「席位数＝独立意见来源」是假的）。可选 `panel_budget`（秒）为整组预算，超了停并记 `panel_stop: budget_exhausted`。**只有单席或唯一一席 unknown ⇒ `verdict: panel_incomplete`**，⛔ 不把单席当合议、⛔ 不把 incomplete 当 settled。
@@ -209,6 +248,21 @@ python3 scripts/aurora.py --repo . patrol                 # 内置轻巡狩（�
 - **同坞预警（1.30.4／1.30.7）**：`allowed_paths` 相同或一方裹在另一方里（`src/` 与 `src/search/`）就算撞；按「处」聚簇（N 张卡撞一处只报一行），给可粘贴的 `resource_group` 与「疑似同一件事」（acceptance 指纹相同）候选；读不出的单列 unknown，⛔ 不当「没冲突」。要真串行靠 `resource_group`，要并卡靠人；旧的两两清单用 `--verbose`。
 - 同一 `resource_group` 只在同一并行器进程内串行（两个并行器同开各持各的锁）：并发事故常是抢同一端口／本地库／账号，不是文件冲突。输出按卡加前缀（`[task-id] …`），每卡另有 `loop.log`；末行汇总只读 `task.json`，不产生裁决。
 - 容量算法、批次排法、卡集「索引 ∪ 盘上」口径 ⇒ [references/parallel.md](references/parallel.md)
+
+**乘潮序列（2026-12-03）**：排队不再靠人报顺序。
+
+```bash
+python3 scripts/aurora_parallel.py --repo . --order auto      # 默认：按依赖与容量自己排
+python3 scripts/aurora_parallel.py --repo . --order as-given --tasks a,b,c   # 照你给的顺序，逐条查合理性
+python3 scripts/aurora_parallel.py --repo . --order mixed --tasks a,b        # 已给段保序，其余自动补
+```
+
+- **三模式**：`auto` 全自动；`as-given` 照用户顺序发；`mixed` 保已给段相对次序、其余按 auto 补。判据与产物同一份，⛔ 不因模式另起一套。
+- **三级边**：A 硬边＝卡上 `depends_on`（参与拓扑，**成环即拒发**并列出路经）；B 推断边＝卡面正文提到别的航次码／id（标 `inferred`，**只建议**、不参与强排）；C 隐含边＝同坞串行、改执行器／`exclusive` 独航（沿用 `plan()` 口径，⛔ 本件不重写）。
+- **排序键**：硬边拓扑 → 关键路径长先 → 同层小卡（成本低）先 → 航次码／id 稳定键。⛔ 不用哈希、时间戳或输入次序打断并列。
+- **合理即静默**：`as-given` 完全尊重硬边／独航／同坞时，stdout 只有一行摘要；不合理才出一条提醒（`哪两张／因为什么／后果一句`），**退出码不变、不改 state、不改批次**。
+- **产物**：`.aurora/tide-plan.json`（`batches`／`queues`／`edges`／`violations` 四段）；`preflight` 末尾多一行「下一潮」；航道为 0 时走「等潮」收场（打印等谁、退出码 0），⛔ 不带着 0 起线程池。
+- 排序键怎么取、提醒文案模板、三模式的判定细节 ⇒ [references/tide.md](references/tide.md)
 
 ## 有限二叉树（1.27.0 · 口径未定时自己往下走）
 
@@ -263,6 +317,19 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 `task.json` 是状态真源，日志和报告只能说明，不可反向改判任务状态。`evidence/feedback.md` 同样是**说明性证据**，⛔ 不得被当作裁决输入。
 
 `alternative_route.md` 是实现器提「更省事的路线」的唯一落点，**写在任务目录、不写 worktree**（写进 worktree 会被 `changed_paths` 判 `outside_allowlist` 直接阻断）。它只作论据：⛔ 不改 `acceptance`／`goal_check`，⛔ 不进裁决。
+
+## 输出纪律（2026-12-04 用户令：默认在**任何**航卡中都成立，⛔ 不写进单张卡）
+
+一条常驻口径，四句话；细则与反例见 [references/style-deep.md](references/style-deep.md)。
+
+- **不扩写空话、不凑字数**：能一句说清就别写三段；篇幅不是完成度。
+- **围绕核心问题往下深挖一层**：指出方案里最容易翻车的**隐藏假设**——谁在为它担保、它失效时先坏哪一块。
+- **给一个反直觉但立得住的洞见**：说清它凭什么成立（依据／读数／反例），⛔ 不靠语气新鲜。
+- **直接输出可落地的硬结论与下一步动作**：谁来做、做到什么算完。
+
+落地方式：`stage_env` 把同一段话作为 `$AURORA_DOCTRINE` 递给每一阶段的命令（实现器可直接引，
+⛔ 它不是判据、不进任何闸）；`review_bridge` 把它写进评审提示包，并要求 fail 落到「哪条假设塌了」，
+⛔ 不许以篇幅、措辞、注释密度这类表面理由判 fail。
 
 ## 任务卡格式
 
@@ -335,15 +402,15 @@ stuck ──run --resume──┘  复用已验证实现；build/test/goal/评�
 - 只在真命中时挂（路径段命中／名字命中），⛔ 不猜产出物类型；`--no-chain` 一件不挂，人写的 `skills` 优先。
 - 细则、两种关系的判据、发布流程：[references/skill-chain.md](references/skill-chain.md)。
 
-## 连读变调（同场规则互相影响，可选件，2026-12-03）
+## 连读变调（同场联动，2026-12-03）
 
-名字借自语音学：相邻音节挨在一起，调值会互相牵动。这里指**同场的几个技能同时在场时，按谁的口径做会互相影响**——一个在场，另一个的判据层就要对齐。
+`aurora run` 进 planning 之前读一次库根 `skills/linkage.manifest.json` 的 `guides["天明渡Aurora"]`：此刻同场的是谁、该按谁的口径做（如禅院塔在场就先对齐判据层，浮龟在场就挂几何与截图判据）。读数写进 `loop.log` 一行与 `task.json.linkage`；**只读、不阻塞、不改裁决**，缺件照常开船并留 `degraded` 痕。
 
-`aurora run` 进 planning 之前读一次库根 `linkage.manifest.json` 的 `guides["aurora"]`：此刻同场的是谁、该按谁的口径做。读数写进 `loop.log` 一行与 `task.json.linkage`；**只读、不阻塞、不改裁决**，缺件照常开船并留 `degraded` 痕。
-
-- 清单由使用者自己的技能库生成，本仓不生产它，⛔ 不许把别处的规则表抄进来。
-- 清单在哪儿找：`AURORA_LIBRARY=<库根>` 显式指定优先；没给就从本脚本所在目录逐级向上找第一个 `linkage.manifest.json`。⛔ 按目录深度硬退几级——正本 `skills/<skill>/scripts/` 与镜像 `<repo>/scripts/` 深度不同，退固定级数只会恒读空，或读到隔壁库的清单。
-- 单件环境（只有本仓、库根没有清单）自动跳过——读到「跳过」就是降级态，⛔ 当失败。
+- 规则表不在本卷、⛔ 不许抄进来：正本在库根 `连读变调.md` §三，取值只认 manifest（`捣糕Teoke/scripts/linkage.py --write` 生成）。
+- 单件环境（只有本仓、库根没有 manifest）自动跳过——镜像里读到这句就是降级态，⛔ 当失败。
+- 默认路径由**脚本位置**推：从 `scripts/aurora.py` 逐级向上找库根下的 `skills/linkage.manifest.json`，换 cwd 不漂；`AURORA_LIBRARY` 是既有的**显式声明**（`6e3363be`「按声明与逐级向上定位」），本卡未引入任何新开关，也没把它改成可写配置。
+- 缺件分支见 selftest 四条用例；另加两条反向判据：`_linkage_degrade_probe` 的「戊」用 ast 钉死 `task["linkage"]` 只在 `if guide is not None:` 的 body 内赋值（条件极性写反即红，⛔ 只写注释），「己」验不设 `AURORA_LIBRARY` 时换 cwd 仍指同一份清单；「庚」钉本卡没新增开关——`linkage_guide` 体内零环境变量读取，默认分支只调既有的 `_library_manifest()`。
+- `linkage_guide(skills_dir=…)` 只服务自检；默认路径不受影响。
 - 阻塞式联动（等谁、等多久）**另开航卡**；本件只按口径做，⛔ 拿它卡住发船。
 
 ## 三方证据
@@ -461,9 +528,9 @@ GUI 是常驻服务（`aurora.py view`），端口 8870–8889，无鉴权、只
 
 端口固定 **8870** 只归正本仓（⛔ 不因残留占着就漂到 8871）；临时仓／自检实例一律走 **8890 段**（`preferred_port_for()` 判 scratch）。
 地址三层：本机 `127.0.0.1:8870`、局域网 `<本机 IP>:8870`、**固定名 `<LocalHostName>.local:8870`**（要固定地址就收藏这只，需 mDNS）。
+查地址不问不猜：`aurora view --address` 只报当前地址与存活。细则见 [view-address.md](references/view-address.md)。
 
 **不替你开窗、临时页会自关（2026-12-03）**：自动弹浏览器只在「stdin 与 stdout 都是终端」时发生（`AURORA_VIEW_OPEN=1/0` 强制开关），agent 会话里只印地址。仓根在系统临时目录的页默认无人访问 **15 分钟**后自己退出（`AURORA_VIEW_IDLE` 可调、`--idle-timeout 0` 不限），且只绑 `127.0.0.1`（⛔ 抢 `*:8890`）；正本页不设寿命。
-查地址不问不猜：`aurora view --address` 只报当前地址与存活。细则见 [view-address.md](references/view-address.md)。
 
 ## DX 档（2026-11-24）
 
@@ -494,15 +561,23 @@ GUI 是常驻服务（`aurora.py view`），端口 8870–8889，无鉴权、只
 |---|---|---|---|
 | `cross_vendor`（默认） | 与实现器同源 ⇒ 作废 `same_source_as_sailor` | ≥2/3 有效通过票 | 无额外声明 |
 | `multi_session` | 同源票**有效**，票面记 `independence: same_vendor` | **全票一致**（不是 2/3）｜同厂商一致性会虚高 | `Independence: same_vendor ⚠️ …本卡放行不含跨厂商证据` |
+| `advisory_same_source`（2026-12-03） | 同源票降为**建议票**：pass 不占 quorum、abstain 不占、`fail` **仍能拦**（`advisory_substantive_fail`） | **仍 2/3**，只按跨源席算分母；全席同源 ⇒ init 拒（`review_no_quorum_seat`） | `Independence: advisory_mixed ⚠️ 含 N 席同源建议席，本次不含跨厂商独立票` |
 | `single_model_serial` | 票照跑，但**不入裁决** | 不设 `blocked_reason`；放行靠人签字 | `Independence: advisory_single_model ⚠️ 只作建议` |
+
+**第四档的分界只有一句：能拦不能放。** 同源席的 pass 不算票，所以它不能把一张卡「抬」过 2/3；
+同源席的 fail 照样让卡返工，因为缺陷不分出处。⛔ 别把它当 `multi_session` 的宽松版——那一档一有同源席就要求全票一致，本档不升级阈值。
 
 **为什么门槛反而更严。** 同模型重复采样买到的是「上下文不互相污染」，买不到「同一权重、同一训练分布、同一盲点」。同模型两次漏掉同一边界条件，票会一致——一致不等于对，所以 `multi_session` 不许用 2/3，只许全票一致。
 
 **「准隔离」还得卡上自己做到**：每席新进程、看不到前席产物、不同指令框架（一席看 diff、一席看验收清单，比同一问题问三遍有用）、随机种子或温度不同。本件只提供票面打标与判据，⛔ 不替你起会话。
 
 **语气层（展示层）**：`status` 摘要下、`run` 靠岸时多一块「航海日志」——船位／星位／天光／呼号／来源账／投递账，
-每行末尾挂真值锚点（`[state=implementing]`、`[lat=31.2]`），看不懂隐喻照锚点读。五个显示槽可现场写（≤48 字），
-⛔ 真值锚点仍由代码算、agent 碰不到。⛔ 不替换任何事实：`--json`／`--plain`／回执／`result.md` 里一个字都没有，不参与裁决。
+每行末尾挂真值锚点（`[state=implementing]`、`[linkage=2]`），看不懂隐喻照锚点读。五个显示槽可现场写（≤48 字），
+⛔ 真值锚点仍由代码算、agent 碰不到。**星位不是装饰**：`linkage=N` 是本轮实际命中的同场口径条数（连读变调清单），
+0 即无同场、退回卡面判据；有清单时这行由代码写「照谁的口径认向」，agent 那句只作无清单时的降级。
+**船位只报趟次**：有 `current_run` 才写「（第 N 埭）」（行文作「趟」、界面作「埭」，用词见 voice.md），⛔ 不写时长——墙钟会随时间漂，语气层是快照；
+耗时一律看「航况」的 `#elapsed`（本趟净执行／本趟跨度／全卡累计）。
+⛔ 不替换任何事实：`--json`／`--plain`／回执／`result.md` 里一个字都没有，不参与裁决。
 关掉用 `status --plain`（或 `AURORA_VOICE=plain`）。细则见 [voice.md](references/voice.md) 与 [voice-layer.md](references/voice-layer.md)。
 
 ## 诚实缺口（2026-11-23）

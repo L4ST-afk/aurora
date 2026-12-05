@@ -97,6 +97,34 @@ AURORA_SELFTEST_SEGMENTS=1 python3 scripts/selftest.py --only aurora,review
 **结论**：`selftest_parallel.py` 保留（它记录了这条路怎么走、边界在哪），
 但**默认不要用**。要真提速，得先把 `main()` 的前置夹具与段解耦——那是重构，不是并行。
 
+## 五点六、锁被占 ≠ 红：宿主自己在跑自检时，引擎这一轮不算测试失败（2026-12-04）
+
+`selftest.py` 用 `flock` 守一份自检锁，撞锁时打印 `SELFTEST_INCONCLUSIVE reason=concurrent_selftest`
+并 `return 3`。**exit=3 同时也是 `runner_exception` 的号**——按号段判「可重试」就把真红也放过去了。
+
+判据只有一条，两个条件同时成立：`exit == 3` **且** 输出含 `SELFTEST_INCONCLUSIVE` 与
+`concurrent_selftest`（`aurora.py::selftest_busy_result`）。命中后引擎先等
+`AURORA_SELFTEST_BUSY_WAIT`（默认 90s）重跑一次；仍被占 ⇒ `blocking_stage: selftest_busy`、
+按 `awaiting_*` 语义**不消耗 attempt**，⛔ 不落 `tests_fail`。
+
+两条现场纪律：
+
+- ⛔ 别手动删 `.aurora-selftest.lock`：`flock` 随进程退出释放，文件残留是常态；真正占锁的是**还活着的进程**
+  （`pkill` 不彻底时最常见）。
+- 宿主想跑全量又怕撞锁 ⇒ 先确认没有引擎在跑同一张卡的 test，别用「杀了再跑」的方法抢锁。
+
+## 五点七、船卡的默认自检口径：最低限度（2026-12-04 用户令）
+
+每张卡的 `test_command` 只跑**这一轮改动**能影响到的部分：
+
+- 有具体路径 ⇒ `selftest.py --only-changed <路径…>`（选段判据见 §三）。
+- 只改了单个函数／单个探针 ⇒ 直接单跑那个探针（秒级），把读数写进 `evidence/implement.done.json`。
+- **全量只跑两次**：收尾落正本前一次、宿主亲自动手那轮一次。⛔ 不在卡内每轮跑
+  `--only aurora`（约 12 分钟，一晚四张卡就是四十分钟纯等待）。
+
+卡面写成全量 ⇒ 按「改卡」处理（supersede 重发），⛔ 不让卡自己去扛全量；这不是放宽验收，
+验收仍是 `build + test + 评审 + goal` 的合取，只是把「test」钉在改动面上。
+
 ## 六、诚实缺口
 
 - 段是按**模块**切的，不是按「用例 → 覆盖路径」精确映射。改 `aurora.py` 仍会跑

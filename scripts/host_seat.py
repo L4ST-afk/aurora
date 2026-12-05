@@ -155,7 +155,15 @@ def main() -> int:
     ap.add_argument("--sign", choices=["pass", "fail"], help="宿主亲自签字")
     ap.add_argument("--reason", default="")
     ap.add_argument("--probe", action="store_true", help="只报落档，不发判断（选角探活）")
+    # 2026-12-04 加：签字要钉本轮 run_id／episode，原先只能靠 AURORA_TASK_ID／
+    # AURORA_RUN_ID／AURORA_EPISODE 三个环境变量手填。人手工签时极易填成上一轮的号
+    # （引擎停后 run_id 就换），签完仍判 invalid_host_signature，白签一次。
+    # `--task <id>` 直接从 `.aurora/tasks/<id>/task.json` 的 current_run 读身份，
+    # ⛔ 不猜、⛔ 不拿「此刻的树」比，仍走 current_identity 的同一条路。
+    ap.add_argument("--task", default="", help="卡号：从该卡 task.json 的 current_run 读本轮身份")
     args = ap.parse_args()
+    if args.task:
+        os.environ.setdefault("AURORA_TASK_ID", args.task)
 
     if args.probe:
         print("__AUR_LANDING__" + json.dumps(

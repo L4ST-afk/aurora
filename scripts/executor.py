@@ -395,7 +395,84 @@ def consume_approval(directory, command, paths=None, attempt=None):
 # ── resume-brief（stuck 时必须可本地读出）────────────────────────────────
 
 BRIEF_FIELDS = ("task_id", "attempts", "failed_step", "failing_test", "last_event_seq",
-                "diff_path", "budget_left", "resume_cmd", "event_read_status", "bad_event_lines")
+                "diff_path", "budget_left", "resume_cmd", "event_read_status", "bad_event_lines",
+                "event_full_lineage", "two_level")
+# two_level: 0=仅local快测通过、1=通过级1后触发外部level2集成、2=level2显式采纳并生成新plan
+# 由 aurora.py 负责在 verify 之后、resume 前按 receipt.two_level 记录状态，⛔ 不在本层写死秒数阈值。
+
+
+def _build_event_lineage(events):
+    """Build full event lineage for evidence traceability per dsh-context projection mechanism.
+    
+    Each event's source is recorded: the command or task_id that generated it,
+    its kind, and its sequence. This enables failure pattern analysis and
+    fuse decision making per agy-swarm-forge two-level bounded verification.
+    """
+    lineage = []
+    for i, event in enumerate(events or []):
+        # Determine the source: prefer explicit identity fields, fall back to task context
+        source = event.get("task_id") or event.get("episode_id") or event.get("launch_id") or \
+                 event.get("run_id") or event.get("handle") or f"event-{i}"
+        kind = event.get("kind", "unknown")
+        lineage.append({
+            "event_seq": event.get("seq"),
+            "source": str(source) if source is not None else None,
+            "kind": kind,
+        })
+    return lineage if lineage else []
+
+
+def _analyze_failure_pattern(events, receipt=None):
+    """Analyze failure patterns per agy-swarm-forge two-level bounded verification.
+    
+    Returns dict with 'should_fuse' bool and 'reason' string.
+    If repeated failures with same pattern indicate a change in hypotheses
+    (common cause), should_fuse is True and the old plan should be invalidated
+    for re-dry-run with new premises. Otherwise, continue with current plan.
+    """
+    rejections = [e for e in events if e.get("exit") not in (0, None)]
+    if len(rejections) < 2:
+        return {"should_fuse": False, "reason": "Insufficient rejections for pattern analysis"}
+    
+    # Count rejections by pattern: exit code, kind, source
+    exit_code_patterns = {}
+    kind_patterns = {}
+    for e in rejections:
+        code = e.get("exit")
+        kind = e.get("kind", "unknown")
+        source = e.get("task_id") or e.get("source") or "unknown"
+        exit_code_patterns[code] = exit_code_patterns.get(code, 0) + 1
+        kind_patterns[kind] = kind_patterns.get(kind, 0) + 1
+    
+    # Check for dominant pattern: if one exit code or kind accounts for >50% of rejections
+    dominant_exit = max(exit_code_patterns, key=exit_code_patterns.get, default=None) if exit_code_patterns else None
+    dominant_kind = max(kind_patterns, key=kind_patterns.get, default=None) if kind_patterns else None
+    
+    total_rejections = len(rejections)
+    dominant_count = exit_code_patterns.get(dominant_exit, 0) if dominant_exit else 0
+    dominant_kind_count = kind_patterns.get(dominant_kind, 0) if dominant_kind else 0
+    
+    # If dominant pattern exists and accounts for significant portion, suggest fuse
+    if dominant_exit is not None and dominant_count > total_rejections / 2:
+        return {
+            "should_fuse": True,
+            "reason": f"检测到主导退出码模式: {dominant_exit} 出现 {dominant_count}/{total_rejections} 次，建议更换假设后重新 dry-run"
+        }
+    if dominant_kind is not None and dominant_kind_count > total_rejections / 2:
+        return {
+            "should_fuse": True,
+            "reason": f"检测到主导事件类型模式: {dominant_kind} 出现 {dominant_kind_count}/{total_rejections} 次，建议更换假设后重新 dry-run"
+        }
+    
+    # Check for identity/protect/structure changes (per agy-swarm-forge: identity change = invalidate old plan)
+    # This is signaled via resume_kind/waiting_on in the receipt, not directly in events
+    if receipt and receipt.get("resume_kind") == "awaiting_channel":
+        return {
+            "should_fuse": True,
+            "reason": "检测到通道故障标记，建议等待通道恢复后重新 dry-run，不消耗 attempt"
+        }
+    
+    return {"should_fuse": False, "reason": "无主导失败模式，保持当前前提继续 dry-run"}
 
 
 def write_resume_brief(directory, receipt=None, task=None):
@@ -419,12 +496,18 @@ def write_resume_brief(directory, receipt=None, task=None):
         # 坏行不能静默变成「没有事件」：恢复者必须知道账本是否完整。
         "event_read_status": "degraded" if bad else "ok",
         "bad_event_lines": bad,
+        # 事件完整性链路：每条事件的来源链，便于溯源与熔断决策。
+        # 格式：{"event_seq": <seq>, "source": <command或task_id>, "kind": <kind>}。
+        "event_full_lineage": _build_event_lineage(events) if events else [],
         "diff_path": receipt.get("diff_path"),
         "budget_left": receipt.get("budget_left"),
         "resume_cmd": "aurora.py run --repo <repo> --task %s --resume"
                       % (receipt.get("task_id") or task.get("id") or "<id>"),
         "written_at": _now(),
     }
+    # two_level: 0=local快测未通过、1=local快测通过但未触发外部level2集成、
+    #            2=level2显式采纳并生成新plan（由 aurora.py 负责写入与读取，⛔ 不在本层写死）
+    brief["two_level"] = receipt.get("two_level", 0)
     path = directory / "resume-brief.json"
     path.write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
     return brief, path

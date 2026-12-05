@@ -1,14 +1,12 @@
 # Tianmingdu Aurora
 
-[中文](README.md) · English
-
 > 🔴 **Beta | 1.35.3-beta | Known bugs — do not treat as stable.**
 > This release folds the "sailing discipline" into the engine and is being validated on the author's own machines first. The main chain (worktree → implement → build/test → dual review → stop at `ready_to_commit`) works,
 > but edge cases are still shaking out — notably sparse checkout, review-channel degradation, and preemption when several overnight runs share one host.
 > Before pointing it at your real repository: run one full chain in a scratch repo (`aurora status` → `aurora run --task`) and confirm the sign-off gate and receipts behave as you expect.
 > Issues are welcome. We would rather publish slowly than pretend this is stable.
 
-<img src="docs/cover.jpg" alt="Tianmingdu Aurora — a copperplate night-voyage engraving: a red crescent and gold star-glints in a star-swirled sky, the white-hulled steamer Minzhu with a red flag on an ink-blue sea, giant AURORA and Tianmingdu lettering showing through the water, four lines of verse at lower right" width="720">
+<img src="assets/cover.jpg" alt="Tianmingdu Aurora — a copperplate night-voyage engraving: a red crescent and gold star-glints in a star-swirled sky, the white-hulled steamer Minzhu with a red flag on an ink-blue sea, giant AURORA and Tianmingdu lettering showing through the water, four lines of verse at lower right" width="720">
 
 > 午发麻行，夜入溟沧；
 > 雾深迷向，塔影为航；
@@ -19,15 +17,32 @@
 > 汽笛三响，长夜相将；
 > 天明十六铺，东海已渡港。
 
-> **In one line**: A resumable long-horizon workbench for controlled engineering tasks — implementation, tests, fixes and review continue across sessions overnight, stopping at `ready_to_commit` for your signature.
-> **When you need it**: You want an agent to run a chain of changes overnight, and you need proof, rollback, and a hard stop before anything lands.
-> **Start here**: `python3 scripts/aurora.py status`; beta — run one full chain in a scratch repo first, not your real one.
+Long-horizon execution skill: continues implementation, testing, fixing, and review across sessions overnight, pausing each round for your sign-off. Constraints come from the acceptance commands you put on the card and a manual commit gate, not model self-discipline.
 
 ## Voyage Origin
 
 In earlier times along the eastern Zhejiang coast, the passenger steamer *Minzhu* weighed anchor in the afternoon from Maxing Wharf in Wenzhou, cleared the Ou River mouth, threaded the Zhoushan archipelago waters and night fog—316 nautical miles, roughly twenty-two hours—and berthed at Shiliupu in Shanghai at daybreak the next morning.
 
 Long-horizon AI coding is much like a night voyage: a model in the dark holds vast compute, yet also harbors hallucinations and deep undercurrents that can drift off course at any moment. **Aurora** is an unattended overnight cross-session execution skill—it does not rely on a model's "conscience" or self-report, but on **compartment boundaries, path allowlists, hard exit-code evidence, and a manual berthing gate**, driving implementation, tests, fixes, and blind review across sessions in the dark, pausing each round for you to inspect on arrival at dawn.
+
+## Interface Language
+
+The skill is authored in Chinese. Today exactly one surface is fully tri-lingual: the crossing status board (`zh` / `en` / `ja`, 43 keys per column).
+
+```bash
+python3 scripts/status_emoji.py                    # Chinese (default)
+AURORA_LANG=en python3 scripts/status_emoji.py     # English
+AURORA_LANG=ja python3 scripts/status_emoji.py     # Japanese
+```
+
+Rules that keep this honest:
+
+- **Detect by the language of the user's sentence**, never by `LANG` or locale — this host routinely runs `en_US.UTF-8`, and following it would flip Chinese users into English without warning. Detection applies to the current command only; it never rewrites persistent config.
+- **Do not machine-translate on the fly.** Protocol tokens (`fix：` with its full-width colon, state codes, stop reasons) break parsers the moment they are translated, and translating the Chinese source in place forks it from upstream and paints 35 Chinese assertions red.
+- **Not yet translated**: the 400+ CLI prompts in `aurora.py` and everything under `references/`. A non-Chinese user sees a tri-lingual board plus Chinese command output — say that plainly instead of improvising.
+- **Adding a language = adding a column**: terminology table and the five steps live in `references/i18n.md` (§5, §6).
+- **Register is part of the fiction**: the story runs on the East China Sea, from the Republican era to 1999, where foreign ships call at Chinese ports. Japanese follows the clipped register of a Showa-era shipping notice from **Hakata / Kitakyushu** — the Kyushu ports that faced Mingzhou and Wenzhou across the East China Sea — with a light Hakata dialect confined to prose lines (never to status labels), and no Tokyo colloquialism; English follows commercial and maritime usage of roughly 1940–1999 (no post-2000 product idiom, no pre-war legalese, no contractions). Three model reviewers, from three different vendors, were used to **catch errors** — mistranslation, anachronism, misread proper nouns — not to polish away a deliberate foreign texture. Slight stiffness is intent; semantic drift is not.
+- **Status labels are Title Case** (`Committed` / `Aground` / `First Mate`), so the board reads like a printed sailing list rather than a web dashboard.
 
 ## Navigation Rules and Positioning
 
@@ -44,6 +59,8 @@ Long-horizon AI coding is much like a night voyage: a model in the dark holds va
 - **Preflight check (reject before spending)**: Incomplete cards that can "never become ready"—such as missing implement/build/test or empty `review_commands`—are rejected (`preflight_refused`) **before creating a worktree or launching the sailor**, with every refusal carrying a `fix:` remedy. A `goal` without `goal_check` is not rejected, only logged as a `goal_without_check` warning; `approval_policy: "none"` is an explicit exemption.
 - **Append-only ledger**: Every command is written to `evidence/ledger.jsonl` (`source: live` + `counts_toward_ready`); `receipt.fingerprint` computes a sha256 prefix over actual worktree changes and untracked file contents—a fingerprint of the content under test, not an easily forged commit hash.
 - **Dawn manual gate**: Does not merge or push by default; the final `commit` must be confirmed on an interactive terminal (non-interactive environments must explicitly set `AURORA_MANUAL_COMMIT=1`).
+- **Usage ledger (per-call accounting)**: Every model call appends one row to `evidence/usage.jsonl`—purpose (implement/fix/review/organize/probe), model, input/output tokens kept apart, cost fixed at write time, and a missing price recorded as **unpriced** rather than guessed as `0`. `scripts/usage_ledger.py` writes atomically (temp file + rename, never a half row) and can reconcile; a deliberately dropped row must make the total disagree. See `references/usage-ledger.md`. *(per aurora-cost-proof-p1)*
+- **Deterministic fake model**: `scripts/fake_model.py` derives its reply only from `sha256(prompt, model)`—same input, same output and same tool-call sequence; it never reads the clock or a random source. Every reply is double-marked `fake: true` / `model.fake` and **must not** enter real card artifacts or evidence as if it were a real reading. Real git, subprocess and filesystem operations still run for real. *(per aurora-cost-proof-p1)*
 
 ### 3. Crew Roster and Two-Tier Gates (L0 & L1)
 
@@ -62,6 +79,40 @@ Roles in the system are concrete external commands (Command), not merely model n
   3. `goal_contradicts_tests`: `goal_check` contradicts the test outcome.
 
   Panel seats run serially, blind to prior verdicts, and stop as soon as two seats agree, bounded in total wall-clock time by `panel_budget`. It outputs only `verdict: pass|fail|split` and has disagreement-detection rights only, with **NO passing vote**: it never writes `state` and never joins the `ready` conjunction; a `split` does not add extra blocking (the card is already stuck from failing review), only logging the diagnosis to `evidence/escalation.json` for a human—⛔ not a pass.
+
+### 3.1 Why Independence Gets Its Own Section: the Statistical Premise Behind "Two of Three"
+
+"Two votes out of three" sounds safe, but it silently assumes the three votes are **approximately independent**. When that assumption fails, the threshold is decoration.
+
+Let each seat be right with probability $p$, with pairwise correlation $\rho$. Condorcet's jury theorem says majority voting drives the error rate down exponentially as seats grow *only* when $\rho = 0$ and $p > 1/2$. With correlation, the effective sample size collapses:
+
+$$
+n_{\text{eff}} \approx \frac{n}{1+(n-1)\rho}
+$$
+
+Three seats at $\rho = 0.8$ gives $n_{\text{eff}} \approx 1.07$: three names on the ticket, roughly one vote of evidence. "Two of three" then means the same model repeated its own preferences twice — error rate close to a single seat, and two matching errors reinforce each other, which reads as *more* confidence than one seat alone.
+
+Where correlation comes from: one `(provider, model)` shares weights, tokenizer, alignment preferences, context window — and one family of failure modes. A new process, a new session, or a different CLI buys **context isolation**, not **judgement independence**.
+
+The costs are asymmetric too: a **false accept** (bad change lands) is irreversible; a **false block** (one more repair round, one more human question) is reversible. So the right role for a same-source seat is not "count it as a vote" but **keep its veto, remove its vote** — it may block, never release.
+
+| Policy | Same-source seats | Counted? | Threshold | When to use |
+| :--- | :--- | :--- | :--- | :--- |
+| `cross_vendor` (default) | not allowed | all counted | `ceil(2n/3)` | you want genuinely independent review |
+| `multi_session` | allowed | all counted | **unanimous** | one model, many sessions: with high $\rho$, unanimity is the only safe direction |
+| `advisory_same_source` | allowed | same-source seats **excluded from quorum** | still `ceil(2·n_quorum/3)` | too few models, still want a mechanical floor |
+| `single_model_serial` | all same-source | advisory only | none | solo boat: release depends on human sign-off |
+
+`advisory_same_source` has four boundaries, each answering a concrete failure mode:
+
+- **A same-source `pass` does not count**: it is "think again", not "a second independent sample".
+- **A same-source `fail` still blocks**: the veto stays. Under asymmetric costs, reversible blocking beats irreversible release.
+- **Zero quorum refuses** (`review_no_quorum_seat`): when $n_{\text{eff}} = 0$ any threshold is meaningless, and "nobody objected" degrades into a false green light (the same shape as the 2026-11-25 incident).
+- **The threshold does not shrink with the denominator**: shrinking quorum to one seat while keeping 2/3 means one vote passes — that is not a looser gate, it is no gate.
+
+Same-source detection uses exact `(provider, model)` equality. It is a deliberately crude proxy, and crude unevenly: one model behind two gateways counts as "cross-vendor", so **detection is a lower bound, not an upper bound** — it catches blatant pseudo-independence, not "same weights, different shell". So this tier never claims independent review: receipts carry `independence_strength: advisory_mixed`, `verdict.md` and `receipt.reviews.note` state "N same-source advisory seats, no cross-vendor independent vote in this run", and the GUI shows an "insufficient independence" tag.
+
+The three older tiers keep byte-identical behaviour (`tests/fixtures/review_verdict/old-tier-regression.json`: 3 tiers × 4 scenarios, golden generated from the pre-change HEAD), and that invariance is itself a test — loosening one tier must never drift the old thresholds or `blocked_reason` values.
 
 ## State Transitions (How a Card Runs the Night)
 
@@ -159,7 +210,7 @@ After a voyage enters `stuck` due to disagreement or exhausted retries, use `--r
 python3 scripts/aurora.py --repo <repository> run --task <id> --resume
 ```
 
-Resume a beached task with `run --task <id> --resume`. Running `init` again refreshes the card definition and preserves the task’s state, evidence, and worktree binding. `init --force` only takes in `pending` cards afresh. On resume, Aurora compares the acceptance fingerprint. If the criteria have changed, it discards the old worktree and starts a new one. Changes only to paths, commands, review seats, or the attempt limit start a new budget period in the same worktree. Use `--resume --rework` to discard the old worktree and restart with unchanged criteria.
+⛔ Do not re-run a beached task with `init`: `init` resets the card set and drops existing worktree bindings, so a subsequent `run` will fail with `worktree already exists`. At startup, `--resume` compares the acceptance fingerprint: if criteria changed, it automatically discards the old worktree, restarts against the new criteria, and logs the reason; `--rework` force-discards the old compartment to restart even when criteria are unchanged.
 
 When the prior implementation/build/test passed and the worktree fingerprint is unchanged, or a valid host handoff exists and no implementer will run, `--resume` takes a **closing pass**: it does not reserve an implementer lane and logs `lane_skipped`. Build/test/goal, independent review, boundary checks, and captain signature still run normally. Runs that need an implementer still use the capacity gate. Lane shortages only add the `lane_unavailable` stop reason and preserve prior attempts, fingerprints, and gate evidence.
 
@@ -193,11 +244,11 @@ This tool maintains strict engineering restraint and transparency; keep the foll
 13. **Unreadable user rules stop the run; optional fields stay lenient**: `allowed_paths` / `protected_paths` must be lists of non-empty strings; an existing but unparsable card copy `task.json` stops `run` with `hard_gate_unreadable` (exit 8) instead of silently falling back to defaults. A `goal` without `goal_check` still only warns — **hard stop for user rules, leniency for optional fields**.
 14. **Task state is portable; claiming is not built**: everything under `.aurora/` lives inside the repo and uses relative paths (check with `status --portable`), so another agent or machine can resume from `status --json`. But "look for an equivalent task first, then claim it" belongs to a scheduler; this skill is a single-machine `flock` executor and does not add a cross-machine registry or lease.
 
-15. **Same-model multi-session isolates context, it is not independent review**: `independence_policy: multi_session` lets seats share one `(provider, model)`; votes stay valid but are tagged `same_vendor` and need **unanimity** to release, and the receipt / `result.md` state that the release carries no cross-vendor evidence. What you buy is repeated blind-in-context judgements, not distribution-level independence; spawning fresh processes and clean contexts is the card's own job and this tool cannot see it. `single_model_serial` is advisory only.
+15. **Independence is only ever a proxy, never the real thing**: the four tiers are described in [3.1](#31-why-independence-gets-its-own-section-the-statistical-premise-behind-two-of-three). The default `cross_vendor` judges same-source by exact `(provider, model)` equality — enough to catch blatant pseudo-independence, not "same weights, different shell". `multi_session` allows same-source seats but escalates to unanimity, tags votes `same_vendor`, and says outright that the release carries no cross-vendor evidence. `advisory_same_source` demotes same-source seats to advisory (no quorum weight on pass or abstain, still able to block, zero quorum refuses, threshold stays 2/3). `single_model_serial` is advisory only, released by human sign-off. All four buy *honest accounting of correlation*; none buys *independent judgement*.
 16. **The nautical block in `status` is a display layer**: it only adds, never replaces; factual lines and `--json` are unchanged; turn it off with `--plain`.
 
 17. **The Cthulhu easter egg is a deterministic display layer**: about 4% of mid-voyage cards and 22% of stuck cards gain one `异象` line; the seed is hashed from `task_id + state + stop reason`, so one state always yields the same line (not true randomness, never a verdict, absent from `--json`, `--plain` and receipts). Force it with `AURORA_CTHULHU=always|never`.
 
 ## License
 
-Apache License 2.0. See `LICENSE` and `NOTICE`.
+Apache License 2.0. See `LICENSE.txt` and `NOTICE`.
