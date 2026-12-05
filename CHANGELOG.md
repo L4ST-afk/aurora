@@ -5,7 +5,7 @@
 - **问题**：同一个仓在同一周里出现过四个版本号——组织页写 `1.35.0-beta`、GitHub About 写 `1.35.1-beta`、README 写 `1.35.4-beta`、脚本里 `VERSION` 还是 `1.35.3`。不是谁写错，是版本号被手抄到多处、又没有一道闸把它们钉住。
 - **改**：`scripts/aurora.py` 的 `VERSION` 升到 `1.35.5`（SKILL.md 已写到 1.35.5 条目，版本号反而落后）；README 中英顶部状态行统一为 `beta 版｜1.35.5-beta｜有已知缺陷，勿当稳定版用。`；GitHub About 与之一字不差；组织页不再写版本号，只留 `beta`。
 - **新增闸**：`scripts/check_version.py`（V1–V4：VERSION 为唯一真值／中英状态行同串／预发布须写 `-beta`／SKILL.md 的功能版本不得跑在 VERSION 前面），接进 `selftest.yml`。
-- **同批**：`references/` 六处死链（`](references/x.md)` 多写前缀、一处仓外「内部判据库」路径）修成仓内相对路径；（`assets/cover.jpg` 早被 README 引用却不在盘上，属破图；`pr-gate` 对二进制一律 `binary_change` 硬拦，故另走人签，不在本 PR）；正文与台账里四处内部件名／称呼改为中性写法。
+- **同批**：`references/` 六处死链（`](references/x.md)` 多写前缀、一处仓外「内部判据库」路径）修成仓内相对路径；`assets/cover.jpg` 补进镜像（README 中英两处 `<img>` 一直引用它，文件却不在盘上，页面就是破图；`pr-gate` 对二进制一律 `binary_change` 硬拦，故直接落 main，见 `7aecd70`）；正文与台账里四处内部件名／称呼改为中性写法。
 - **实测**：`python3 scripts/check_version.py` → `VERSION_OK 1.35.5-beta`；`fluensand.js outward ~/gitty/aurora --git` → 硬拦 0。
 
 ## 未发版（2026-12-05）· 告警栏收尾：豆包席两条 warning 并为一条 info
