@@ -85,7 +85,7 @@
 - **Measured, before vs after** (CDP `Emulation.setPageScaleFactor`, 1194×834@2x): at scale 1.3 the old build resized the stage to 642 and the canvas to 1494×803, and at 2.0 to 417 and 1854×647; the new build holds 834 and 1311×916 at every scale, and returns to the same values at 1.0.
 - **Regression**: `selftest_view.py` gains `test_pinch_zoom_does_not_resize_stage` (locks the three step-asides and the closing re-run); 81 tests green. Port 8870 restarted on the new build.
 
-## Unreleased (2026-12-02) · aurora-cost-proof-p1: usage ledger + deterministic fake model
+## Unreleased (2026-12-02) · Usage ledger + deterministic fake model
 
 - **`references/usage-ledger.md` (new)**: the source of truth for per-call accounting. Five purposes (implement / fix / review / organize / probe), cost fixed at write time, a missing price recorded as **unpriced** rather than guessed, and input/output tokens kept apart. Deliberately kept separate from the budget ledger (`ledger.json`) and the command ledger (`evidence/ledger.jsonl`) — four ledgers, never merged.
 - **`scripts/usage_ledger.py` (new)**: `record()` appends atomically (temp file + rename, so a crash never leaves half a row); `read_all()` parses line by line and skips bad lines while counting them; `total()` reconciles, including unpriced counts and a per-purpose breakdown; `selfcheck()` carries the reverse case.
