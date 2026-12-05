@@ -362,7 +362,7 @@
 - **顺带纠正一条误读**：`evidence.attempts[].step` 不是「步骤号」，是**退出码**——`127`＝命令找不到、`-15`＝被 SIGTERM 掐死、`1`＝实现器自己失败。上一轮把 `-15` 当「记账异常」是错的，本条目改正是为了别让人照错的方向修。
 - **文档对齐**（文档说错，写卡 agent 就照着写错）：`references/card-fields.md` 码表加 `shell_var_multibyte`（拒）、`command_first_word_unresolved`（警告），并把旧码改成温和版；`references/web-harness-fallback.md`「命令只走字面值」改成「变量一律 `${VAR}`」；`references/doubao-mode.md` 同步；`SKILL.md` 第 19 条预检与命令清单补 `normalize`。
 - **判据入闸**：`selftest.py` 新增 8 条（规范化纯函数、坏卡必拦且 fix 含花括号、修好的卡不许再拦、花括号形态**真跑一次** sh 断言中文完好、批改不越界动 description／allowed_paths、索引带雷盘上已修时同步且不越界、窄 PATH 下首词解析不到要报、PATH 兜底只追加不重排），并改掉一条过严断言（`_plain_env == {...}` 改成「看门狗不外溢 + 原有变量不被吃掉」）。全量 **827/827 全绿**。
-- **未动**：`VERSION` 不升（1.35.3 留给并发的分段测试批次），本条目挂「未发版」。
+- **未动**：`VERSION` 不升（1.35.3 留给并发的分段测试批次），本条目挂在当前日期段下。
 
 ### 荧屏钮顶部高光随圆弧收窄（1.30.48）
 
