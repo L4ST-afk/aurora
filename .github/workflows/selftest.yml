@@ -32,6 +32,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: 自检（50 例，含状态机、卡字段、提交闸）
         run: python3 scripts/selftest.py
+      - name: 对外状态串（VERSION 是唯一真值，README／About／SKILL 不得各写一套）
+        run: python3 scripts/check_version.py
       - name: 命令行面（缺参必须报用法错，不许半写卡片）
         run: |
           python3 scripts/aurora.py --help
