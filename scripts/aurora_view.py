@@ -1263,19 +1263,26 @@ def _collect_log_incremental(path: Path, source: str) -> dict:
         return entry
 
 
-def collect_log(repo: Path, tid: str, offset: int) -> dict:
-    """增量版：优先走字节偏移缓存，⛔ 不再每次全量读文件。"""
+def collect_log(repo: Path, tid: str, offset: int, tail: int = 0) -> dict:
+    """增量版：优先走字节偏移缓存，⛔ 不再每次全量读文件。
+
+    `tail>0` 时只回最后 tail 条（首屏用）：跑了很多轮的卡 loop.log 能到 MB 级，
+    一次全量回给浏览器就是几万行 DOM，切卡会卡好几秒（2026-12-05 排障：
+    61202QC 那张卡 offset=0 回了 7.4 MB）。`omitted` 是省略条数，前端据此提示。
+    """
     d = task_dir(repo, tid)
     jl, ll = d / "loop.jsonl", d / "loop.log"
-    if jl.exists():
-        entry = _collect_log_incremental(jl, "jsonl")
-        lines = entry["records"][max(0, offset):]
-        return {"lines": lines, "next": entry["total"], "total": entry["total"]}
-    if ll.exists():
-        entry = _collect_log_incremental(ll, "text")
-        lines = entry["records"][max(0, offset):]
-        return {"lines": lines, "next": entry["total"], "total": entry["total"]}
-    return {"lines": [], "next": 0, "total": 0}
+    src, kind = (jl, "jsonl") if jl.exists() else (ll, "text")
+    if not src.exists():
+        return {"lines": [], "next": 0, "total": 0, "omitted": 0}
+    entry = _collect_log_incremental(src, kind)
+    total = entry["total"]
+    if tail > 0 and offset <= 0:
+        lines = entry["records"][max(0, total - tail):]
+        return {"lines": lines, "next": total, "total": total,
+                "omitted": max(0, total - len(lines))}
+    lines = entry["records"][max(0, offset):]
+    return {"lines": lines, "next": total, "total": total, "omitted": 0}
 
 
 def collect_evidence(repo: Path, tid: str) -> dict:
@@ -3996,6 +4003,26 @@ function streamOpen(){
   es.onerror=function(){if(!dead){dead=true;es.close();S._es=null;}};
   S._es=es;
 }
+function logOmitted(n,tid){
+  /* 省略提示：首屏只载尾部 600 行，人要看更早的再点「载入全部」——主动点的那一下
+     卡顿是可预期的，切卡时的卡顿不是。 */
+  var st=$('stream');
+  var old=st.querySelector('.log-omitted');if(old)old.remove();
+  var row=document.createElement('div');
+  row.className='ln log-omitted';
+  row.innerHTML='<span class="ts">…</span><span class="m">已省略更早的 '+n+' 行（首屏只载最近 600 行）· <a href="#" class="load-all">载入全部</a></span>';
+  var a=row.querySelector('.load-all');
+  if(a)a.addEventListener('click',function(e){
+    e.preventDefault();
+    st.innerHTML='';S.offset=0;row.remove();
+    fetch('/api/log?task='+encodeURIComponent(tid)+'&offset=0').then(function(r){return r.json();}).then(function(dl){
+      if(S.sel!==tid)return;
+      appendLog(dl.lines);S.offset=dl.next;
+      requestAnimationFrame(function(){st.scrollTop=st.scrollHeight;});
+    }).catch(function(){});
+  });
+  st.insertBefore(row,st.firstChild);
+}
 function poll(force){
   /* 请求发出时记下航次；响应回来时若用户已切走，⛔ 旧响应不得覆盖新卡。 */
   var requested=S.sel;
@@ -4016,7 +4043,17 @@ function poll(force){
       }).catch(function(){});
     }
     if(!(S._es&&S._es.readyState===1)){
-      fetch('/api/log?task='+encodeURIComponent(t.id)+'&offset='+S.offset).then(function(r){return r.json();}).then(function(dl){if(S.sel===t.id&&(dl.next>S.offset||force)){appendLog(dl.lines);S.offset=dl.next;if(force){var st=$('stream');requestAnimationFrame(function(){st.scrollTop=st.scrollHeight;});}}}).catch(function(){});
+      /* 首屏只取尾部：跑多轮的卡 loop.log 到 MB 级，一次全量就是几万行 DOM，
+         切卡要卡好几秒（2026-12-05 排障：61202QC 那张 offset=0 回了 7.4 MB）。 */
+      var _tail=S.offset===0?600:0;
+      fetch('/api/log?task='+encodeURIComponent(t.id)+'&offset='+S.offset+(_tail?'&tail='+_tail:'')).then(function(r){return r.json();}).then(function(dl){
+        if(S.sel!==t.id)return;
+        if(dl.next>S.offset||force){
+          appendLog(dl.lines);S.offset=dl.next;
+          if(dl.omitted>0)logOmitted(dl.omitted,t.id);
+          if(force){var st=$('stream');requestAnimationFrame(function(){st.scrollTop=st.scrollHeight;});}
+        }
+      }).catch(function(){});
     }
     streamOpen();
   }).catch(function(e){if(requested===S.sel)showErr('读取 .aurora 失败：'+e);});
@@ -4322,7 +4359,8 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/log":
             tid = (q.get("task") or [""])[0]
             off = int((q.get("offset") or ["0"])[0])
-            self._json(collect_log(repo, tid, off))
+            tail = int((q.get("tail") or ["0"])[0])
+            self._json(collect_log(repo, tid, off, tail))
         elif u.path == "/api/stream":
             tid = (q.get("task") or [""])[0]
             off = int((q.get("offset") or ["0"])[0])

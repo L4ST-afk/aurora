@@ -4,6 +4,14 @@
 
 ## 2026-12-05
 
+### Switching to a long-running card no longer stalls for seconds: first paint takes the log tail
+
+- **Symptom**: switching tabs in the GUI to 61202QC (fixing) froze for several seconds.
+- **Root cause**: the first paint called `/api/log?offset=0`, which returned the whole `loop.log` — 3.3 MB / 33,438 records on that card, 7.4 MB of JSON once serialized, and the front end then built the DOM row by row.
+- **Fix**: `collect_log()` gains `tail` (default 0, existing semantics unchanged); on a tab switch the first paint asks for `tail=600`, `next` is reported as `total`, and later increments continue as before. The omitted count comes back as `omitted`, and a one-line note at the top offers "load all" — pulling the full log is now an explicit click, where the stall is expected.
+- **Measured**: 61202QC first paint went from 7.4 MB / ~33k DOM rows to 135 KB / 600 rows; the full-log endpoint still works unchanged.
+- **Gate**: one new case in `selftest_view.py` (tail only / `next=total` / correct `omitted` / empty increment from the tail); 85 cases pass.
+
 ### Out-of-scope output triage (a/b), stuck-card re-flight probe, structure gate narrowed to four sections
 
 - **New `scripts/prompt_ledger.py` and `references/prompt-ledger.md`**: what was stored, why, and who read it when — recorded as a searchable ledger instead of a volume to load whole.

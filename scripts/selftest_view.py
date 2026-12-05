@@ -53,6 +53,25 @@ class ViewLogicTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_log_first_paint_takes_tail_not_whole_file(self):
+        """首屏只取尾部：切到跑了很多轮的卡不许把整份日志搬给浏览器。
+
+        现场（2026-12-05）：61202QC 那张卡 loop.log 3.3 MB ⇒ offset=0 回 7.4 MB
+        JSON、三万行 DOM，切卡卡好几秒。闸认三件：① tail 只回最后 N 条；
+        ② next 直接给到 total（后续增量从尾接上）；③ omitted 报出省略条数。
+        """
+        log = self.directory / "loop.log"
+        log.write_text("\n".join("line %d" % i for i in range(5000)) + "\n", encoding="utf-8")
+        full = aurora_view.collect_log(self.repo, "demo", 0)
+        tail = aurora_view.collect_log(self.repo, "demo", 0, 600)
+        self.assertGreater(full["total"], 4000)
+        self.assertEqual(len(tail["lines"]), 600)
+        self.assertEqual(tail["next"], full["total"])
+        self.assertEqual(tail["omitted"], full["total"] - 600)
+        self.assertEqual(tail["lines"][-1], full["lines"][-1])
+        inc = aurora_view.collect_log(self.repo, "demo", tail["next"])
+        self.assertEqual(inc["lines"], [])
+
     def test_elapsed_counts_all_external_ledger_stages(self):
         (self.evidence / "loop.jsonl").write_text(
             json.dumps({"elapsed": {"step": 5}}) + "\n",
