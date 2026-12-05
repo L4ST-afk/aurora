@@ -9,10 +9,10 @@
 - **接 cron 时区要双写**（这一条给以后的触发器）：调度配置里的时区只管「几点唤醒」，卡内输入（或 `run` 的参数）里的时区才管「今天／昨天」怎么算。只写一处 ⇒ 准点触发却按服务器时区算日子。本件只收 `$AURORA_TZ` 透传给命令，不做换算。
 - **`multi_session` 只隔离上下文，不提供独立性**：它买到的是「多次互相看不见的判断」，买不到「不同来源的判断」。同模型的一致性会虚高，所以判据是全票一致而不是 2/3；⛔ 任何场合不得把同模型多会话说成「多方评审」。
 - **本件不替你造隔离**：新进程、独立上下文、不同指令框架都得卡上的命令自己做到；本件只把 `same_vendor` 写进票面与回执，若命令偷偷复用同一个会话，本件看不出来（与「自报是弱证据」同一类缺口）。
-- **彩蛋是确定性掷骰，不是真随机**：它按卡标识与状态哈希，因此同一卡会一直看到（或一直看不到）同一句；换卡、换状态才会重掷。想要「每次都见」用 `AURORA_CTHULHU=always`。**静默期也有日志**（1.22.0）：子进程几十秒不吐字时，心跳线程吐风景或「阻塞日志」（迷雾、海带缠桨、锚链卡住），⛔ 只写船此刻的样子、不写裁决——细节见 [references/voice.md](references/voice.md)。
+- **彩蛋是确定性掷骰，不是真随机**：它按卡标识与状态哈希，因此同一卡会一直看到（或一直看不到）同一句；换卡、换状态才会重掷。想要「每次都见」用 `AURORA_CTHULHU=always`。**静默期也有日志**（1.22.0）：子进程几十秒不吐字时，心跳线程吐风景或「阻塞日志」（迷雾、海带缠桨、锚链卡住），⛔ 只写船此刻的样子、不写裁决——细节见 [references/voice.md](voice.md)。
 - **航海语气是显示层，不是数据层**：它只读已算好的数字、只加不换，`--json` 完全不受影响；⛔ 不许把语气块里的说法当判据（例如「船位 31.0°N」不代表 `ready`，`state` 才是）。
 - 触发层（cron／git hook）与 agent 宿主钩子层（PreToolUse／Stop）**仍未接**，方案与三条红线见
-  [references/triggers-and-hooks.md](references/triggers-and-hooks.md)；前置件已齐：`flock` 单写者、`pending` 状态门、commit 交互终端门。⇒ 现在可以接「只调 `run`/`status`/`dry-run`」的触发器；⛔ 触发器不得持有 `AURORA_MANUAL_COMMIT=1`。
+  [references/triggers-and-hooks.md](triggers-and-hooks.md)；前置件已齐：`flock` 单写者、`pending` 状态门、commit 交互终端门。⇒ 现在可以接「只调 `run`/`status`/`dry-run`」的触发器；⛔ 触发器不得持有 `AURORA_MANUAL_COMMIT=1`。
 - ~~`resume` 无条件复用旧 worktree，改了验收标准再 resume 会拿旧代码验新标准~~ → **已修（2026-11-23 晚，2026-11-24 再调）**：`resume` 比 `acceptance_fingerprint`（acceptance＋goal＋goal_check 的 sha256 前缀）。标准变了不再拒跑，而是**自动**丢弃旧 worktree 与分支、按新标准从头实现，并在日志里说明原因；`--rework` 保留为「标准没变但我想强制重来」。
 - `feedback_command` 已实现，但「只读」仍是约定：脚本只能在跑完后查出 side effect 并阻断，⛔ 无法事前阻止反馈命令改文件。
 - **并行只保证「互不写同一个 worktree」，不保证互不干扰**：抢端口、抢本地库、抢账号这些由你声明的 `resource_group` 兜，而声明是人工的——漏标就是事故。

@@ -26,8 +26,8 @@
 ## 三、动作序
 
 ```bash
-aurora forks plan   --task <id> --slug comment-wording --question "注释按教师原话还是按现行值"
-aurora forks split  --task <id> --fork comment-wording --node R --a "教师原话" --b "现行值"
+aurora forks plan   --task <id> --slug comment-wording --question "注释按作者原话还是按现行值"
+aurora forks split  --task <id> --fork comment-wording --node R --a "作者原话" --b "现行值"
 aurora forks set    --task <id> --fork comment-wording --node 1 --state gates_warn --note "贴原话但语义偏" --cost 1.5
 aurora forks status --task <id>            # 人读树；--json 给机器
 aurora forks close  --task <id> --fork comment-wording
@@ -81,6 +81,6 @@ aurora forks choose --task <id> --fork comment-wording --arm 2 --redo --reason "
 - 先验＝标签的历史计数，拉普拉斯平滑：**分母是该标签在两臂上出现过的次数**，分子是「用户选了带它的那臂」。
   ⛔ 只数默认臂会把分母算小、命中率虚高到 2.5（自检抓出来过），先验必须是个 ≤1 的比率。
 - `predict` 只在**过闸的臂**里挑，⛔ 不许把红的说成绿的；过闸／告警仍优先，先验只在同档内决胜。
-- `close` 时把预判写进 `prediction`（预登记，带时间戳），事后⛔ 不许改口——这是教院塔的规矩：
+- `close` 时把预判写进 `prediction`（预登记，带时间戳），事后⛔ 不许改口——这是同族技能的规矩：
   结论要能隔期兑现，就得先落纸。`forks audit` 统计改判率与预判命中率；**样本不到 3 次不报率**。
 - 一句实话：这套东西现在只有计数，没有性格。它学会的是「你最近三次都往哪边改」，不是「你是什么人」。
