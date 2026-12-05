@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased (2026-12-05) · Catch triage (a/b), stuck-card re-flight probe, structure gate down to four sections
+## Unreleased (2026-12-05) · Out-of-scope output triage (a/b), stuck-card re-flight probe, structure gate narrowed to four sections
 
 - **New `scripts/prompt_ledger.py` and `references/prompt-ledger.md`**: what was stored, why, and who read it when — recorded as a searchable ledger instead of a volume to load whole.
-- **Two kinds of unlicensed catch**: a — out-of-bounds (artifact outside `allowed_paths`), archived pending a human signature; b — stale (the base the work was built against has moved on), handled by **keeping the artifact and redoing the process**, with the card marked `cancelled` and the receipt saying "artifact kept, process redone". `status` now reports b even on terminal states — the archive outlives the card.
+- **Two kinds of out-of-scope output**: a — out of bounds (artifact outside `allowed_paths`), archived pending a human signature; b — stale (the base the work was built against has moved on), handled by **keeping the artifact and redoing the process**, with the card marked `cancelled` and the receipt saying "artifact kept, process redone". `status` now reports b even on terminal states — the archive outlives the card.
 - **Stuck-card re-flight probe**: when the stop reason is `attempts_exhausted`, `status` reads only the last receipt and whether the worktree is still on disk, then sorts into `ready` / `stale` / `rework` with the next command. Read-only; never retries on its own.
 - **Structure gate requires four sections**: `check_lite` moves from "five sections present" to "problem / mechanism / evidence / criteria required, redaction note on demand (only when the text carries a back-searchable fingerprint)", matching the actual criteria-set style.
 - **Two P7 false reds fixed**: temporary paths in docs are written `<tmp>/…` (an absolute path is judged host residue by the delivery audit); `cards/` is a local runtime artifact and is excluded from the outward scan.
