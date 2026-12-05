@@ -1263,12 +1263,15 @@ def _collect_log_incremental(path: Path, source: str) -> dict:
         return entry
 
 
-def collect_log(repo: Path, tid: str, offset: int, tail: int = 0) -> dict:
+def collect_log(repo: Path, tid: str, offset: int, tail: int = 0, limit: int = 0) -> dict:
     """增量版：优先走字节偏移缓存，⛔ 不再每次全量读文件。
 
     `tail>0` 时只回最后 tail 条（首屏用）：跑了很多轮的卡 loop.log 能到 MB 级，
     一次全量回给浏览器就是几万行 DOM，切卡会卡好几秒（2026-12-05 排障：
     61202QC 那张卡 offset=0 回了 7.4 MB）。`omitted` 是省略条数，前端据此提示。
+
+    `limit>0` 时只回 offset 起的前 limit 条（往前翻页用）：`next` 是这一段的终点，
+    不是 total——翻页不能把游标一次推到尾，否则增量会跳掉中间没看的部分。
     """
     d = task_dir(repo, tid)
     jl, ll = d / "loop.jsonl", d / "loop.log"
@@ -1281,7 +1284,11 @@ def collect_log(repo: Path, tid: str, offset: int, tail: int = 0) -> dict:
         lines = entry["records"][max(0, total - tail):]
         return {"lines": lines, "next": total, "total": total,
                 "omitted": max(0, total - len(lines))}
-    lines = entry["records"][max(0, offset):]
+    start = max(0, offset)
+    if limit > 0:
+        lines = entry["records"][start:start + limit]
+        return {"lines": lines, "next": start + len(lines), "total": total, "omitted": 0}
+    lines = entry["records"][start:]
     return {"lines": lines, "next": total, "total": total, "omitted": 0}
 
 
@@ -3129,7 +3136,7 @@ addEventListener('touchend',function(){setTimeout(function(){if(!zooming())stage
 addEventListener('touchcancel',function(){setTimeout(function(){if(!zooming())stageSet();},560);},{passive:true});
 
 var BUILD='__BUILD__';
-var S={tasks:[],sel:new URLSearchParams(location.search).get('task')||(function(){try{return localStorage.getItem('aurora.lastTask')||null}catch(e){return null}})(),offset:0,lastLine:Date.now(),voiceKey:'',voiceDraftSig:'',lat:null,pin:true,logMode:'keeper',evidence:[],rawLog:[],tabMore:false,lastVessel:null,lastCode:null};
+var S={tasks:[],sel:new URLSearchParams(location.search).get('task')||(function(){try{return localStorage.getItem('aurora.lastTask')||null}catch(e){return null}})(),offset:0,logAnchored:false,logFrom:null,logCap:400,lastLine:Date.now(),voiceKey:'',voiceDraftSig:'',lat:null,pin:true,logMode:'keeper',evidence:[],rawLog:[],tabMore:false,lastVessel:null,lastCode:null};
 var $=function(id){return document.getElementById(id);};
 // 撰稿块（日志维护员写的）：旁白／异象；其余为事实行。
 var DRAFT_KEYS={旁白:1,异象:1};
@@ -3735,6 +3742,10 @@ function renderState(d){
       if(id===S.sel)return;
       S.sel=id;try{localStorage.setItem('aurora.lastTask',id)}catch(e){}
       S.offset=0;$('stream').innerHTML='';S.voiceDraftSig='';S.voiceKey='';S.evidence=[];
+      /* 首屏还没定锚：⛔ 不许此刻开 SSE（否则 offset=0 全量重推，见 streamOpen 注释）。 */
+      S.logAnchored=false;
+      S.logFrom=null;S.logCap=400;S.rawLog=[];
+      if(S._es){try{S._es.close();}catch(e){}S._es=null;}
       /* 2026-11-29：先用已有快照立即换卡，⛔ 不等 /api/state 全量往返。
          旧版只发 poll(true)，点击后标题、标签、报告都停在旧卡直到 1.7–4s 后。 */
       if(S.lastState)renderState(S.lastState);
@@ -3952,42 +3963,63 @@ function renderVoice(v){
     }
   }
 }
+function logRow(l){
+  var cls='ln';if(l.event==='result')cls+=' res';else if(l.ok===true)cls+=' ok';else if(l.ok===false)cls+=' bad';
+  // 旁白/异象是维护员原文，本身无机器字段：给专属样式，⛔ 不套 keeper 模式。
+  if(l.draft)cls+=' draft';
+  var ts=l.ts?fmtClock(l.ts):'';var stage=l.stage?'<span class="st">'+esc(l.stage)+'</span> ':'';
+  // 默认显示维护员手记（语义标记开头）；机器原文保留在 title，切「机器原文」时正文互换。
+  var keeper=l.keeper||l.msg||'';var raw=l.msg||'';
+  var shown=(S.logMode==='keeper'&&keeper)?keeper:(raw||keeper);
+  var title=(S.logMode==='keeper'&&raw&&raw!==shown)?('机器原文：'+raw):(keeper&&keeper!==shown?('维护员手记：'+keeper):'');
+  // 手记模式：把行首 [标记] 整块包进 tag span 着色（任意字数都染，⛔ 不用 ::first-letter）。
+  var bodyHtml;
+  if(S.logMode==='keeper'&&keeper&&!l.draft){
+    var tm=shown.match(/^(\[[^\]]+\])\s*(.*)$/);
+    bodyHtml=tm?('<span class="tag">'+esc(tm[1])+'</span> '+esc(tm[2])):esc(shown);
+  }else{bodyHtml=esc(shown);}
+  var row=document.createElement('div');
+  row.className=cls;
+  if(title)row.title=title;
+  row.innerHTML='<span class="ts">'+esc(ts)+'</span><span class="m'+(S.logMode==='keeper'&&keeper&&!l.draft?' keeper':'')+'">'+stage+bodyHtml+'</span>';
+  return row;
+}
 function appendLog(lines,rebuilding){
   var st=$('stream');var nearBottom=st.scrollHeight-st.scrollTop-st.clientHeight<40;
   lines.forEach(function(l){
     if(!rebuilding)S.rawLog.push(l);
-    var cls='ln';if(l.event==='result')cls+=' res';else if(l.ok===true)cls+=' ok';else if(l.ok===false)cls+=' bad';
-    // 旁白/异象是维护员原文，本身无机器字段：给专属样式，⛔ 不套 keeper 模式。
-    if(l.draft)cls+=' draft';
-    var ts=l.ts?fmtClock(l.ts):'';var stage=l.stage?'<span class="st">'+esc(l.stage)+'</span> ':'';
-    // 默认显示维护员手记（语义标记开头）；机器原文保留在 title，切「机器原文」时正文互换。
-    var keeper=l.keeper||l.msg||'';var raw=l.msg||'';
-    var shown=(S.logMode==='keeper'&&keeper)?keeper:(raw||keeper);
-    var title=(S.logMode==='keeper'&&raw&&raw!==shown)?('机器原文：'+raw):(keeper&&keeper!==shown?('维护员手记：'+keeper):'');
-    // 手记模式：把行首 [标记] 整块包进 tag span 着色（任意字数都染，⛔ 不用 ::first-letter）。
-    var bodyHtml;
-    if(S.logMode==='keeper'&&keeper&&!l.draft){
-      var tm=shown.match(/^(\[[^\]]+\])\s*(.*)$/);
-      bodyHtml=tm?('<span class="tag">'+esc(tm[1])+'</span> '+esc(tm[2])):esc(shown);
-    }else{bodyHtml=esc(shown);}
-    var row=document.createElement('div');
-    row.className=cls;
-    if(title)row.title=title;
-    row.innerHTML='<span class="ts">'+esc(ts)+'</span><span class="m'+(S.logMode==='keeper'&&keeper&&!l.draft?' keeper':'')+'">'+stage+bodyHtml+'</span>';
-    st.appendChild(row);
+    st.appendChild(logRow(l));
     if(!rebuilding)S.lastLine=Date.now();
   });
   // 撰稿行只留最近 6 条：旁白是氛围文，堆多了挤掉事实行（1.32.x）。
   var drafts=st.querySelectorAll('.ln.draft');
   for(var i=0;i<drafts.length-6;i++){drafts[i].remove();}
-  while(st.children.length>400){st.removeChild(st.firstChild);if(!rebuilding)S.rawLog.shift();}
+  /* 行数上限（2026-12-05）：默认 400，保证切卡轻。人主动往前翻页时放宽到 logCap，
+     ⛔ 不能因为翻页就被裁掉刚 prepend 的行。 */
+  var cap=S.logCap||400;
+  while(st.children.length>cap){st.removeChild(st.firstChild);if(!rebuilding)S.rawLog.shift();}
   if(nearBottom)requestAnimationFrame(function(){st.scrollTop=st.scrollHeight;});
+}
+function prependLog(lines){
+  /* 往前翻页：插到省略提示行之后。⛔ 不动 S.offset（那是增量游标），
+     ⛔ 不进 S.rawLog（rawLog 只跟增量，翻页是历史）。 */
+  var st=$('stream');if(!lines||!lines.length)return;
+  S.logCap=Math.max(S.logCap||400,(st.children.length+lines.length)+1200);
+  var anchor=st.querySelector('.log-omitted');
+  var frag=document.createDocumentFragment();
+  lines.forEach(function(l){frag.appendChild(logRow(l));});
+  if(anchor&&anchor.nextSibling)st.insertBefore(frag,anchor.nextSibling);
+  else st.insertBefore(frag,st.firstChild);
 }
 function streamOpen(){
   /* SSE 日志流（2026-11-28 用户令「全批」）：loop 增量实时推，⛔ 不再等 1.8s 轮询。
      ⛔ 不用 EventSource 固定 URL 自动重连——它会把过期 offset 重推一遍（重复行）。
      改为：断流就置空，下一轮 poll() 带当前 offset 重建。 */
   if(!S.sel)return;
+  /* 首屏定锚闸（2026-12-05 排障）：切卡时 S.offset=0，若此刻开流，服务端会从 0 起
+     把整份 loop.log 推下来（61202QC 33,442 行 / 7.4 MB，主线程 16 秒）。
+     ⇒ 等首屏 tail=600 的 fetch 落定（S.offset 已到 total）再开流。 */
+  if(!S.logAnchored)return;
   // 已在流当前任务且连接活着：别动（poll 每 1.8s 都会来一次，⛔ 别每次都重连）
   if(S._es&&S._esTask===S.sel&&S._es.readyState===1)return;
   if(S._es){try{S._es.close();}catch(e){}S._es=null;}
@@ -3997,6 +4029,7 @@ function streamOpen(){
   es.addEventListener('log',function(e){
     try{var d=JSON.parse(e.data);}catch(err){return;}
     if(d.lines&&d.lines.length){appendLog(d.lines);S.offset=d.next;}
+    if(d.omitted>0)logOmitted(d.omitted,S.sel);
   });
   es.addEventListener('state',function(){poll(true);});
   es.addEventListener('eof',function(){dead=true;es.close();S._es=null;});
@@ -4004,22 +4037,31 @@ function streamOpen(){
   S._es=es;
 }
 function logOmitted(n,tid){
-  /* 省略提示：首屏只载尾部 600 行，人要看更早的再点「载入全部」——主动点的那一下
-     卡顿是可预期的，切卡时的卡顿不是。 */
+  /* 省略提示：首屏只载尾部 600 行。要更早的**按页往前翻**（2026-12-05）：
+     旧版「载入全部」一次拉 7.4 MB / 三万多行，等于把刚治好的卡顿再点回来一次。
+     现在每页 2000 行 prepend 到顶部，翻到最早就把按钮收成一行文字。 */
   var st=$('stream');
   var old=st.querySelector('.log-omitted');if(old)old.remove();
+  var left=(S.logFrom==null)?n:S.logFrom;
   var row=document.createElement('div');
   row.className='ln log-omitted';
-  row.innerHTML='<span class="ts">…</span><span class="m">已省略更早的 '+n+' 行（首屏只载最近 600 行）· <a href="#" class="load-all">载入全部</a></span>';
+  row.innerHTML='<span class="ts">…</span><span class="m">已省略更早的 '+left+' 行（首屏只载最近 600 行）· '
+    +(left>0?'<a href="#" class="load-all">载入更早 2000 行</a>':'已到最早')
+    +'</span>';
   var a=row.querySelector('.load-all');
   if(a)a.addEventListener('click',function(e){
     e.preventDefault();
-    st.innerHTML='';S.offset=0;row.remove();
-    fetch('/api/log?task='+encodeURIComponent(tid)+'&offset=0').then(function(r){return r.json();}).then(function(dl){
+    if(a.dataset.busy)return;a.dataset.busy='1';a.textContent='读取中…';
+    var from=Math.max(0,(S.logFrom||0)-2000);
+    fetch('/api/log?task='+encodeURIComponent(tid)+'&offset='+from+'&limit=2000').then(function(r){return r.json();}).then(function(dl){
+      a.removeAttribute('data-busy');
       if(S.sel!==tid)return;
-      appendLog(dl.lines);S.offset=dl.next;
-      requestAnimationFrame(function(){st.scrollTop=st.scrollHeight;});
-    }).catch(function(){});
+      var before=st.scrollHeight;
+      prependLog(dl.lines);S.logFrom=from;
+      logOmitted(n,tid);
+      /* 保持视口里的内容不动：插到顶部后把滚动位置往下补回插入的高度。 */
+      requestAnimationFrame(function(){st.scrollTop+=st.scrollHeight-before;});
+    }).catch(function(){a.removeAttribute('data-busy');a.textContent='载入更早 2000 行';});
   });
   st.insertBefore(row,st.firstChild);
 }
@@ -4028,7 +4070,7 @@ function poll(force){
   var requested=S.sel;
   fetch('/api/state').then(function(r){return r.json();}).then(function(d){
     if(requested!==S.sel)return;
-    showErr('');if(!S.boot){S.boot=1;S.offset=0;$('stream').innerHTML='';}renderState(d);
+    showErr('');if(!S.boot){S.boot=1;S.offset=0;S.logAnchored=false;$('stream').innerHTML='';}renderState(d);
     var t=S.tasks.find(function(x){return x.id===S.sel;});if(!t)return;
     var key=t.id+':'+t.mtime+':'+Math.floor(Date.now()/30000);
     if(force||key!==S.voiceKey){
@@ -4048,12 +4090,17 @@ function poll(force){
       var _tail=S.offset===0?600:0;
       fetch('/api/log?task='+encodeURIComponent(t.id)+'&offset='+S.offset+(_tail?'&tail='+_tail:'')).then(function(r){return r.json();}).then(function(dl){
         if(S.sel!==t.id)return;
+        if(_tail&&S.logFrom===null)S.logFrom=Math.max(0,dl.total-(dl.lines?dl.lines.length:0));
         if(dl.next>S.offset||force){
           appendLog(dl.lines);S.offset=dl.next;
           if(dl.omitted>0)logOmitted(dl.omitted,t.id);
           if(force){var st=$('stream');requestAnimationFrame(function(){st.scrollTop=st.scrollHeight;});}
         }
-      }).catch(function(){});
+        /* 首屏定锚完成（游标已到 total）：现在才允许开 SSE，⛔ 不从 0 起重推。 */
+        S.logAnchored=true;streamOpen();
+      }).catch(function(){S.logAnchored=true;streamOpen();});
+    } else {
+      S.logAnchored=true;
     }
     streamOpen();
   }).catch(function(e){if(requested===S.sel)showErr('读取 .aurora 失败：'+e);});
@@ -4219,6 +4266,11 @@ BUILD = hashlib.sha1(HTML.encode("utf-8")).hexdigest()[:8]
 STREAM_POLL_SECONDS = 1.0      # 服务端看文件的间隔（比客户端 1.8s 轮询更跟手）
 STREAM_MAX_SECONDS = 1800      # 单连接上限 30 分钟，⛔ 不让断连/僵尸占死线程
 STREAM_HEARTBEAT = 15          # 心跳注释 `: ping` 间隔，防代理/防火墙掐空闲长连接
+# 首帧定锚（2026-12-05 排障）：offset=0 时⛔ 不许把整份 loop.log 一次推给浏览器。
+# 61202QC 那张卡 33,442 行 / 7.4 MB，单条 SSE 消息解析 + 三万行 DOM = 主线程 16 秒。
+# 首帧只推尾部 N 行，游标直接落到 total；客户端拿到 omitted 自行提示。增量同样限行。
+STREAM_TAIL_ON_CONNECT = 600
+STREAM_MAX_LINES_PER_PUSH = 2000
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4270,9 +4322,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse("eof", {"reason": "max_duration"})
                     break
                 # 1) loop 增量（游标在客户端手上，⛔ 服务端不记）
-                got = collect_log(repo, tid, offset)
+                #    首帧（offset<=0）只取尾部，避免把整份日志一次推成 MB 级消息；
+                #    增量超过上限也只推最近的一段，游标照样落到 total（omit 由前端提示）。
+                _tail = STREAM_TAIL_ON_CONNECT if offset <= 0 else 0
+                got = collect_log(repo, tid, offset, tail=_tail)
+                if len(got["lines"]) > STREAM_MAX_LINES_PER_PUSH:
+                    cut = len(got["lines"]) - STREAM_MAX_LINES_PER_PUSH
+                    got["lines"] = got["lines"][cut:]
+                    got["omitted"] = got.get("omitted", 0) + cut
                 if got["lines"]:
-                    self._sse("log", {"lines": got["lines"], "next": got["next"]})
+                    self._sse("log", {"lines": got["lines"], "next": got["next"],
+                                      "omitted": got.get("omitted", 0)})
                     offset = got["next"]
                 # 2) 状态变化（task.json mtime 变了 ⇒ 前端该重拉 /api/state）
                 try:
@@ -4360,7 +4420,8 @@ class Handler(BaseHTTPRequestHandler):
             tid = (q.get("task") or [""])[0]
             off = int((q.get("offset") or ["0"])[0])
             tail = int((q.get("tail") or ["0"])[0])
-            self._json(collect_log(repo, tid, off, tail))
+            limit = int((q.get("limit") or ["0"])[0])
+            self._json(collect_log(repo, tid, off, tail, limit))
         elif u.path == "/api/stream":
             tid = (q.get("task") or [""])[0]
             off = int((q.get("offset") or ["0"])[0])

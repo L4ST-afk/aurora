@@ -4,13 +4,17 @@
 
 ## 2026-12-05
 
-### Switching to a long-running card no longer stalls for seconds: first paint takes the log tail
+### Switching to a long-running card no longer stalls for seconds: first paint, SSE and paging all read the log in slices
 
-- **Symptom**: switching tabs in the GUI to 61202QC (fixing) froze for several seconds.
-- **Root cause**: the first paint called `/api/log?offset=0`, which returned the whole `loop.log` — 3.3 MB / 33,438 records on that card, 7.4 MB of JSON once serialized, and the front end then built the DOM row by row.
-- **Fix**: `collect_log()` gains `tail` (default 0, existing semantics unchanged); on a tab switch the first paint asks for `tail=600`, `next` is reported as `total`, and later increments continue as before. The omitted count comes back as `omitted`, and a one-line note at the top offers "load all" — pulling the full log is now an explicit click, where the stall is expected.
-- **Measured**: 61202QC first paint went from 7.4 MB / ~33k DOM rows to 135 KB / 600 rows; the full-log endpoint still works unchanged.
-- **Gate**: one new case in `selftest_view.py` (tail only / `next=total` / correct `omitted` / empty increment from the tail); 85 cases pass.
+- **Symptom**: switching tabs in the GUI to 61202QC (fixing) froze for several seconds. The first fix only covered the first paint; the retest still stalled — the real blockage was the SSE stream.
+- **Root cause**: on a tab switch `switchTo()` zeroes `S.offset`, then `poll()` calls `streamOpen()` synchronously, so `EventSource` connects to `/api/stream` with `offset=0` and the server pushes the whole `loop.log` as one SSE message. That card is 33,442 rows / 3.3 MB, 7.4 MB serialized; the front end `JSON.parse`s it and builds the DOM row by row. In the CPU profile `appendLog` took 82% and a single long task ran **16 seconds**. The `tail=600` first paint was bypassed entirely.
+- **Fix**:
+  - Front end gains an anchor gate `S.logAnchored`: the stream may only open after the first-paint `tail` settles (cursor at `total`); tab switches and boot reset it to false. ⛔ No more replay from 0.
+  - Server `/api/stream` sends only the last 600 rows on the first frame when `offset<=0` (with `omitted`); any single push over 2000 rows keeps only the most recent slice, and the cursor still lands on `total`.
+  - `collect_log()` gains `limit`: paging back prepends 2000 rows at a time, with the row cap raised as you page; ⛔ "load all" no longer pulls 7 MB in one shot.
+  - A tab switch also clears `S.rawLog` / `S.logFrom` / `S.logCap` — `rawLog` used to accumulate across cards, so switching to "raw" replayed another card's log.
+- **Measured**: tab-switch long task 16,081 ms ⇒ **136–154 ms**; first SSE frame 7.4 MB ⇒ 100 KB (600 rows); one 2000-row page back 141–191 ms.
+- **Gate**: two new cases in `selftest_view.py` (tail-only first paint / SSE anchor and push cap); **86 cases pass**.
 
 ### Out-of-scope output triage (a/b), stuck-card re-flight probe, structure gate narrowed to four sections
 

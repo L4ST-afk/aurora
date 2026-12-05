@@ -72,6 +72,24 @@ class ViewLogicTest(unittest.TestCase):
         inc = aurora_view.collect_log(self.repo, "demo", tail["next"])
         self.assertEqual(inc["lines"], [])
 
+    def test_stream_waits_for_first_paint_anchor(self):
+        """SSE 不许从 offset=0 起全量重推（2026-12-05 第二处卡顿）。
+
+        上一轮只修了 REST 首屏 tail，但切卡时 switchTo 把 S.offset 清 0 后
+        poll() 同步就调 streamOpen()，EventSource 带 offset=0 连上 ⇒ 服务端
+        一次推 33,442 行 / 7.4 MB，前端 JSON.parse + appendLog 三万行，
+        CPU profile 里 appendLog 占 82%、单条长任务 16 秒。
+        闸认四件：① 首屏未定锚不开流；② 切卡/首屏把定锚置 false；
+        ③ tail fetch 落定后才置 true 并开流；④ 服务端首帧与单推送都有行数上限。
+        """
+        html = aurora_view.HTML
+        self.assertIn("if(!S.logAnchored)return;", html)
+        self.assertIn("S.logAnchored=false", html)
+        self.assertIn("S.logAnchored=true;streamOpen();", html)
+        self.assertGreater(aurora_view.STREAM_TAIL_ON_CONNECT, 0)
+        self.assertGreater(aurora_view.STREAM_MAX_LINES_PER_PUSH, 0)
+        self.assertLess(aurora_view.STREAM_MAX_LINES_PER_PUSH, 5000)
+
     def test_elapsed_counts_all_external_ledger_stages(self):
         (self.evidence / "loop.jsonl").write_text(
             json.dumps({"elapsed": {"step": 5}}) + "\n",
